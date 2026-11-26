@@ -1,4 +1,5 @@
 """Интерфейс терминала, темы Rich, Markdown-рендеринг и спиннеры ожидания."""
+import logging
 import os
 import shutil
 import sys
@@ -20,6 +21,7 @@ from .stats import format_duration
 from .types import StatsRecord
 
 _T = TypeVar("_T")
+_logger = logging.getLogger("w1x")
 
 
 def configure_utf8_console() -> None:
@@ -38,16 +40,16 @@ def configure_utf8_console() -> None:
                 if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                     mode.value |= 0x0004 | 0x0001
                     kernel32.SetConsoleMode(handle, mode)
-        except Exception:
-            pass
+        except (OSError, AttributeError) as exc:
+            _logger.debug("Windows UTF-8 console setup skipped: %s", exc)
 
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             try:
                 reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError) as exc:
+                _logger.debug("Stream UTF-8 reconfigure skipped: %s", exc)
 
 
 CHAT_THEME = Theme(

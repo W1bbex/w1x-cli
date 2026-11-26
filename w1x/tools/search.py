@@ -1,4 +1,5 @@
 """Инструмент веб-поиска DuckDuckGo."""
+import logging
 import warnings
 from urllib.parse import urlparse
 
@@ -7,6 +8,8 @@ from rich.markup import escape as escape_markup
 from rich.tree import Tree
 
 from ..terminal import console
+
+_logger = logging.getLogger("w1x")
 
 
 def search_web(query: str) -> str:
@@ -81,8 +84,8 @@ def search_web(query: str) -> str:
         console.print()
         console.print(tree)
         console.print()
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.debug("Search tree render skipped: %s", exc)
 
     lines = []
     for index, item in enumerate(results, 1):
