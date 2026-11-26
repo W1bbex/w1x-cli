@@ -185,6 +185,17 @@ def _build_runtime_system_prompt(
     )
 
 
+def _render_shortcut_reply(answer: str, *, tool_label: str | None = None) -> None:
+    """Отрисовать мгновенный shortcut-ответ с опциональной строкой инструмента."""
+    console.print()
+    render_message("ИИ ›", role="assistant_label")
+    if tool_label is not None:
+        console.print()
+        render_message(tool_label, role="tool")
+        render_message("Ответ ›", role="assistant_label")
+    render_message(answer, role="assistant")
+
+
 def _prepare_turn_or_shortcut(
     model: str,
     messages: Sequence[ChatMessage],
@@ -197,9 +208,7 @@ def _prepare_turn_or_shortcut(
             "Уточни, пожалуйста, что именно нужно сделать: "
             "повторить прошлый ответ, изменить его или решить новую задачу?"
         )
-        console.print()
-        render_message("ИИ ›", role="assistant_label")
-        render_message(answer, role="assistant")
+        _render_shortcut_reply(answer)
         return (answer, direct_tool_stats("clarification", request_started_ns), False), None
 
     math_expression = parse_math_request(last_user_text)
@@ -210,23 +219,13 @@ def _prepare_turn_or_shortcut(
     if math_expression is not None:
         result = calculate_expression(math_expression)
         answer = result
-        console.print()
-        render_message("ИИ ›", role="assistant_label")
-        console.print()
-        render_message(f"Считаю: {math_expression}", role="tool")
-        render_message("Ответ ›", role="assistant_label")
-        render_message(answer, role="assistant")
+        _render_shortcut_reply(answer, tool_label=f"Считаю: {math_expression}")
         return (answer, direct_tool_stats("calculate_expression", request_started_ns), False), None
 
     datetime_arguments, remaining_request = split_datetime_request(last_user_text)
     if datetime_arguments is not None and not remaining_request:
         answer = datetime_answer(datetime_arguments)
-        console.print()
-        render_message("ИИ ›", role="assistant_label")
-        console.print()
-        render_message("Вычисляю точные дату и время", role="tool")
-        render_message("Ответ ›", role="assistant_label")
-        render_message(answer, role="assistant")
+        _render_shortcut_reply(answer, tool_label="Вычисляю точные дату и время")
         return (answer, direct_tool_stats("calculate_datetime", request_started_ns), False), None
 
     working_messages = trim_messages_for_model(messages)

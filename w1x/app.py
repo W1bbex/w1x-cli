@@ -139,6 +139,15 @@ def _run_agy_turn(user_text: str, task_text: str, state: SessionState) -> None:
     _record_direct_reply(user_text, result, "Antigravity", started_ns, state)
 
 
+def _emit_memory_reply(prompt: str, reply_text: str, state: SessionState) -> bool:
+    started_ns = time.perf_counter_ns()
+    console.print()
+    render_message("Память ›", role="assistant_label")
+    render_message(reply_text, role="assistant")
+    _record_direct_reply(prompt, reply_text, "memory", started_ns, state)
+    return True
+
+
 def _try_memory_shortcut(prompt: str, state: SessionState) -> bool:
     """Обработать явный запрос к постоянной памяти без запуска модели."""
     fact_to_remember = extract_remember_request(prompt)
@@ -151,22 +160,12 @@ def _try_memory_shortcut(prompt: str, state: SessionState) -> bool:
         result = None
 
     if result is not None:
-        started_ns = time.perf_counter_ns()
-        console.print()
-        render_message("Память ›", role="assistant_label")
-        render_message(result, role="assistant")
-        _record_direct_reply(prompt, result, "memory", started_ns, state)
-        return True
+        return _emit_memory_reply(prompt, result, state)
 
     if looks_like_memory_question(prompt):
         memory_answer = recall_facts(prompt)
         if "нет подходящего факта" not in memory_answer and not memory_answer.endswith("пуста."):
-            started_ns = time.perf_counter_ns()
-            console.print()
-            render_message("Память ›", role="assistant_label")
-            render_message(memory_answer, role="assistant")
-            _record_direct_reply(prompt, memory_answer, "memory", started_ns, state)
-            return True
+            return _emit_memory_reply(prompt, memory_answer, state)
 
     return False
 
