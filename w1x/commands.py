@@ -11,7 +11,7 @@ from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import save_chat, save_current_chat
 from .clipboard import copy_to_clipboard
-from .config import ACTIVE_SESSION_DATA, load_user_config
+from .config import load_user_config
 from .memory import (
     forget_facts,
     load_facts,
@@ -72,9 +72,6 @@ def print_tools_panel() -> None:
     )
 
 
-_print_tools_panel = print_tools_panel
-
-
 def handle_workspace_cmd(argument: str) -> None:
     if not argument:
         console.print(
@@ -96,9 +93,6 @@ def handle_workspace_cmd(argument: str) -> None:
         console.print(f"[red]Не удалось выбрать папку: {escape_markup(str(error))}[/red]")
 
 
-_handle_workspace_cmd = handle_workspace_cmd
-
-
 def handle_think_cmd(argument: str, think_mode: bool | str) -> bool | str:
     value = argument.lower()
     if not value:
@@ -115,9 +109,6 @@ def handle_think_cmd(argument: str, think_mode: bool | str) -> bool | str:
     label = "выключен" if not think_mode else str(think_mode)
     console.print(f"[green]Thinking: {label}.[/green]")
     return think_mode
-
-
-_handle_think_cmd = handle_think_cmd
 
 
 def handle_memory_cmd(messages: Sequence[ChatMessage]) -> None:
@@ -140,9 +131,6 @@ def handle_memory_cmd(messages: Sequence[ChatMessage]) -> None:
             border_style="cyan",
         )
     )
-
-
-_handle_memory_cmd = handle_memory_cmd
 
 
 def handle_testpy_cmd(
@@ -186,56 +174,13 @@ def handle_testpy_cmd(
     return messages[-1]["content"]
 
 
-_handle_testpy_cmd = handle_testpy_cmd
-
-
-def handle_undo_cmd(messages: list[ChatMessage], system_prompt: str) -> str:
-    session_state = ACTIVE_SESSION_DATA.get("session_state")
-    if session_state is not None and hasattr(session_state, "undo_turn"):
-        removed = session_state.undo_turn()
-        console.print(
-            "[green]Последний ход удалён.[/green]"
-            if removed
-            else "[dim]Удалять нечего.[/dim]"
-        )
-        if removed:
-            save_current_chat(system_prompt, messages)
-        return getattr(session_state, "last_response", "")
-
-    ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
-    removed = False
-    if messages and messages[-1]["role"] == "assistant":
-        messages.pop()
-        removed = True
-    if messages and messages[-1]["role"] == "user":
-        messages.pop()
-        removed = True
-    last_response = next(
-        (
-            item["content"]
-            for item in reversed(messages)
-            if item["role"] == "assistant"
-        ),
-        "",
-    )
-    console.print(
-        "[green]Последний ход удалён.[/green]"
-        if removed
-        else "[dim]Удалять нечего.[/dim]"
-    )
-    if removed:
-        save_current_chat(system_prompt, messages)
-    return last_response
-
-
-_handle_undo_cmd = handle_undo_cmd
-
-
 def handle_pull_cmd(argument: str, model: str) -> str:
     models_to_pull = argument.split()
     if not models_to_pull:
         installed = _app_attr("installed_models", models_mod.installed_models)()
         if not installed:
+            if models_mod.LAST_LIST_ERROR is not None:
+                return model
             wizard_fn = _app_attr("first_time_setup_wizard", first_time_setup_wizard)
             downloaded = wizard_fn()
             if downloaded:
@@ -254,9 +199,6 @@ def handle_pull_cmd(argument: str, model: str) -> str:
     return model
 
 
-_handle_pull_cmd = handle_pull_cmd
-
-
 def dispatch_slash_command(
     command: str,
     argument: str,
@@ -266,12 +208,16 @@ def dispatch_slash_command(
     """Обработать встроенную слэш-команду и вернуть True, если ход завершён."""
     def _run_config_and_sync() -> None:
         cfg_menu = _app_attr("interactive_config_menu", interactive_config_menu)
-        cfg_menu()
+        model_explicitly_changed = cfg_menu()
         load_cfg = _app_attr("load_user_config", load_user_config)
         updated_cfg = load_cfg()
         state.stats_enabled = bool(updated_cfg.get("stats_enabled", False))
         configured_model = updated_cfg.get("default_model")
-        if configured_model and configured_model != state.model:
+        if (
+            configured_model
+            and configured_model != state.model
+            and model_explicitly_changed is not False
+        ):
             reset_fn = _app_attr("reset_all_models", reset_all_models)
             reset_fn()
             state.model = configured_model
@@ -404,6 +350,3 @@ def dispatch_slash_command(
         return True
 
     return False
-
-
-_dispatch_slash_command = dispatch_slash_command

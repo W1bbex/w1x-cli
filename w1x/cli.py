@@ -2,6 +2,8 @@
 from collections.abc import Callable
 from typing import Any
 
+from rich.markup import escape as escape_markup
+
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .config import APP_VERSION
@@ -10,6 +12,7 @@ from .models import (
     get_last_model,
     installed_models,
     unload_all_models,
+    unload_all_models_with_status,
     wait_for_model_ready,
 )
 from .models_ui import interactive_config_menu
@@ -72,8 +75,14 @@ def run_cli_oneshot(
         return 0
 
     if len(cli_args) == 1 and first_arg in ("-q", "--unload", "/unload", "unload"):
-        unloaded = unload_all_models()
-        msg = ", ".join(unloaded) if unloaded else "нет активных моделей"
+        if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
+            unloaded, err = unload_all_models_with_status()
+        else:
+            unloaded, err = unload_all_models(), None
+        if err is not None:
+            console.print(f"[red]Не удалось связаться с Ollama для выгрузки VRAM: {escape_markup(str(err))}[/red]")
+            return 1
+        msg = escape_markup(", ".join(unloaded)) if unloaded else "нет активных моделей"
         console.print(f"[green]✓ Все модели выгружены из VRAM ({msg}).[/green]")
         return 0
 
@@ -87,6 +96,8 @@ def run_cli_oneshot(
         if not models_to_pull:
             models = _inst_fn()
             if not models:
+                if models_mod.LAST_LIST_ERROR is not None:
+                    return 1
                 _wizard_fn()
             else:
                 from .catalog_ui import interactive_model_catalog, wait_for_download_queue
@@ -117,7 +128,7 @@ def run_cli_oneshot(
                 console.print("[red]Ошибка: для флага --model не указано имя модели.[/red]")
                 return 2
             i += 1
-        elif arg in ("-h", "--help") and not question_parts and i == len(cli_args) - 1:
+        elif arg in ("-h", "--help") and not question_parts:
             print_cli_help()
             return 0
         elif arg.startswith("-") and not question_parts:
@@ -147,7 +158,7 @@ def run_cli_oneshot(
     if requested_model is not None:
         if requested_model not in models:
             console.print(
-                f"[red]Ошибка: модель '{requested_model}' не установлена в Ollama.[/red]\n"
+                f"[red]Ошибка: модель '{escape_markup(requested_model)}' не установлена в Ollama.[/red]\n"
                 "[dim]Установите её через `w1x pull <модель>` или проверьте список в `w1x --config`.[/dim]"
             )
             return 1
@@ -181,6 +192,3 @@ def run_cli_oneshot(
     except Exception as error:
         console.print(f"[red]Ошибка: {error}[/red]")
         return 1
-
-
-_run_cli_oneshot = run_cli_oneshot

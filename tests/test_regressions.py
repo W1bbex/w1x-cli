@@ -222,7 +222,9 @@ def test_config_save_replaces_complete_temporary_file(tmp_path, monkeypatch):
     replacements = []
 
     def observe_replace(source, destination):
-        assert source == cfg_file.with_suffix(".tmp")
+        assert source.parent == cfg_file.parent
+        assert source != cfg_file
+        assert source.name.endswith(".tmp")
         assert destination == cfg_file
         assert json.loads(cfg_file.read_text(encoding="utf-8")) == {"old": True}
         assert json.loads(source.read_text(encoding="utf-8")) == {"test_key": "test_val"}
@@ -235,7 +237,7 @@ def test_config_save_replaces_complete_temporary_file(tmp_path, monkeypatch):
     assert cfg_file.exists()
     saved = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert saved.get("test_key") == "test_val"
-    assert replacements == [cfg_file.with_suffix(".tmp")]
+    assert len(replacements) == 1
     assert not replacements[0].exists()
 
 
@@ -335,6 +337,7 @@ def test_terminal_runner_captures_subprocess_crash_returncode(tmp_path, monkeypa
     session_dir = tmp_path / "crash_session"
     session_dir.mkdir()
     monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    (session_dir / "exit_code.txt").write_text("0", encoding="utf-8")
 
     fake_proc = subprocess.CompletedProcess(args=["python", "runner.py"], returncode=42)
     monkeypatch.setattr(testpy.subprocess, "run", lambda *args, **kwargs: fake_proc)
@@ -1395,35 +1398,59 @@ def test_choose_model_filters_placeholder_current(monkeypatch):
     assert chosen in fake_models
     assert chosen != "не выбрана"
 
-    # If user cancels wizard at custom/new model item, should not return placeholder
+    # If user cancels wizard at custom/new model item, should fall back to default/first installed
+    actions = iter(["DOWN", "DOWN", "ENTER"])
     monkeypatch.setattr(models_ui, "first_time_setup_wizard", lambda: None)
-    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: "DOWN")
-    # Simulate selecting last index and cancelling
+    monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda: None)
+    monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda: None)
+    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions, "EXIT"))
     monkeypatch.setattr(models_ui, "installed_models", lambda: fake_models)
+    fallback = models_ui.choose_model(current="не выбрана")
+    assert fallback in fake_models
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard roundtrip requires Windows")
 def test_win32_copy_to_clipboard_unicode_and_emojis():
+    import ctypes
+    from ctypes import wintypes
+
     from w1x import clipboard
 
-    old_clip = None
-    try:
-        old_clip = clipboard._read_clipboard_text()
-    except Exception:
-        old_clip = None
+    ctypes_mod = ctypes
+    user32 = ctypes_mod.windll.user32
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.CountClipboardFormats.argtypes = []
+    user32.CountClipboardFormats.restype = ctypes.c_int
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
 
+    had_text = bool(user32.IsClipboardFormatAvailable(13))
+    total_formats = int(user32.CountClipboardFormats())
+    if not had_text and total_formats > 0:
+        pytest.skip("Skipped live clipboard roundtrip to avoid overwriting non-text host clipboard data")
+
+    old_clip = clipboard._read_clipboard_text() if had_text else None
     test_string = "Привет мир! 🚀 W1x CLI UTF-8: 100 - 20% = 80."
     try:
         clipboard.copy_to_clipboard(test_string)
-        if os.name == "nt":
-            read_back = clipboard._read_clipboard_text()
-            assert read_back == test_string
+        read_back = clipboard._read_clipboard_text()
+        assert read_back == test_string
     finally:
-        if old_clip is not None:
-            try:
+        try:
+            if old_clip is not None:
                 clipboard.copy_to_clipboard(old_clip)
-            except Exception:
-                pass
+            elif user32.OpenClipboard(None):
+                try:
+                    user32.EmptyClipboard()
+                finally:
+                    user32.CloseClipboard()
+        except Exception:
+            pass
 
 
 def test_rich_markup_escaping_prevents_markup_error(monkeypatch, tmp_path):
@@ -1896,7 +1923,7 @@ def test_decomposed_domain_modules_integrity():
     assert hasattr(terminal, "run_with_spinner")
 
 
-def test_conftest_hermetic_isolation_active(tmp_path):
+def test_conftest_hermetic_isolation_active():
     from pathlib import Path
 
     from w1x import config
@@ -1930,31 +1957,41 @@ def test_pull_manager_aborted_task_never_completed(monkeypatch):
     assert "test:model" not in manager._installed_cache
 
 
-def test_execute_chat_turn_retry_interrupt_resilience():
+def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
+    from w1x import app as w1x_app
     from w1x.app import _SessionState
 
     state = _SessionState(
         model="demo",
         system_prompt="sys",
         messages=[
+            {"role": "system", "content": "sys"},
             {"role": "user", "content": "первый вопрос"},
             {"role": "assistant", "content": "первый ответ"},
         ],
+        last_response="первый ответ",
     )
-    # Simulate /retry turn start: previous assistant message popped
-    state.messages.pop()
-    retry_prompt = state.messages[-1]["content"]
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *a, **kw: ("", None, True),
+    )
 
-    # Interrupted during retry: set cancelled prompt and rollback user turn
-    state.set_cancelled_prompt(retry_prompt)
-    state.rollback_last_turn()
-    assert len(state.messages) == 0
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert state.pop_cancelled_prompt() == "первый вопрос"
+    assert [m["role"] for m in state.messages] == ["system"]
+    assert state.last_response == ""
 
-    # Next user message must not result in consecutive user turns
-    state.append_user_message("новый вопрос")
-    roles = [m["role"] for m in state.messages]
-    assert roles == ["user"]
-    assert state.messages[-1]["content"] == "новый вопрос"
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *a, **kw: ("новый ответ", None, False),
+    )
+    w1x_app._execute_chat_turn("новый вопрос", retrying=False, state=state)
+    assert [m["role"] for m in state.messages] == ["system", "user", "assistant"]
+    assert state.messages[1]["content"] == "новый вопрос"
+    assert state.messages[2]["content"] == "новый ответ"
 
 
 def test_session_state_pop_cancelled_prompt_syncs():

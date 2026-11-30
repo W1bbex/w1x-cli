@@ -1,0 +1,167 @@
+"""Регрессионные тесты движка генерации, CLI-флагов, команд, логирования и статистики."""
+import logging
+from types import SimpleNamespace
+
+from w1x import app, cli, commands, config, engine, logging_setup, models, session, stats
+
+
+def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
+    notices: list[str] = []
+    monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **kw: notices.append(f"{role}:{text}"))
+    monkeypatch.setattr(engine, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
+
+    # 1. _escalate_weak_answer with ESCALATE_ERROR
+    monkeypatch.setattr(engine, "ask_antigravity", lambda *a, **kw: "ESCALATE_ERROR: agy not found")
+    ans, _, interrupted = engine._escalate_weak_answer("вопрос", "слабый ответ", [], None, 0)
+    assert ans == ""
+    assert interrupted is False
+    assert any("notice:ESCALATE_ERROR: agy not found" in n for n in notices)
+
+    # 2. DIRECT_PASSTHROUGH_TOOLS skips passthrough on calculate_expression error
+    notices.clear()
+    calls = iter([
+        (
+            "",
+            "",
+            [SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2^3"}))],
+            None,
+            False,
+            False,
+        ),
+        ("Правильный результат 2**3 = 8", "", [], None, False, False),
+    ])
+    monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls))
+    monkeypatch.setattr(engine, "_prepare_turn_or_shortcut", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}]))
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "Ошибка вычисления: invalid syntax")
+    ans2, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "2^3"}], False)
+    assert ans2 == "Правильный результат 2**3 = 8"
+
+    # 3. DIRECT_PASSTHROUGH_TOOLS rejects ask_antigravity ESCALATE_ERROR
+    calls2 = iter([
+        (
+            "",
+            "",
+            [SimpleNamespace(function=SimpleNamespace(name="ask_antigravity", arguments={"task": "help"}))],
+            None,
+            False,
+            False,
+        )
+    ])
+    monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls2))
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "ESCALATE_ERROR: timeout")
+    ans3, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "help"}], False)
+    assert ans3 == ""
+    assert any("notice:ESCALATE_ERROR: timeout" in n for n in notices)
+
+
+def test_stream_model_turn_does_not_swallow_unrelated_model_errors_with_tool_in_name(monkeypatch):
+    def failing_chat(**kwargs):
+        raise RuntimeError("model 'llama3-groq-tool-use' not found (status code: 404)")
+
+    monkeypatch.setattr(engine, "chat", failing_chat)
+    try:
+        engine._stream_model_turn("llama3-groq-tool-use", [{"role": "user", "content": "hi"}], False, False, None)
+        raise AssertionError("Expected RuntimeError to propagate")
+    except RuntimeError as exc:
+        assert "404" in str(exc)
+
+
+def test_weak_tool_answer_uses_word_boundary_for_escalate():
+    assert engine.weak_tool_answer("ESCALATE") is True
+    assert engine.weak_tool_answer("Пожалуйста, escalate") is True
+    assert engine.weak_tool_answer("The conflict escalated quickly.") is False
+    assert engine.weak_tool_answer("Steps to de-escalate the issue:") is False
+
+
+def test_precompute_math_block_skips_everyday_ratios():
+    assert engine._precompute_math_block("какой у вас график 24/7?") == ""
+    assert engine._precompute_math_block("шансы 50/50 или 1/2") == ""
+    assert "256 / 2 = 128" in engine._precompute_math_block("посчитай 256 / 2")
+
+
+def test_trim_messages_for_model_enforces_combined_budget_on_last_pair(monkeypatch):
+    monkeypatch.setattr(engine, "get_max_history_chars", lambda: 100)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "A" * 80},
+        {"role": "user", "content": "U" * 70},
+    ]
+    trimmed = engine.trim_messages_for_model(messages)
+    non_sys_chars = sum(len(m["content"]) for m in trimmed if m["role"] != "system")
+    assert non_sys_chars <= 100
+    assert trimmed[-1]["content"] == "U" * 70
+
+
+def test_cli_pull_and_unload_respect_offline_ollama(monkeypatch):
+    monkeypatch.setattr(models, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
+    wizard_called = False
+
+    def fake_wizard():
+        nonlocal wizard_called
+        wizard_called = True
+        return "m"
+
+    monkeypatch.setattr(app, "first_time_setup_wizard", fake_wizard)
+    rc = cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: [])
+    assert rc == 1
+    assert wizard_called is False
+
+    state_model = commands.handle_pull_cmd("", "cur:4b")
+    assert state_model == "cur:4b"
+    assert wizard_called is False
+
+    monkeypatch.setattr(models, "ps", lambda: (_ for _ in ()).throw(ConnectionRefusedError("offline")))
+    assert cli.run_cli_oneshot(["--unload"]) == 1
+
+
+def test_cli_help_before_model_flag_returns_zero(monkeypatch):
+    printed = []
+    monkeypatch.setattr(cli.console, "print", lambda *a, **kw: printed.append(" ".join(str(x) for x in a)))
+    rc = cli.run_cli_oneshot(["--help", "-m", "qwen3.5:4b"])
+    assert rc == 0
+    assert any("Использование:" in p for p in printed)
+
+
+def test_dispatch_config_does_not_override_model_when_config_menu_returns_false(monkeypatch):
+    state = session.SessionState(model="custom:7b", system_prompt="sys", messages=[])
+    monkeypatch.setattr(app, "interactive_config_menu", lambda: False)
+    monkeypatch.setattr(app, "load_user_config", lambda: {"default_model": "qwen3.5:4b", "stats_enabled": True})
+    reset_calls = []
+    monkeypatch.setattr(app, "reset_all_models", lambda: reset_calls.append(True))
+
+    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert state.model == "custom:7b"
+    assert state.stats_enabled is True
+    assert reset_calls == []
+
+
+def test_memory_shortcut_ignores_disk_error_and_logging_closes_handlers(tmp_path, monkeypatch):
+    state = session.SessionState(model="m", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    monkeypatch.setattr(app, "recall_facts", lambda _q: "Ошибка: не удалось прочитать файл постоянной памяти с диска.")
+    assert app._try_memory_shortcut("что ты помнишь обо мне?", state) is False
+    assert len(state.messages) == 1
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    logger1 = logging_setup.setup_logging(debug=True)
+    first_handlers = list(logger1.handlers)
+    logger2 = logging_setup.setup_logging(debug=False)
+    for h in first_handlers:
+        if isinstance(h, logging.FileHandler):
+            assert h.stream is None or h.stream.closed
+    for h in list(logger2.handlers):
+        h.close()
+    logger2.handlers.clear()
+
+
+def test_stats_format_duration_zero_and_merge_none_fields():
+    assert stats.format_duration(0) == "<1 мс"
+    assert stats.format_duration(None) == "—"
+
+    merged = stats.merge_stats(
+        {"prompt_tokens": 10, "output_tokens": 5, "eval_duration": 100},
+        {"prompt_tokens": None, "output_tokens": None, "eval_duration": None, "load_duration": 50},  # type: ignore[typeddict-item]
+    )
+    assert merged is not None
+    assert merged["prompt_tokens"] == 10
+    assert merged["output_tokens"] == 5
+    assert merged["load_duration"] == 50

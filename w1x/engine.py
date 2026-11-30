@@ -29,6 +29,7 @@ from .tools.datetime_tool import (
     split_datetime_request,
 )
 from .tools.math_tool import (
+    _is_non_math_literal,
     calculate_expression,
     needs_clarification,
     parse_math_request,
@@ -57,15 +58,21 @@ def trim_messages_for_model(
     total_chars = 0
     selected: list[dict[str, Any]] = []
     max_history = get_max_history_chars()
-    # Всегда гарантированно сохраняем последнюю пару реплик (idx < 2).
-    # Для предыдущих реплик строго соблюдаем общий бюджет символов max_history.
+    # Всегда гарантированно сохраняем последний запрос (idx == 0), а предыдущие реплики
+    # и прошлый ответ ограничиваем общим бюджетом max_history.
     for idx, item in enumerate(reversed(conversation)):
         content = item["content"]
         content_len = len(content)
         if idx >= 2 and (total_chars + content_len > max_history):
             break
-        if idx < 2 and max_history > 0 and content_len > max_history:
+        if idx == 0 and max_history > 0 and content_len > max_history:
             content = content[-max_history:]
+            content_len = len(content)
+        elif idx == 1 and max_history > 0 and total_chars + content_len > max_history:
+            remaining_budget = max(0, max_history - total_chars)
+            if remaining_budget == 0:
+                continue
+            content = content[-remaining_budget:]
             content_len = len(content)
         selected.append({"role": item["role"], "content": content})
         total_chars += content_len
@@ -80,7 +87,7 @@ def trim_messages_for_model(
 def weak_tool_answer(text: str) -> bool:
     """Проверить, является ли ответ модели пустым, отказом или сигналом ESCALATE."""
     normalized = " ".join(text.lower().split())
-    if not normalized or "escalate" in normalized:
+    if not normalized or re.search(r"(?<![a-zа-яё_-])escalate(?![a-zа-яё_-])", normalized):
         return True
     return bool(
         re.search(
@@ -113,17 +120,9 @@ def _precompute_math_block(last_user_text: str) -> str:
     )
     for cand in math_candidates:
         cand_clean = cand.strip(" ,.")
-        if not has_explicit_math_intent and cand_clean in {"16/9", "4/3", "21/9", "3/2", "1/1"}:
+        if not has_explicit_math_intent and re.fullmatch(r"\d{1,3}/\d{1,3}", cand_clean):
             continue
-        if re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", cand_clean) or re.search(
-            r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", cand_clean
-        ):
-            continue
-        if re.search(r"\b\d{1,3}(?:,\d{3})+\b", cand_clean):
-            continue
-        if re.search(r"^\+?\d[\d\s()-]{6,}\d$", cand_clean) and not re.search(
-            r"[+*/%]|(?:\s-\s)", cand_clean.lstrip("+")
-        ):
+        if _is_non_math_literal(cand_clean):
             continue
         only_hyphen_range = (
             "-" in cand_clean
@@ -320,10 +319,13 @@ def _stream_model_turn(
         interrupted = True
     except Exception as error:
         error_msg = str(error)
+        err_lower = error_msg.lower()
         if chat_arguments.get("tools") and (
             "XML syntax error" in error_msg
             or "status code: -1" in error_msg
-            or "tool" in error_msg.lower()
+            or "does not support tools" in err_lower
+            or "invalid tool" in err_lower
+            or "tool_calls" in err_lower
         ):
             return "", "", [], None, False, True
         raise error
@@ -362,6 +364,10 @@ def _escalate_weak_answer(
         )
     except KeyboardInterrupt:
         return answer, finalize_stats(aggregate_stats, request_started_ns), True
+
+    if escalated.startswith("ESCALATE_ERROR:"):
+        render_message(escalated, role="notice")
+        return "", finalize_stats(aggregate_stats, request_started_ns), False
 
     render_message("Antigravity ›", role="assistant_label")
     render_message(escalated, role="assistant")
@@ -543,7 +549,20 @@ def generate_answer(
             tool_rounds_used == 1
             and round_tool_results
             and all(name in DIRECT_PASSTHROUGH_TOOLS for name, _ in round_tool_results)
+            and not any(
+                name == "calculate_expression" and result.startswith("Ошибка")
+                for name, result in round_tool_results
+            )
         ):
+            escalate_errors = [
+                result
+                for name, result in round_tool_results
+                if name == "ask_antigravity" and result.startswith("ESCALATE_ERROR:")
+            ]
+            if escalate_errors:
+                for err_msg in escalate_errors:
+                    render_message(err_msg, role="notice")
+                return "", finalize_stats(aggregate_stats, request_started_ns), False
             answer = "\n\n".join(
                 result
                 for _, result in round_tool_results

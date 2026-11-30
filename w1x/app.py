@@ -1,5 +1,4 @@
 """Главный интерфейс приложения W1x и цикл интерактивного диалога."""
-import re
 import sys
 import time
 
@@ -10,7 +9,7 @@ from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
-    load_current_chat,
+    load_current_chat_with_status,
     save_current_chat,
 )
 from .cli import run_cli_oneshot
@@ -21,7 +20,6 @@ from .commands import (
     handle_pull_cmd,
     handle_testpy_cmd,
     handle_think_cmd,
-    handle_undo_cmd,
     handle_workspace_cmd,
     looks_like_launch_command,
     print_tools_panel,
@@ -66,7 +64,11 @@ from .terminal import (
     show_terminal_emoji_hint,
 )
 from .testpy import run_interactive_python_test
-from .tools.antigravity import run_agy_for_user, should_auto_escalate
+from .tools.antigravity import (
+    is_explicit_agy_request,
+    run_agy_for_user,
+    should_auto_escalate,
+)
 
 __all__ = [
     "GLOBAL_PULL_MANAGER",
@@ -88,7 +90,6 @@ _run_cli_oneshot = run_cli_oneshot
 _dispatch_slash_command = dispatch_slash_command
 _handle_memory_cmd = handle_memory_cmd
 _handle_testpy_cmd = handle_testpy_cmd
-_handle_undo_cmd = handle_undo_cmd
 _handle_pull_cmd = handle_pull_cmd
 _handle_think_cmd = handle_think_cmd
 _handle_workspace_cmd = handle_workspace_cmd
@@ -103,7 +104,7 @@ def installed_models() -> list[str]:
 def shutdown() -> None:
     """Выгрузить активные модели перед завершением CLI."""
     console.print()
-    unloaded = reset_all_models()
+    unloaded = reset_all_models(wait_timeout=5.0)
     if unloaded:
         console.print(f"[dim]Модели выгружены из памяти: {', '.join(unloaded)}[/dim]")
     else:
@@ -164,7 +165,11 @@ def _try_memory_shortcut(prompt: str, state: SessionState) -> bool:
 
     if looks_like_memory_question(prompt):
         memory_answer = recall_facts(prompt)
-        if "нет подходящего факта" not in memory_answer and not memory_answer.endswith("пуста."):
+        if (
+            not memory_answer.startswith("Ошибка:")
+            and "нет подходящего факта" not in memory_answer
+            and not memory_answer.endswith("пуста.")
+        ):
             return _emit_memory_reply(prompt, memory_answer, state)
 
     return False
@@ -240,11 +245,12 @@ def _run_interactive_chat(model: str) -> int:
     """Запустить основной интерактивный цикл чата с выбранной моделью."""
     start_background_preload(model)
 
-    system_prompt, messages = load_current_chat()
+    system_prompt, messages, chat_loaded_ok = load_current_chat_with_status()
     ACTIVE_SESSION_DATA["messages"] = messages
     ACTIVE_SESSION_DATA["system_prompt"] = system_prompt
     migrated_facts = migrate_explicit_memory(messages)
-    save_current_chat(system_prompt, messages)
+    if chat_loaded_ok:
+        save_current_chat(system_prompt, messages)
 
     last_response = next(
         (
@@ -310,14 +316,7 @@ def _run_interactive_chat(model: str) -> int:
                 continue
 
             if command != "/retry" and should_auto_escalate(prompt):
-                is_explicit_agy = bool(
-                    re.search(r"\b(?:agy|антигравити)\b", prompt.casefold())
-                    or re.search(
-                        r"\b(?:передай|эскалируй|спроси|отдай)\w*\b.*\b(?:старш|сильн|другой)\w*\s+(?:ии|модел)",
-                        prompt.casefold(),
-                    )
-                )
-                if not is_explicit_agy:
+                if not is_explicit_agy_request(prompt):
                     console.print(
                         "\n[cyan]💡 Запрос похож на сложную задачу для старшей модели.[/cyan]"
                     )
