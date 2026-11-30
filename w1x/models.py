@@ -31,65 +31,107 @@ def model_name(item: Any) -> str | None:
     return str(raw) if raw else None
 
 
+def _fetch_installed_models_unlocked(
+    *, show_error: bool = True
+) -> tuple[list[str], Exception | None]:
+    global LAST_LIST_ERROR
+    try:
+        names = [model_name(item) for item in ollama_list().models]
+        clean_names = [name for name in names if name]
+        with _LIST_LOCK:
+            LAST_LIST_ERROR = None
+        return clean_names, None
+    except Exception as error:
+        with _LIST_LOCK:
+            LAST_LIST_ERROR = error
+        if show_error:
+            err_str = str(error).lower()
+            if any(w in err_str for w in ("connection", "connect", "refused", "111", "10061")):
+                console.print(
+                    Panel(
+                        "[bold red]❌ Не удалось подключиться к серверу Ollama.[/bold red]\n\n"
+                        "• Убедитесь, что [bold green]Ollama[/bold green] запущена в Windows (значок в трее рядом с часами).\n"
+                        "• Если Ollama ещё не установлена — скачайте её с официального сайта: [bold cyan]https://ollama.com[/bold cyan]",
+                        title="[bold]Сервер Ollama недоступен[/bold]",
+                        border_style="red",
+                        padding=(1, 2),
+                    )
+                )
+            else:
+                console.print(f"[red]Не удалось получить список моделей: {escape_markup(str(error))}[/red]")
+        return [], error
+
+
 def installed_models(*, show_error: bool = True) -> list[str]:
     """Вернуть список установленных в Ollama моделей или [] при ошибке."""
-    global LAST_LIST_ERROR
-    with _LIST_LOCK:
-        try:
-            names = [model_name(item) for item in ollama_list().models]
-            clean_names = [name for name in names if name]
-            LAST_LIST_ERROR = None
-            return clean_names
-        except Exception as error:
-            LAST_LIST_ERROR = error
-            if show_error:
-                err_str = str(error).lower()
-                if any(w in err_str for w in ("connection", "connect", "refused", "111", "10061")):
-                    console.print(
-                        Panel(
-                            "[bold red]❌ Не удалось подключиться к серверу Ollama.[/bold red]\n\n"
-                            "• Убедитесь, что [bold green]Ollama[/bold green] запущена в Windows (значок в трее рядом с часами).\n"
-                            "• Если Ollama ещё не установлена — скачайте её с официального сайта: [bold cyan]https://ollama.com[/bold cyan]",
-                            title="[bold]Сервер Ollama недоступен[/bold]",
-                            border_style="red",
-                            padding=(1, 2),
-                        )
-                    )
-                else:
-                    console.print(f"[red]Не удалось получить список моделей: {escape_markup(str(error))}[/red]")
-            return []
+    names, _ = _fetch_installed_models_unlocked(show_error=show_error)
+    return names
+
+
+_DEFAULT_INSTALLED_MODELS = installed_models
 
 
 def get_installed_models_with_status(
     *, show_error: bool = True
 ) -> tuple[list[str], Exception | None]:
     """Получить список установленных в Ollama моделей и объект ошибки (если возникла)."""
-    names = installed_models(show_error=show_error)
-    return names, LAST_LIST_ERROR
+    global LAST_LIST_ERROR
+    if installed_models is _DEFAULT_INSTALLED_MODELS:
+        return _fetch_installed_models_unlocked(show_error=show_error)
+    with _LIST_LOCK:
+        LAST_LIST_ERROR = None
+    try:
+        names = installed_models(show_error=show_error)
+    except TypeError:
+        names = installed_models()
+    with _LIST_LOCK:
+        err = LAST_LIST_ERROR
+    return names, err
 
 
-def running_models() -> list[str]:
-    """Вернуть список моделей, загруженных сейчас в память VRAM."""
+def running_models_with_status() -> tuple[list[str], Exception | None]:
+    """Вернуть список моделей в VRAM и ошибку запроса, если Ollama недоступна."""
     try:
         return [
             name
             for item in ps().models
             if (name := model_name(item))
-        ]
-    except Exception:
-        return []
+        ], None
+    except Exception as error:
+        logging.getLogger("w1x").warning("Failed to query running models: %s", error)
+        return [], error
+
+
+def running_models() -> list[str]:
+    """Вернуть список моделей, загруженных сейчас в память VRAM."""
+    names, _ = running_models_with_status()
+    return names
+
+
+def unload_all_models_with_status() -> tuple[list[str], Exception | None]:
+    """Выгрузить активные модели из VRAM и вернуть список и ошибку подключения (если была)."""
+    active, error = running_models_with_status()
+    if error is not None:
+        return [], error
+    unloaded: list[str] = []
+    last_error: Exception | None = None
+    for name in active:
+        try:
+            generate(model=name, prompt="", keep_alive=0)
+            unloaded.append(name)
+        except Exception as err:
+            last_error = err
+            logging.getLogger("w1x").warning("Failed to unload model %s: %s", name, err)
+    return unloaded, last_error
 
 
 def unload_all_models() -> list[str]:
     """Выгрузить все активные модели из VRAM."""
-    unloaded: list[str] = []
-    for name in running_models():
-        try:
-            generate(model=name, prompt="", keep_alive=0)
-            unloaded.append(name)
-        except Exception:
-            pass
+    unloaded, _ = unload_all_models_with_status()
     return unloaded
+
+
+_DEFAULT_UNLOAD_ALL_MODELS = unload_all_models
 
 
 def register_console_ctrl_handler() -> None:
@@ -119,17 +161,28 @@ def register_console_ctrl_handler() -> None:
         pass
 
 
-def reset_all_models(show_message: bool = False) -> list[str]:
+def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -> list[str]:
     """Выгрузить модели из памяти и при необходимости вывести результат пользователю."""
     global _CURRENT_PRELOAD
+    cancelled_task: PreloadTask | None = None
     with _PRELOAD_LOCK:
         if _CURRENT_PRELOAD is not None:
             _CURRENT_PRELOAD.cancelled = True
+            cancelled_task = _CURRENT_PRELOAD
             _CURRENT_PRELOAD = None
-    unloaded = unload_all_models()
+    if wait_timeout > 0 and cancelled_task is not None:
+        cancelled_task.event.wait(timeout=wait_timeout)
+    if unload_all_models is _DEFAULT_UNLOAD_ALL_MODELS:
+        unloaded, error = unload_all_models_with_status()
+    else:
+        unloaded, error = unload_all_models(), None
     if show_message:
         if unloaded:
             console.print(f"[green]✓ Модели выгружены из VRAM:[/green] {', '.join(unloaded)}")
+        elif error is not None:
+            console.print(f"[yellow]Не удалось связаться с Ollama для выгрузки VRAM: {escape_markup(str(error))}[/yellow]")
+        elif cancelled_task is not None and not cancelled_task.event.is_set():
+            console.print("[dim]Отменяю фоновый прогрев модели — выгрузка завершится автоматически.[/dim]")
         else:
             console.print("[dim]Активных моделей в VRAM не найдено.[/dim]")
     return unloaded
@@ -212,8 +265,13 @@ def _background_preload_worker(task: PreloadTask) -> None:
 def start_background_preload(name: str) -> None:
     """Запустить фоновый прогрев указанной модели в отдельном потоке."""
     global _CURRENT_PRELOAD
+    norm_name = _normalize_model_tag(name)
     with _PRELOAD_LOCK:
-        if _CURRENT_PRELOAD is not None and _CURRENT_PRELOAD.name == name and not _CURRENT_PRELOAD.event.is_set():
+        if (
+            _CURRENT_PRELOAD is not None
+            and _normalize_model_tag(_CURRENT_PRELOAD.name) == norm_name
+            and not _CURRENT_PRELOAD.event.is_set()
+        ):
             return
         if _CURRENT_PRELOAD is not None and not _CURRENT_PRELOAD.event.is_set():
             _CURRENT_PRELOAD.cancelled = True
@@ -236,7 +294,7 @@ def wait_for_model_ready(name: str | None = None) -> None:
         task = _CURRENT_PRELOAD
     if task is None:
         return
-    if name and task.name != name:
+    if name and _normalize_model_tag(task.name) != _normalize_model_tag(name):
         return
 
     if task.event.is_set():

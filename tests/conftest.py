@@ -1,13 +1,14 @@
 """Изоляция тестового окружения от пользовательской директории ~/.w1x."""
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from w1x import config, models
+from w1x import config, models, prompts
 
 
 @pytest.fixture(autouse=True)
-def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory) -> None:
+def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Гарантирует, что тесты никогда не читают и не модифицируют файлы в ~/.w1x."""
     test_data_dir = tmp_path / "w1x_test_data"
     test_chat_dir = test_data_dir / "chats"
@@ -23,4 +24,9 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: pytes
     monkeypatch.setattr(models, "generate", lambda **kwargs: None)
 
     config.ACTIVE_SESSION_DATA.clear()
+    config.ACTIVE_SESSION_DATA["messages"] = []
+    config.ACTIVE_SESSION_DATA["system_prompt"] = ""
     config.ACTIVE_FILE_ROOT = None
+    models.LAST_LIST_ERROR = None
+    models._CURRENT_PRELOAD = None
+    prompts.set_undo_persist_callback(None)

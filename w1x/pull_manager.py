@@ -31,6 +31,7 @@ class DownloadTask:
         self.speed = "0.0 MB/s"
         self.status_msg = "В очереди"
         self.error_msg = ""
+        self.cancelled = False
 
     @property
     def error(self) -> str:
@@ -84,7 +85,6 @@ class AsyncPullManager:
     def _fetch_installed_set(self) -> set[str] | None:
         from . import models
 
-        models.LAST_LIST_ERROR = None
         if hasattr(models, "get_installed_models_with_status"):
             try:
                 names, err = models.get_installed_models_with_status(show_error=False)
@@ -93,20 +93,25 @@ class AsyncPullManager:
                 return set(names)
             except TypeError:
                 pass
+        with getattr(models, "_LIST_LOCK", threading.Lock()):
+            models.LAST_LIST_ERROR = None
         try:
             names = models.installed_models(show_error=False)
         except TypeError:
             names = models.installed_models()
-        if getattr(models, "LAST_LIST_ERROR", None) is not None:
+        with getattr(models, "_LIST_LOCK", threading.Lock()):
+            list_err = getattr(models, "LAST_LIST_ERROR", None)
+        if list_err is not None:
             return None
         return set(names)
 
-    def refresh_installed(self, force: bool = False) -> set[str]:
-        """Обновить кэш установленных моделей из Ollama вне мьютекса."""
+    def refresh_installed_with_status(self, force: bool = False) -> tuple[set[str], bool]:
+        """Обновить кэш установленных моделей и вернуть (набор, флаг_ошибки)."""
         now = time.monotonic()
         with self._lock:
             if not force and self._last_fetch_failed and (now - self._last_fetch_time < 3.0):
-                return set(self._installed_cache) if self._installed_cache is not None else set()
+                cached = set(self._installed_cache) if self._installed_cache is not None else set()
+                return cached, True
 
         fetched = self._fetch_installed_set()
         now = time.monotonic()
@@ -122,9 +127,15 @@ class AsyncPullManager:
                     name for name, t in self.tasks.items() if t.status == "completed"
                 )
                 self._last_fetch_failed = False
-            else:
-                self._last_fetch_failed = True
-            return set(self._installed_cache) if self._installed_cache is not None else set()
+                return set(self._installed_cache), False
+            self._last_fetch_failed = True
+            cached = set(self._installed_cache) if self._installed_cache is not None else set()
+            return cached, True
+
+    def refresh_installed(self, force: bool = False) -> set[str]:
+        """Обновить кэш установленных моделей из Ollama вне мьютекса."""
+        names, _ = self.refresh_installed_with_status(force=force)
+        return names
 
     def get_installed(self) -> set[str]:
         """Вернуть копию набора установленных моделей."""
@@ -227,6 +238,26 @@ class AsyncPullManager:
             queued = len(self.queue)
             return downloading, queued
 
+    def get_active_snapshots(self) -> list[tuple[str, PullTaskSnapshot]]:
+        """Вернуть потокобезопасный снимок всех активных (downloading) задач."""
+        with self._lock:
+            return [
+                (
+                    name,
+                    {
+                        "status": task.status,
+                        "percentage": task.percentage,
+                        "speed": task.speed,
+                        "status_msg": task.status_msg,
+                        "error_msg": task.error_msg,
+                        "completed_bytes": task.completed_bytes,
+                        "total_bytes": task.total_bytes,
+                    },
+                )
+                for name, task in self.tasks.items()
+                if task.status == "downloading"
+            ]
+
     def run_cli_pull(self, model_names: list[str]) -> bool:
         """Скачать список моделей последовательно в одной общей очереди с прогресс-баром."""
         ordered_names: list[str] = []
@@ -244,10 +275,8 @@ class AsyncPullManager:
             console.print("[yellow]Очередь загрузки пуста.[/yellow]")
             return False
 
-        from . import models
-
-        self.refresh_installed(force=True)
-        if models.LAST_LIST_ERROR is not None:
+        _, list_failed = self.refresh_installed_with_status(force=True)
+        if list_failed:
             return False
         console.print(f"\n[cyan]Очередь загрузки:[/cyan] {len(ordered_names)} моделей")
         tracked: list[str] = []
@@ -342,15 +371,22 @@ class AsyncPullManager:
         return not failed and not missing
 
     def abort(self) -> None:
-        """Остановить очередь загрузок и пометить ожидающие задачи отменёнными."""
+        """Остановить очередь загрузок и пометить активную и ожидающие задачи отменёнными."""
         with self._lock:
             self._aborted = True
+            for active_task in self.tasks.values():
+                if active_task.status == "downloading":
+                    active_task.cancelled = True
+                    active_task.status = "error"
+                    active_task.error_msg = "Загрузка отменена пользователем"
+                    active_task.status_msg = "Отменено"
             for model_name in self.queue:
-                task = self.tasks.get(model_name)
-                if task and task.status == "queued":
-                    task.status = "error"
-                    task.error_msg = "Загрузка отменена пользователем"
-                    task.status_msg = "Отменено"
+                queued_task = self.tasks.get(model_name)
+                if queued_task and queued_task.status == "queued":
+                    queued_task.cancelled = True
+                    queued_task.status = "error"
+                    queued_task.error_msg = "Загрузка отменена пользователем"
+                    queued_task.status_msg = "Отменено"
             self.queue.clear()
 
     def _worker_loop(self) -> None:
@@ -361,18 +397,26 @@ class AsyncPullManager:
                     break
                 current_model = self.queue.pop(0)
                 task = self.tasks.get(current_model)
-                if not task:
+                if not task or task.cancelled or self._aborted:
+                    if task and (task.cancelled or self._aborted):
+                        task.cancelled = True
+                        task.status = "error"
+                        task.error_msg = "Загрузка отменена пользователем"
+                        task.status_msg = "Отменено"
                     continue
                 task.status = "downloading"
                 task.status_msg = "Подключение..."
 
             last_calc_time = time.monotonic()
             last_bytes = 0
+            stream: Any = None
 
             try:
-                for chunk in pull(current_model, stream=True):
+                stream = pull(current_model, stream=True)
+                for chunk in stream:
                     with self._lock:
-                        if self._aborted:
+                        if self._aborted or task.cancelled:
+                            task.cancelled = True
                             task.status = "error"
                             task.error_msg = "Загрузка отменена пользователем"
                             task.status_msg = "Отменено"
@@ -393,6 +437,8 @@ class AsyncPullManager:
                         last_bytes = completed
 
                     with self._lock:
+                        if task.cancelled or self._aborted:
+                            break
                         if total > 0:
                             task.completed_bytes = completed
                             task.total_bytes = total
@@ -401,18 +447,31 @@ class AsyncPullManager:
                             task.status_msg = status
 
                 with self._lock:
-                    if not self._aborted and task.status != "error":
+                    if not self._aborted and not task.cancelled and task.status != "error":
                         task.status = "completed"
                         task.percentage = 100.0
                         task.status_msg = "Установлена"
                         if self._installed_cache is not None:
                             self._installed_cache.add(current_model)
+                    elif (self._aborted or task.cancelled) and task.status == "downloading":
+                        task.cancelled = True
+                        task.status = "error"
+                        task.error_msg = "Загрузка отменена пользователем"
+                        task.status_msg = "Отменено"
 
             except Exception as err:
                 with self._lock:
                     task.status = "error"
                     task.error_msg = str(err)
                     task.status_msg = f"Ошибка: {err}"
+            finally:
+                if stream is not None:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
 
 
 GLOBAL_PULL_MANAGER = AsyncPullManager()
