@@ -28,7 +28,7 @@ def _is_path_allowed(path: Path, root: Path) -> bool:
         return False
     parts = relative.parts
     for part in parts:
-        if part in _EXCLUDED_WORKSPACE_DIRS:
+        if part.casefold() in _EXCLUDED_WORKSPACE_DIRS:
             return False
         if part.startswith("."):
             return False
@@ -42,7 +42,10 @@ def _is_path_allowed(path: Path, root: Path) -> bool:
 
 def set_file_workspace(path_text: str) -> Path:
     """Установить корневую директорию workspace в config."""
-    path = Path(path_text).expanduser().resolve(strict=True)
+    cleaned = str("" if path_text is None else path_text).strip()
+    if not cleaned:
+        raise ValueError("Укажите путь к папке проекта.")
+    path = Path(cleaned).expanduser().resolve(strict=True)
     if not path.is_dir():
         raise ValueError("Указанный путь не является папкой.")
     config.ACTIVE_FILE_ROOT = path
@@ -83,7 +86,7 @@ def list_project_files(relative_path: str = ".") -> str:
     for root_dir, dirnames, filenames in os.walk(str(directory)):
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in _EXCLUDED_WORKSPACE_DIRS and not d.startswith(".")
+            if d.casefold() not in _EXCLUDED_WORKSPACE_DIRS and not d.startswith(".")
         ]
         dir_path = Path(root_dir)
         for fname in sorted(filenames):
@@ -92,6 +95,8 @@ def list_project_files(relative_path: str = ".") -> str:
                 resolved = file_path.resolve(strict=True)
                 resolved.relative_to(root)
             except (OSError, ValueError):
+                continue
+            if not _is_path_allowed(resolved, root):
                 continue
             if resolved.is_file():
                 files.append(str(resolved.relative_to(root)))

@@ -65,9 +65,11 @@ def run_python_code(code: str, purpose: str, inputs: str = "") -> str:
     with tempfile.TemporaryDirectory(prefix="ollama-python-", ignore_cleanup_errors=True) as temp_dir:
         try:
             has_inputs = inputs is not None and str(inputs) != ""
+            raw_inputs = str(inputs)
+            stdin_payload = (raw_inputs if raw_inputs.endswith("\n") else raw_inputs + "\n").encode("utf-8")
             completed = subprocess.run(
                 [sys.executable, "-I", "-X", "utf8", "-c", code],
-                input=(str(inputs) + "\n").encode("utf-8") if has_inputs else None,
+                input=stdin_payload if has_inputs else None,
                 stdin=None if has_inputs else subprocess.DEVNULL,
                 cwd=temp_dir,
                 capture_output=True,

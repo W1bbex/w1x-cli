@@ -1,0 +1,197 @@
+"""Регрессионные тесты безопасности, атомарного хранения и инструментов."""
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from w1x import app, chat_store, config
+from w1x.tools import antigravity, datetime_tool, math_tool, workspace
+
+
+def test_math_tool_rejects_nested_power_explosion_fast():
+    res_big = math_tool.calculate_expression("(10**999)**999")
+    assert res_big.startswith("Ошибка")
+
+    res_tiny = math_tool.calculate_expression("(10**-999)**999")
+    assert res_tiny.startswith("Ошибка")
+
+    assert math_tool.calculate_expression("2**100") == str(2**100)
+
+
+def test_workspace_list_filters_dotfiles_keys_symlinks_and_case(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "main.py").write_text("print(1)\n", encoding="utf-8")
+    (project / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (project / "prod.key").write_text("PRIVATE\n", encoding="utf-8")
+    (project / "id_ed25519").write_text("KEY\n", encoding="utf-8")
+
+    venv_upper = project / "VENV"
+    venv_upper.mkdir()
+    (venv_upper / "site.py").write_text("x = 1\n", encoding="utf-8")
+
+    git_dir = project / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+
+    link_path = project / "leaked_link.txt"
+    try:
+        os.symlink(git_dir / "config", link_path)
+    except OSError:
+        pass
+
+    workspace.set_file_workspace(str(project))
+    listing = workspace.list_project_files(".")
+    assert "main.py" in listing
+    assert ".env" not in listing
+    assert "prod.key" not in listing
+    assert "id_ed25519" not in listing
+    assert "site.py" not in listing
+    assert "leaked_link.txt" not in listing
+
+
+def test_workspace_rejects_empty_path():
+    with pytest.raises(ValueError):
+        workspace.set_file_workspace("")
+    with pytest.raises(ValueError):
+        workspace.set_file_workspace("   ")
+
+
+def test_load_current_chat_with_status_preserves_file_on_oserror(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    original_payload = {
+        "version": 1,
+        "system_prompt": "sys",
+        "custom_system_prompt": False,
+        "messages": [{"role": "user", "content": "важное сообщение"}],
+    }
+    chat_file.write_text(json.dumps(original_payload, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    original_read_text = Path.read_text
+
+    def fail_on_chat_read(self: Path, *args, **kwargs):
+        if self == chat_file:
+            raise PermissionError("locked by antivirus")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_on_chat_read)
+    prompt, messages, ok = chat_store.load_current_chat_with_status()
+    assert ok is False
+    assert prompt == config.DEFAULT_SYSTEM_PROMPT
+    assert len(messages) == 1
+
+    monkeypatch.setattr(Path, "read_text", original_read_text)
+    restored = json.loads(chat_file.read_text(encoding="utf-8"))
+    assert restored["messages"][0]["content"] == "важное сообщение"
+
+
+def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeypatch):
+    saved_calls: list[tuple[str, list]] = []
+
+    monkeypatch.setattr(app, "start_background_preload", lambda _: None)
+    monkeypatch.setattr(
+        app,
+        "load_current_chat_with_status",
+        lambda: (config.DEFAULT_SYSTEM_PROMPT, [{"role": "system", "content": "sys"}], False),
+    )
+    monkeypatch.setattr(app, "migrate_explicit_memory", lambda _: 0)
+    monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+    monkeypatch.setattr(app, "print_header", lambda _: None)
+    monkeypatch.setattr(app, "shutdown", lambda: None)
+    monkeypatch.setattr(app, "read_input", lambda: (_ for _ in ()).throw(EOFError()))
+
+    rc = app._run_interactive_chat("qwen3.5:4b")
+    assert rc == 0
+    assert saved_calls == []
+
+
+def test_atomic_write_text_uses_unique_temp_file(tmp_path, monkeypatch):
+    target = tmp_path / "config.json"
+    created_paths: list[Path] = []
+    orig_replace = Path.replace
+
+    def tracking_replace(self: Path, dst: Path):
+        created_paths.append(self)
+        return orig_replace(self, dst)
+
+    monkeypatch.setattr(Path, "replace", tracking_replace)
+    config.atomic_write_text(target, '{"a": 1}')
+    config.atomic_write_text(target, '{"a": 2}')
+
+    assert len(created_paths) == 2
+    assert created_paths[0] != created_paths[1]
+    assert created_paths[0].name != "config.tmp"
+    assert target.read_text(encoding="utf-8") == '{"a": 2}'
+
+
+def test_antigravity_redacts_bearer_stderr_and_sanitizes_cmd_newlines(monkeypatch):
+    captured_cmds: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = None
+            self.returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout=None):
+            return "", "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.cmd")
+    monkeypatch.setattr(antigravity.subprocess, "Popen", fake_popen)
+
+    res = antigravity.ask_antigravity("Header Authorization: Bearer supersecret_jwt_token_value")
+    assert "supersecret_jwt_token_value" not in res
+    assert "eyJhbGci" not in res
+    assert "[СЕКРЕТ СКРЫТ]" in res
+    if os.name == "nt":
+        assert "\n" not in captured_cmds[0][2]
+
+
+def test_antigravity_cancel_invokes_tree_kill(monkeypatch):
+    killed_pids: list[int] = []
+
+    class FakeProc:
+        pid = 424242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            killed_pids.append(self.pid)
+
+    run_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        antigravity.subprocess,
+        "run",
+        lambda cmd, **kwargs: run_calls.append(cmd) or SimpleNamespace(returncode=0),
+    )
+
+    with config.ACTIVE_AGY_LOCK:
+        config.ACTIVE_AGY_PROCESS = FakeProc()  # type: ignore[assignment]
+    try:
+        antigravity.cancel_active_agy()
+    finally:
+        with config.ACTIVE_AGY_LOCK:
+            config.ACTIVE_AGY_PROCESS = None
+
+    assert 424242 in killed_pids
+    if os.name == "nt":
+        assert any("taskkill" in c[0] and "424242" in c for c in run_calls)
+
+
+def test_datetime_tool_accepts_date_only_iso_string():
+    res = json.loads(datetime_tool.calculate_datetime(days=2, base_datetime="2026-05-01"))
+    assert "error" not in res
+    assert res["result"].startswith("2026-05-03T00:00:00")

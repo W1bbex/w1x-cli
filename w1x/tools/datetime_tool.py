@@ -1,7 +1,7 @@
 """Инструмент и парсер запросов даты и времени."""
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 WEEKDAYS_RU = [
@@ -104,7 +104,11 @@ def calculate_datetime(
             raw_iso = str(base_datetime).strip()
             if raw_iso.endswith(("Z", "z")):
                 raw_iso = raw_iso[:-1] + "+00:00"
-            now = datetime.fromisoformat(raw_iso)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_iso):
+                parsed_date = date.fromisoformat(raw_iso)
+                now = datetime(parsed_date.year, parsed_date.month, parsed_date.day)
+            else:
+                now = datetime.fromisoformat(raw_iso)
             if now.tzinfo is None:
                 now = now.replace(tzinfo=system_now.tzinfo)
             now = now.replace(microsecond=0)

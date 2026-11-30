@@ -2,9 +2,11 @@
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Sequence
+from typing import Any
 
 from .. import config
 from ..terminal import render_message, run_with_spinner
@@ -13,8 +15,9 @@ from ..types import ChatMessage
 _SECRET_PATTERNS = [
     re.compile(
         r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization)\b"
-        r"\s*[:=]\s*([^\s,;]{8,})"
+        r"\s*[:=]\s*(?:bearer\s+)?([^\s,;]{8,})"
     ),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"),
     re.compile(r"\b(?:sk|ghp|github_pat)[_-][A-Za-z0-9_-]{16,}\b"),
     re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----"),
 ]
@@ -30,6 +33,36 @@ def _redact_secrets(text: str) -> str:
 _AGY_CANCELLED = False
 
 
+def _kill_process_tree(process: Any) -> None:
+    """Завершить процесс agy вместе с дочерним деревом процессов."""
+    pid = getattr(process, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    elif os.name != "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            getpgid_fn = getattr(os, "getpgid", None)
+            killpg_fn = getattr(os, "killpg", None)
+            if callable(getpgid_fn) and callable(killpg_fn):
+                pgid = getpgid_fn(pid)
+                killpg_fn(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except Exception:
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
 def cancel_active_agy() -> None:
     """Немедленно завершить активный процесс agy, если он ещё выполняется."""
     global _AGY_CANCELLED
@@ -37,10 +70,7 @@ def cancel_active_agy() -> None:
         _AGY_CANCELLED = True
         process = config.ACTIVE_AGY_PROCESS
     if process is not None and process.poll() is None:
-        try:
-            process.kill()
-        except OSError:
-            pass
+        _kill_process_tree(process)
 
 
 def ask_antigravity(task: str, context: str = "") -> str:
@@ -82,31 +112,38 @@ def ask_antigravity(task: str, context: str = "") -> str:
 
     with tempfile.TemporaryDirectory(prefix="w1x-agy-") as temp_dir:
         process: subprocess.Popen[str] | None = None
+        cli_prompt = (
+            " ".join(prompt.splitlines())
+            if os.name == "nt" and executable.lower().endswith((".cmd", ".bat"))
+            else prompt
+        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": temp_dir,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": safe_environment,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         try:
             process = subprocess.Popen(
-                [executable, "-p", prompt],
-                cwd=temp_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=safe_environment,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                [executable, "-p", cli_prompt],
+                **popen_kwargs,
             )
             with config.ACTIVE_AGY_LOCK:
                 if _AGY_CANCELLED:
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(process)
                     return "ESCALATE_ERROR: Antigravity отменена пользователем."
                 config.ACTIVE_AGY_PROCESS = process
             stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
             return_code = process.returncode
         except subprocess.TimeoutExpired:
             if process is not None:
-                process.kill()
+                _kill_process_tree(process)
                 try:
                     process.communicate(timeout=2)
                 except Exception:
@@ -117,7 +154,7 @@ def ask_antigravity(task: str, context: str = "") -> str:
         finally:
             if process is not None and process.poll() is None:
                 try:
-                    process.kill()
+                    _kill_process_tree(process)
                     process.communicate(timeout=2)
                 except Exception:
                     pass
@@ -131,7 +168,7 @@ def ask_antigravity(task: str, context: str = "") -> str:
         combined_error = f"{error_text}\n{output}".lower()
         if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
             return "ESCALATE_ERROR: Antigravity запросила запрещённое действие; доступ не выдан."
-        details = (error_text or output or "без описания")[-1200:]
+        details = _redact_secrets((error_text or output or "без описания")[-1200:])
         return f"ESCALATE_ERROR: agy завершилась с кодом {return_code}: {details}"
     if not output:
         return "ESCALATE_ERROR: Antigravity не вернула текст."
@@ -145,18 +182,25 @@ def ask_antigravity(task: str, context: str = "") -> str:
     return output
 
 
-def should_auto_escalate(text: str) -> bool:
-    """Определить необходимость автоматической эскалации запроса в Antigravity."""
+def is_explicit_agy_request(text: str) -> bool:
+    """Определить явный запрос пользователя на передачу задачи в Antigravity."""
     normalized = " ".join(text.casefold().split())
     if re.search(r"\b(?:agy|антигравити)\b", normalized):
         return True
-    explicit = re.search(
-        r"\b(?:передай|эскалируй|спроси|отдай)\w*\b.*"
-        r"\b(?:старш|сильн|другой)\w*\s+(?:ии|модел)",
-        normalized,
+    return bool(
+        re.search(
+            r"\b(?:передай|эскалируй|спроси|отдай)\w*\b.*"
+            r"\b(?:старш|сильн|другой)\w*\s+(?:ии|модел)",
+            normalized,
+        )
     )
-    if explicit:
+
+
+def should_auto_escalate(text: str) -> bool:
+    """Определить необходимость автоматической эскалации запроса в Antigravity."""
+    if is_explicit_agy_request(text):
         return True
+    normalized = " ".join(text.casefold().split())
     large_code_task = (
         re.search(r"\b(?:проект|кодовая\s+база|репозитор)\w*\b", normalized)
         and re.search(

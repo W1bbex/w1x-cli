@@ -39,6 +39,9 @@ _UNARY_OPERATORS: dict[type[ast.unaryop], Callable[[Decimal], Decimal]] = {
 }
 
 
+_MAX_DECIMAL_EXPONENT = 1000
+
+
 def _evaluate_math_node(node: ast.AST, source: str = "") -> Decimal:
     if isinstance(node, ast.Expression):
         return _evaluate_math_node(node.body, source)
@@ -56,12 +59,16 @@ def _evaluate_math_node(node: ast.AST, source: str = "") -> Decimal:
         left = _evaluate_math_node(node.left, source)
         right = _evaluate_math_node(node.right, source)
         if isinstance(node.op, ast.Pow):
-            if abs(right) > 1000:
+            if abs(right) > _MAX_DECIMAL_EXPONENT:
                 raise ValueError("Слишком большая степень")
-            if right == int(right):
-                return left ** int(right)
-            return left ** right
-        return _BINARY_OPERATORS[type(node.op)](left, right)
+            result = left ** int(right) if right == int(right) else left ** right
+            if result.is_finite() and result != 0 and abs(result.adjusted()) > _MAX_DECIMAL_EXPONENT:
+                raise ValueError("Слишком большой порядок результата")
+            return result
+        result = _BINARY_OPERATORS[type(node.op)](left, right)
+        if result.is_finite() and result != 0 and abs(result.adjusted()) > _MAX_DECIMAL_EXPONENT * 2:
+            raise ValueError("Слишком большой порядок результата")
+        return result
     raise ValueError("Разрешены только числа, скобки и операции + - * / // % **")
 
 
@@ -74,6 +81,8 @@ def _format_math_result(val: Decimal | object) -> str:
         val_norm = val.normalize()
         if val_norm == 0:
             return "0"
+        if abs(val_norm.adjusted()) > _MAX_DECIMAL_EXPONENT:
+            return str(val_norm)
         _sign, _digits, exponent = val_norm.as_tuple()
         if isinstance(exponent, int) and exponent > 0:
             return str(int(val_norm))
