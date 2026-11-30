@@ -18,6 +18,7 @@ class UserConfig(TypedDict, total=False):
     keep_alive_minutes: int
     context_tokens: int
     stats_enabled: bool
+    memory_migrated: bool
 
 
 class StatsRecord(TypedDict, total=False):

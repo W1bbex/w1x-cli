@@ -1,7 +1,11 @@
 import json
 import logging
+import os
+import shutil
 import subprocess
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -55,38 +59,72 @@ def is_first_run() -> bool:
     return not CONFIG_FILE_PATH.exists()
 
 
-def load_user_config() -> UserConfig:
-    if not CONFIG_FILE_PATH.exists():
-        return dict(DEFAULT_CONFIG)  # type: ignore[return-value]
+def load_user_config_with_status() -> tuple[UserConfig, bool]:
+    """Загрузить конфиг и вернуть (словарь_настроек, признак_успеха_чтения)."""
     try:
+        if not CONFIG_FILE_PATH.exists():
+            return dict(DEFAULT_CONFIG), True  # type: ignore[return-value]
         data = json.loads(CONFIG_FILE_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
             cfg.update(data)
-            return cfg  # type: ignore[return-value]
+            return cfg, True  # type: ignore[return-value]
         logger.warning("Corrupted config file %s (expected JSON object); using defaults", CONFIG_FILE_PATH)
+        return dict(DEFAULT_CONFIG), False  # type: ignore[return-value]
     except Exception as exc:
         logger.warning("Failed to load config file %s: %s; using defaults", CONFIG_FILE_PATH, exc)
-    return dict(DEFAULT_CONFIG)  # type: ignore[return-value]
+        return dict(DEFAULT_CONFIG), False  # type: ignore[return-value]
+
+
+def load_user_config() -> UserConfig:
+    cfg, _ = load_user_config_with_status()
+    return cfg
+
+
+def quarantine_corrupted_file(target_path: Path) -> None:
+    """Переместить повреждённый файл состояния в карантин с уникальным временным штампом."""
+    try:
+        if target_path.exists():
+            corrupt_p = target_path.with_name(f"{target_path.stem}.corrupted.{time.time_ns()}.json")
+            shutil.move(target_path, corrupt_p)
+    except Exception:
+        try:
+            target_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def atomic_write_text(target_path: Path, content: str) -> None:
+    """Атомарно записать UTF-8 текст в файл через уникальное временное имя."""
+    if target_path.parent:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp",
+        dir=str(target_path.parent) if target_path.parent else None,
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        tmp_path.replace(target_path)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def save_user_config(cfg: UserConfig | dict[str, Any]) -> bool:
-    tmp_path = CONFIG_FILE_PATH.with_suffix(".tmp")
     try:
-        CONFIG_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path.write_text(
+        atomic_write_text(
+            CONFIG_FILE_PATH,
             json.dumps(cfg, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
-        tmp_path.replace(CONFIG_FILE_PATH)
         return True
     except Exception as exc:
         logger.warning("Failed to save config file %s: %s", CONFIG_FILE_PATH, exc)
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
         return False
 
 

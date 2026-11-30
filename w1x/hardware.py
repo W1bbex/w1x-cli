@@ -54,8 +54,6 @@ def detect_hardware() -> HardwareInfo:
                 hw["gpu_name"] = "Apple Silicon (Unified Memory)"
                 hw["vram_gb"] = hw["ram_gb"]
                 return hw
-            if brand:
-                hw["gpu_name"] = brand
         except Exception:
             pass
 

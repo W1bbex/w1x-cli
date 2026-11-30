@@ -14,7 +14,12 @@ def setup_logging(*, debug: bool = False) -> logging.Logger:
     logger = logging.getLogger("w1x")
     logger.setLevel(logging.DEBUG)
 
-    # Очищаем существующие обработчики
+    # Закрываем и очищаем существующие обработчики
+    for existing_handler in list(logger.handlers):
+        try:
+            existing_handler.close()
+        except Exception:
+            pass
     logger.handlers.clear()
 
     # Директория логов внутри DATA_DIR
@@ -39,7 +44,7 @@ def setup_logging(*, debug: bool = False) -> logging.Logger:
     if debug or os.environ.get("W1X_DEBUG") == "1":
         console_handler = logging.StreamHandler()
         console_handler.setLevel(logging.DEBUG)
-        console_handler.setFormatter(logging.Formatter("[dim]%(levelname)s: %(message)s[/dim]"))
+        console_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
         logger.addHandler(console_handler)
 
     return logger

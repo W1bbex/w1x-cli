@@ -7,7 +7,7 @@ from .types import SessionTotals, StatsRecord
 
 def format_duration(nanoseconds: int | float | None) -> str:
     """Форматировать длительность из наносекунд в читаемую строку."""
-    if not nanoseconds:
+    if nanoseconds is None:
         return "—"
     if nanoseconds < 1_000_000:
         return "<1 мс"
@@ -68,21 +68,31 @@ def merge_stats(
         return dict(step_stats)  # type: ignore[return-value]
 
     aggregate["prompt_tokens"] = max(
-        aggregate.get("prompt_tokens", 0),
-        step_stats.get("prompt_tokens", 0),
+        aggregate.get("prompt_tokens") or 0,
+        step_stats.get("prompt_tokens") or 0,
     )
     aggregate["output_tokens"] = (
-        aggregate.get("output_tokens", 0)
-        + step_stats.get("output_tokens", 0)
+        (aggregate.get("output_tokens") or 0)
+        + (step_stats.get("output_tokens") or 0)
     )
     aggregate["total_tokens"] = (
-        aggregate.get("prompt_tokens", 0)
-        + aggregate.get("output_tokens", 0)
+        (aggregate.get("prompt_tokens") or 0)
+        + (aggregate.get("output_tokens") or 0)
     )
     aggregate["eval_duration"] = (
-        aggregate.get("eval_duration", 0)
+        (aggregate.get("eval_duration") or 0)
         + (step_stats.get("eval_duration") or 0)
     )
+    if step_stats.get("load_duration") is not None:
+        aggregate["load_duration"] = (
+            (aggregate.get("load_duration") or 0)
+            + (step_stats.get("load_duration") or 0)
+        )
+    if step_stats.get("prompt_duration") is not None:
+        aggregate["prompt_duration"] = (
+            (aggregate.get("prompt_duration") or 0)
+            + (step_stats.get("prompt_duration") or 0)
+        )
     return aggregate
 
 
