@@ -2,8 +2,6 @@
 import json
 import re
 import secrets
-import shutil
-import time
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -44,26 +42,12 @@ def load_facts_with_status() -> tuple[list[MemoryFact], bool]:
             return [], True
         payload = json.loads(facts_p.read_text(encoding="utf-8"))
     except (ValueError, TypeError):
-        try:
-            corrupt_p = facts_p.with_name(f"{facts_p.stem}.corrupted.{int(time.time())}.json")
-            shutil.move(facts_p, corrupt_p)
-        except Exception:
-            try:
-                facts_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+        config.quarantine_corrupted_file(facts_p)
         return [], True
     except OSError:
         return [], False
     if not isinstance(payload, list):
-        try:
-            corrupt_p = facts_p.with_name(f"{facts_p.stem}.corrupted.{int(time.time())}.json")
-            shutil.move(facts_p, corrupt_p)
-        except Exception:
-            try:
-                facts_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+        config.quarantine_corrupted_file(facts_p)
         return [], True
     return [
         item  # type: ignore[misc]
@@ -84,21 +68,13 @@ def save_facts(facts: Sequence[MemoryFact]) -> bool:
     facts_p = _get_facts_path()
     if not facts_p:
         return False
-    temporary_path = facts_p.with_suffix(".tmp")
     try:
-        facts_p.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path.write_text(
+        config.atomic_write_text(
+            facts_p,
             json.dumps(facts, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
-        temporary_path.replace(facts_p)
         return True
     except OSError:
-        if temporary_path.exists():
-            try:
-                temporary_path.unlink()
-            except OSError:
-                pass
         return False
 
 
@@ -332,9 +308,12 @@ def is_memory_migrated() -> bool:
 
 
 def set_memory_migrated() -> None:
-    cfg = dict(config.load_user_config())
-    cfg["memory_migrated"] = True
-    config.save_user_config(cfg)
+    cfg, ok = config.load_user_config_with_status()
+    if not ok:
+        return
+    cfg_dict = dict(cfg)
+    cfg_dict["memory_migrated"] = True
+    config.save_user_config(cfg_dict)
 
 
 def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:

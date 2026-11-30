@@ -103,11 +103,11 @@ class SessionState:
     def rollback_last_turn(self) -> None:
         if self.messages and self.messages[-1].get("role") == "user":
             self.messages.pop()
+        self.last_response = next(
+            (item["content"] for item in reversed(self.messages) if item.get("role") == "assistant"),
+            "",
+        )
         self.sync_active_data()
-
-
-# Для обратной совместимости со старыми вызовами _SessionState
-_SessionState = SessionState
 
 
 def print_status(
@@ -121,7 +121,7 @@ def print_status(
     think_text = "выключен" if not think_mode else str(think_mode)
     turns = sum(message["role"] == "user" for message in messages)
     lines = [
-        f"Модель: [bold]{model}[/bold]",
+        f"Модель: [bold]{escape_markup(model)}[/bold]",
         "ИИ: [bold]W1x[/bold]  •  разработчик: [bold]W1bbex[/bold]",
         f"Сборка: [bold]{APP_VERSION}[/bold]",
         f"Thinking: [bold]{think_text}[/bold]",
@@ -153,7 +153,7 @@ def print_header(model: str) -> None:
     """Вывести стартовый баннер с активной моделью."""
     _get_console().print(
         Panel(
-            f"[bold green]{model}[/bold green]\n"
+            f"[bold green]{escape_markup(model)}[/bold green]\n"
             f"[dim]W1x CLI  •  v{APP_VERSION}[/dim]\n"
             "[dim]Enter — отправить  •  Shift+Enter — новая строка  •  "
             "/help — команды[/dim]",

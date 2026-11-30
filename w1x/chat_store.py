@@ -1,7 +1,5 @@
 """Хранение и восстановление истории диалога W1x."""
 import json
-import shutil
-import time
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -58,49 +56,32 @@ def save_current_chat(system_prompt: str, messages: Sequence[ChatMessage]) -> bo
     }
 
     target_path = config.CURRENT_CHAT_PATH
-    temporary_path = target_path.with_suffix(".tmp")
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path.write_text(
+        config.atomic_write_text(
+            target_path,
             json.dumps(state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
-        temporary_path.replace(target_path)
         return True
     except OSError as error:
-        if temporary_path.exists():
-            try:
-                temporary_path.unlink()
-            except OSError:
-                pass
         config.logger.warning("Failed to save chat history %s: %s", target_path, error)
         return False
 
 
 def _quarantine_corrupted_chat(target_path: Path) -> None:
     """Переместить повреждённый файл диалога в карантин перед сбросом."""
-    try:
-        if target_path.exists():
-            corrupt_p = target_path.with_name(f"{target_path.stem}.corrupted.{int(time.time())}.json")
-            shutil.move(target_path, corrupt_p)
-    except Exception:
-        try:
-            target_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+    config.quarantine_corrupted_file(target_path)
 
 
-def load_current_chat() -> tuple[str, list[ChatMessage]]:
-    """Восстановить сохранённый диалог или создать новый контекст."""
+def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
+    """Восстановить сохранённый диалог с признаком успешности чтения с диска."""
     target_path = config.CURRENT_CHAT_PATH
-    if not target_path.exists():
-        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT)
-
     try:
+        if not target_path.exists():
+            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
         state = json.loads(target_path.read_text(encoding="utf-8"))
         if not isinstance(state, dict):
             _quarantine_corrupted_chat(target_path)
-            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT)
+            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
         saved_system_prompt = state.get("system_prompt") or ""
         has_custom_prompt = state.get("custom_system_prompt") is True
         system_prompt = (
@@ -133,11 +114,17 @@ def load_current_chat() -> tuple[str, list[ChatMessage]]:
         return system_prompt, [
             {"role": "system", "content": system_prompt},
             *saved_messages[-config.MAX_SAVED_MESSAGES:],
-        ]
+        ], True
     except (ValueError, TypeError, AttributeError) as error:
         _quarantine_corrupted_chat(target_path)
         config.logger.warning("Corrupted chat history quarantined %s: %s", target_path, error)
-        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT)
+        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
     except OSError as error:
         config.logger.warning("Failed to restore chat history %s: %s", target_path, error)
-        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT)
+        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False
+
+
+def load_current_chat() -> tuple[str, list[ChatMessage]]:
+    """Восстановить сохранённый диалог или создать новый контекст."""
+    system_prompt, messages, _ = load_current_chat_with_status()
+    return system_prompt, messages

@@ -1,6 +1,7 @@
 """Управление prompt_toolkit-сессиями, горячими клавишами, подсказками и вводом пользователя."""
 import io
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 from typing import Any, cast
@@ -73,9 +74,13 @@ def _windows_shift_is_pressed() -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
 
         ctypes_mod: Any = ctypes
-        return bool(ctypes_mod.windll.user32.GetAsyncKeyState(0x10) & 0x8000)
+        get_key_state = ctypes_mod.windll.user32.GetAsyncKeyState
+        get_key_state.argtypes = [ctypes.c_int]
+        get_key_state.restype = wintypes.SHORT
+        return bool(get_key_state(0x10) & 0x8000)
     except Exception:
         return False
 
@@ -86,9 +91,13 @@ def _windows_ctrl_is_pressed() -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
 
         ctypes_mod: Any = ctypes
-        return bool(ctypes_mod.windll.user32.GetAsyncKeyState(0x11) & 0x8000)
+        get_key_state = ctypes_mod.windll.user32.GetAsyncKeyState
+        get_key_state.argtypes = [ctypes.c_int]
+        get_key_state.restype = wintypes.SHORT
+        return bool(get_key_state(0x11) & 0x8000)
     except Exception:
         return False
 
@@ -152,17 +161,33 @@ def _is_multiline_paste_event(event: Any) -> bool:
                     ]
 
                 ctypes_mod: Any = ctypes
+                peek_console = ctypes_mod.windll.kernel32.PeekConsoleInputW
+                peek_console.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                peek_console.restype = wintypes.BOOL
                 buffer_size = 16
                 records = (_INPUT_RECORD * buffer_size)()
                 read_count = wintypes.DWORD(0)
-                if ctypes_mod.windll.kernel32.PeekConsoleInputW(
+                if peek_console(
                     handle, records, buffer_size, ctypes.byref(read_count)
                 ):
+                    printable_keydowns = 0
                     for idx in range(read_count.value):
                         rec = records[idx]
                         if rec.EventType == 1 and rec.Event.KeyEvent.bKeyDown:
-                            _last_paste_burst_time = now
-                            return True
+                            ch = rec.Event.KeyEvent.uChar.UnicodeChar
+                            if ch in ("\r", "\n"):
+                                _last_paste_burst_time = now
+                                return True
+                            if ch and ch != "\x00":
+                                printable_keydowns += 1
+                    if printable_keydowns >= 2:
+                        _last_paste_burst_time = now
+                        return True
         except Exception:
             pass
 
@@ -233,12 +258,34 @@ def undo_and_restore_prompt(event: Any) -> None:
         buffer.cursor_position = len(buffer.text)
         return
 
+    if session_state is not None and hasattr(session_state, "undo_turn"):
+        state_messages: list[ChatMessage] = session_state.messages
+        last_user_prompt = ""
+        if state_messages and state_messages[-1].get("role") == "user":
+            last_user_prompt = state_messages[-1].get("content", "")
+        elif (
+            len(state_messages) >= 2
+            and state_messages[-1].get("role") == "assistant"
+            and state_messages[-2].get("role") == "user"
+        ):
+            last_user_prompt = state_messages[-2].get("content", "")
+        if session_state.undo_turn():
+            if callable(_undo_persist_callback):
+                _undo_persist_callback(session_state.system_prompt, session_state.messages)
+            if last_user_prompt:
+                buffer = event.app.current_buffer
+                buffer.text = last_user_prompt
+                buffer.cursor_position = len(buffer.text)
+        return
+
     messages: list[ChatMessage] = ACTIVE_SESSION_DATA.get("messages", [])
     system_prompt = str(ACTIVE_SESSION_DATA.get("system_prompt", "") or "")
     last_user_prompt = ""
+    removed = False
 
     if messages and messages[-1].get("role") == "user":
         last_user_prompt = messages.pop().get("content", "")
+        removed = True
     elif (
         len(messages) >= 2
         and messages[-1].get("role") == "assistant"
@@ -246,13 +293,15 @@ def undo_and_restore_prompt(event: Any) -> None:
     ):
         messages.pop()
         last_user_prompt = messages.pop().get("content", "")
+        removed = True
 
-    if last_user_prompt:
+    if removed:
         if callable(_undo_persist_callback):
             _undo_persist_callback(system_prompt, messages)
-        buffer = event.app.current_buffer
-        buffer.text = last_user_prompt
-        buffer.cursor_position = len(buffer.text)
+        if last_user_prompt:
+            buffer = event.app.current_buffer
+            buffer.text = last_user_prompt
+            buffer.cursor_position = len(buffer.text)
 
 
 @bindings.add("c-delete")
@@ -324,9 +373,8 @@ def copy_selection_or_abort(event: Any) -> None:
 
 @bindings.add("c-v", eager=True)
 def paste_clipboard(event: Any) -> None:
-    try:
-        text = _read_clipboard_text()
-    except Exception:
+    text = _read_clipboard_text()
+    if not text:
         event.app.output.bell()
         return
 
@@ -422,6 +470,11 @@ _secondary_session: PromptSession[str] | None = None
 
 
 def _create_prompt_session(*, with_repl_bindings: bool) -> PromptSession[str] | None:
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return None
+    except Exception:
+        return None
     kwargs: dict[str, Any] = (
         {
             "key_bindings": bindings,
@@ -436,12 +489,7 @@ def _create_prompt_session(*, with_repl_bindings: bool) -> PromptSession[str] | 
     try:
         return PromptSession(**kwargs)
     except Exception:
-        try:
-            from prompt_toolkit.output import DummyOutput
-
-            return PromptSession(output=DummyOutput(), **kwargs)
-        except Exception:
-            return None
+        return None
 
 
 def get_session() -> PromptSession[str] | None:
@@ -486,6 +534,9 @@ class _SessionProxy:
                 return cast(str, s.prompt(*args, **kwargs))
             except (io.UnsupportedOperation, ValueError, OSError):
                 pass
+            except Exception as exc:
+                if type(exc).__name__ != "NoConsoleScreenBufferError":
+                    raise
         prompt_text = _format_prompt_for_input(args[0]) if args else ""
         return input(prompt_text)
 
