@@ -68,9 +68,10 @@ def raw_terminal_mode() -> Any:
     should_restore = False
     try:
         if _UNIX_RAW_DEPTH == 0:
-            _UNIX_SAVED_ATTRS = termios_mod.tcgetattr(fd)
-            (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
+            saved_attrs = termios_mod.tcgetattr(fd)
+            _UNIX_SAVED_ATTRS = saved_attrs
             should_restore = True
+            (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
         _UNIX_RAW_DEPTH += 1
         yield
     finally:
@@ -121,6 +122,22 @@ def cooked_terminal_mode() -> Any:
                 pass
 
 
+def _read_csi_sequence(fd: int, select_mod: Any, first_char: str) -> str:
+    """Дочитать CSI-последовательность до финального байта 0x40-0x7E."""
+    seq = [first_char]
+    if 0x40 <= ord(first_char) <= 0x7E:
+        return first_char
+    for _ in range(16):
+        nxt = _read_unix_byte(fd, select_mod, 0.02)
+        if not nxt:
+            break
+        ch = nxt.decode("latin1")
+        seq.append(ch)
+        if 0x40 <= ord(ch) <= 0x7E:
+            break
+    return "".join(seq)
+
+
 def _poll_key_unix() -> str | None:
     import select
     import termios
@@ -159,26 +176,22 @@ def _poll_key_unix() -> str | None:
                 b3 = _read_unix_byte(fd, select, 0.02)
                 if not b3:
                     return None
-                ch3 = b3.decode("latin1")
-                if ch3 == "A":
+                csi = _read_csi_sequence(fd, select, b3.decode("latin1"))
+                if csi == "A":
                     return "UP"
-                if ch3 == "B":
+                if csi == "B":
                     return "DOWN"
-                if ch3 == "5":
-                    _read_unix_byte(fd, select, 0.02)
-                    return "PGUP"
-                if ch3 == "6":
-                    _read_unix_byte(fd, select, 0.02)
-                    return "PGDN"
-                if ch3 == "H":
+                if csi == "H":
                     return "HOME"
-                if ch3 == "F":
+                if csi == "F":
                     return "END"
-                if ch3 in ("1", "7"):
-                    _read_unix_byte(fd, select, 0.02)
+                if csi == "5~":
+                    return "PGUP"
+                if csi == "6~":
+                    return "PGDN"
+                if csi in ("1~", "7~"):
                     return "HOME"
-                if ch3 in ("4", "8"):
-                    _read_unix_byte(fd, select, 0.02)
+                if csi in ("4~", "8~"):
                     return "END"
             elif ch2 == "O":
                 b3 = _read_unix_byte(fd, select, 0.02)
@@ -201,6 +214,8 @@ def _poll_key_unix() -> str | None:
         if ch.isascii() and ch.isdigit():
             return ch
         return None
+    except KeyboardInterrupt:
+        return "EXIT"
     finally:
         if not in_managed_raw and old_settings is not None:
             try:
@@ -213,6 +228,9 @@ def poll_key_crossplatform() -> str | None:
     """Неблокирующее чтение навигационных клавиш на Windows и Unix-терминалах."""
     if not sys.stdin.isatty():
         return "EXIT"
-    if os.name == "nt":
-        return _poll_key_windows()
-    return _poll_key_unix()
+    try:
+        if os.name == "nt":
+            return _poll_key_windows()
+        return _poll_key_unix()
+    except KeyboardInterrupt:
+        return "EXIT"

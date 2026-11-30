@@ -124,7 +124,7 @@ def test_run_cli_oneshot_pull_routes_to_catalog_when_models_exist(monkeypatch):
     assert len(wait_called) == 1
 
 
-def test_run_cli_oneshot_multiword_commands_treated_as_llm_queries(monkeypatch):
+def test_run_cli_oneshot_multiword_commands_treated_as_llm_queries():
     """Команды 'config ...' и 'unload ...' из нескольких слов перенаправляются в модель."""
     generated_prompts = []
 
@@ -151,7 +151,7 @@ def test_run_cli_oneshot_multiword_commands_treated_as_llm_queries(monkeypatch):
     assert "unload memory query" in generated_prompts
 
 
-def test_run_cli_oneshot_negative_number_expressions(monkeypatch):
+def test_run_cli_oneshot_negative_number_expressions():
     """Отрицательные числа не вызывают ошибку неизвестного флага CLI."""
     generated_prompts = []
 

@@ -23,6 +23,7 @@ from .models import (
     running_models,
     save_last_model,
     unload_all_models,
+    unload_all_models_with_status,
 )
 from .prompts import secondary_session
 from .terminal import console
@@ -38,14 +39,20 @@ def render_models_panel(
     selected_idx: int,
     active_in_vram: AbstractSet[str],
     page_size: int = 10,
+    *,
+    interactive: bool = True,
 ) -> Panel:
     """Отрисовать панель моделей с подсветкой текущего курсора и пагинацией при длинном списке."""
     lines: list[str] = []
-    total_items = len(models) + 1
+    total_items = len(models) + (1 if interactive else 0)
     active_exact = set(active_in_vram)
     active_norm = {_normalize_model_tag(act) for act in active_in_vram}
 
-    if total_items > 12:
+    if total_items == 0:
+        lines.append("   [dim]Нет установленных моделей.[/dim]")
+        scroll_offset = 0
+        visible_end = 0
+    elif total_items > 12:
         scroll_offset = max(0, min(selected_idx - page_size // 2, total_items - page_size))
         visible_end = min(total_items, scroll_offset + page_size)
     else:
@@ -56,19 +63,21 @@ def render_models_panel(
         lines.append(f"   [dim cyan]▲  ... еще {scroll_offset} выше (листайте ↑) ...[/dim cyan]")
 
     for i in range(scroll_offset, visible_end):
-        is_cursor = i == selected_idx
+        is_cursor = interactive and i == selected_idx
         if i < len(models):
             name = models[i]
             safe_name = escape_markup(name)
+            padded_name = f"{safe_name}{' ' * max(0, 35 - len(name))}"
             is_warm = (name in active_exact) or (_normalize_model_tag(name) in active_norm)
             num_str = f"{i+1:2d}."
             tag_str = "  [VRAM]" if is_warm else ""
 
             if is_cursor:
-                line_content = f" > {num_str} {safe_name:<35} {tag_str}  [ВЫБРАНА - Enter]"
-                lines.append(f"[bold black on bright_white]{line_content:<78}[/bold black on bright_white]")
+                raw_len = len(f" > {num_str} {name:<35} {tag_str}  [ВЫБРАНА - Enter]")
+                line_content = f" > {num_str} {padded_name} {tag_str}  [ВЫБРАНА - Enter]{' ' * max(0, 78 - raw_len)}"
+                lines.append(f"[bold black on bright_white]{line_content}[/bold black on bright_white]")
             else:
-                lines.append(f"   [cyan]{num_str}[/cyan] [white]{safe_name:<35}[/white] [dim magenta]{tag_str}[/dim magenta]")
+                lines.append(f"   [cyan]{num_str}[/cyan] [white]{padded_name}[/white] [dim magenta]{tag_str}[/dim magenta]")
         else:
             num_str = " +."
             label = "+ Скачать новую модель из библиотеки Ollama (Тир-Лист)"
@@ -84,7 +93,7 @@ def render_models_panel(
     return Panel(
         "\n".join(lines),
         title="[bold]Установленные модели Ollama[/bold]",
-        subtitle="[dim]↑ / ↓ — выбор стрелками  •  Enter — подтвердить  •  q — выход[/dim]",
+        subtitle="[dim]↑ / ↓ — выбор стрелками  •  Enter — подтвердить  •  q — выход[/dim]" if interactive else None,
         border_style="green",
         padding=(0, 1),
     )
@@ -98,7 +107,7 @@ def print_models(models: Sequence[str], default_model: str | None = None) -> Non
     except Exception:
         pass
     idx = models.index(default_model) if default_model in models else 0
-    console.print(render_models_panel(models, idx, active_in_vram))
+    console.print(render_models_panel(models, idx, active_in_vram, interactive=False))
 
 
 def choose_model(current: str | None = None) -> str | None:
@@ -127,33 +136,48 @@ def choose_model(current: str | None = None) -> str | None:
         pass
 
     console.print()
-    with Live(
-        render_models_panel(models, selected_idx, active_in_vram),
-        console=console,
-        auto_refresh=False,
-        transient=True,
-    ) as live:
-        with raw_terminal_mode():
-            while True:
-                action = poll_key_crossplatform()
-                if action:
-                    prev_idx = selected_idx
-                    if action == "UP":
-                        selected_idx = (selected_idx - 1) % total_items
-                    elif action == "DOWN":
-                        selected_idx = (selected_idx + 1) % total_items
-                    elif action == "ENTER":
-                        break
-                    elif action == "EXIT":
-                        return None
-                    elif action.isdigit():
-                        num = int(action)
-                        if 1 <= num <= len(models):
-                            selected_idx = num - 1
+    page_size = 10
+    try:
+        with Live(
+            render_models_panel(models, selected_idx, active_in_vram, page_size=page_size),
+            console=console,
+            auto_refresh=False,
+            transient=True,
+        ) as live:
+            with raw_terminal_mode():
+                while True:
+                    action = poll_key_crossplatform()
+                    if action:
+                        prev_idx = selected_idx
+                        if action == "UP":
+                            selected_idx = (selected_idx - 1) % total_items
+                        elif action == "DOWN":
+                            selected_idx = (selected_idx + 1) % total_items
+                        elif action == "PGUP":
+                            selected_idx = max(0, selected_idx - page_size)
+                        elif action == "PGDN":
+                            selected_idx = min(total_items - 1, selected_idx + page_size)
+                        elif action == "HOME":
+                            selected_idx = 0
+                        elif action == "END":
+                            selected_idx = total_items - 1
+                        elif action == "ENTER":
                             break
-                    if selected_idx != prev_idx:
-                        live.update(render_models_panel(models, selected_idx, active_in_vram), refresh=True)
-                time.sleep(0.04)
+                        elif action == "EXIT":
+                            return None
+                        elif action.isascii() and action.isdigit():
+                            num = int(action)
+                            if 1 <= num <= len(models):
+                                selected_idx = num - 1
+                                break
+                        if selected_idx != prev_idx:
+                            live.update(
+                                render_models_panel(models, selected_idx, active_in_vram, page_size=page_size),
+                                refresh=True,
+                            )
+                    time.sleep(0.04)
+    except KeyboardInterrupt:
+        return None
 
     if selected_idx == len(models):
         if not models:
@@ -176,8 +200,18 @@ def choose_model(current: str | None = None) -> str | None:
     return chosen
 
 
-def interactive_config_menu() -> None:
-    """Интерактивное меню настройки W1x CLI."""
+def _safe_config_int(raw: Any, default: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def interactive_config_menu() -> bool:
+    """Интерактивное меню настройки W1x CLI. Возвращает True, если модель по умолчанию менялась."""
+    model_changed = False
     while True:
         cfg: dict[str, Any] = dict(load_user_config())
         raw_default = cfg.get("default_model")
@@ -186,14 +220,8 @@ def interactive_config_menu() -> None:
             if isinstance(raw_default, str) and raw_default.strip() and raw_default not in {"не выбрана", "None"}
             else "не выбрана"
         )
-        try:
-            keep_mins = int(cfg.get("keep_alive_minutes", 30))
-        except (TypeError, ValueError):
-            keep_mins = 30
-        try:
-            ctx_tokens = int(cfg.get("context_tokens", 8192))
-        except (TypeError, ValueError):
-            ctx_tokens = 8192
+        keep_mins = _safe_config_int(cfg.get("keep_alive_minutes", 30), 30)
+        ctx_tokens = _safe_config_int(cfg.get("context_tokens", 8192), 8192)
         raw_stats = cfg.get("stats_enabled", False)
         stats = raw_stats is True
 
@@ -227,8 +255,10 @@ def interactive_config_menu() -> None:
             console.print()
             new_m = choose_model(current=current_m if current_m != "не выбрана" else None)
             if new_m and new_m in models_mod.installed_models():
+                cfg = dict(load_user_config())
                 cfg["default_model"] = new_m
                 if save_user_config(cfg):
+                    model_changed = True
                     console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
                 else:
                     console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
@@ -241,12 +271,14 @@ def interactive_config_menu() -> None:
                 ).strip()
             except (KeyboardInterrupt, EOFError):
                 continue
-            if val.isdigit():
+            if val.isascii() and val.isdigit():
                 cfg["keep_alive_minutes"] = int(val)
                 if save_user_config(cfg):
                     console.print(f"[green]✓ Удержание в VRAM установлено: {val} мин.[/green]")
                 else:
                     console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
+            elif val:
+                console.print("[yellow]Введите целое неотрицательное число минут.[/yellow]")
 
         elif choice == "3":
             console.print()
@@ -257,7 +289,7 @@ def interactive_config_menu() -> None:
                 ).strip()
             except (KeyboardInterrupt, EOFError):
                 continue
-            if val.isdigit() and int(val) >= 512:
+            if val.isascii() and val.isdigit() and int(val) >= 512:
                 cfg["context_tokens"] = int(val)
                 if save_user_config(cfg):
                     console.print(f"[green]✓ Размер контекста установлен: {val} токенов (~{int(int(val)*3.5)} симв.)[/green]")
@@ -277,17 +309,24 @@ def interactive_config_menu() -> None:
         elif choice == "5":
             installed = models_mod.installed_models()
             if not installed:
+                if models_mod.LAST_LIST_ERROR is not None:
+                    continue
                 downloaded = first_time_setup_wizard()
                 if downloaded:
-                    cfg = dict(load_user_config())
-                    cfg["default_model"] = downloaded
-                    if not save_user_config(cfg):
-                        console.print("[red]Ошибка: не удалось сохранить выбранную модель в конфиг.[/red]")
+                    model_changed = True
             else:
                 interactive_model_catalog()
                 wait_for_download_queue()
 
         elif choice == "6":
-            unloaded = unload_all_models()
-            msg = escape_markup(", ".join(unloaded)) if unloaded else "нет активных моделей"
-            console.print(f"[green]✓ Модели выгружены из VRAM ({msg}).[/green]")
+            if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
+                unloaded, err = unload_all_models_with_status()
+            else:
+                unloaded, err = unload_all_models(), None
+            if err is not None:
+                console.print(f"[red]Не удалось связаться с Ollama: {escape_markup(str(err))}[/red]")
+            else:
+                msg = escape_markup(", ".join(unloaded)) if unloaded else "нет активных моделей"
+                console.print(f"[green]✓ Модели выгружены из VRAM ({msg}).[/green]")
+
+    return model_changed

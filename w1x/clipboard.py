@@ -25,7 +25,7 @@ def _read_clipboard_text() -> str:
             user32.GetClipboardData.argtypes = [wintypes.UINT]
             user32.GetClipboardData.restype = wintypes.HANDLE
             kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-            kernel32.GlobalLock.restype = ctypes.c_wchar_p
+            kernel32.GlobalLock.restype = ctypes.c_void_p
             kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
             kernel32.GlobalUnlock.restype = wintypes.BOOL
 
@@ -37,14 +37,15 @@ def _read_clipboard_text() -> str:
                     handle = user32.GetClipboardData(CF_UNICODETEXT)
                     if handle:
                         text_ptr = kernel32.GlobalLock(handle)
-                        if text_ptr is not None:
+                        if text_ptr:
                             try:
-                                return str(text_ptr)
+                                return ctypes.wstring_at(text_ptr)
                             finally:
                                 kernel32.GlobalUnlock(handle)
                     return ""
                 finally:
                     user32.CloseClipboard()
+            return ""
         except Exception:
             pass
     elif sys.platform == "darwin":
@@ -134,7 +135,12 @@ def _win32_copy_to_clipboard(text: str) -> bool:
             if not ptr:
                 kernel32.GlobalFree(handle)
                 return False
-            ctypes_mod.memmove(ptr, encoded, len(encoded))
+            try:
+                ctypes_mod.memmove(ptr, encoded, len(encoded))
+            except Exception:
+                kernel32.GlobalUnlock(handle)
+                kernel32.GlobalFree(handle)
+                raise
             kernel32.GlobalUnlock(handle)
             res = user32.SetClipboardData(CF_UNICODETEXT, handle)
             if not res:
@@ -161,6 +167,8 @@ def copy_to_clipboard(text: str) -> None:
                     "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard",
                 ],
                 input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=True,
                 timeout=5.0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -174,6 +182,8 @@ def copy_to_clipboard(text: str) -> None:
                 ["pbcopy"],
                 input=text,
                 text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=True,
                 timeout=2.0,
             )
@@ -191,6 +201,8 @@ def copy_to_clipboard(text: str) -> None:
                     cmd,
                     input=text,
                     text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     check=True,
                     timeout=2.0,
                 )

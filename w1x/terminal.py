@@ -11,6 +11,7 @@ from typing import Any, TypeVar, cast
 from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
 from rich.live import Live
 from rich.markdown import CodeBlock, Markdown
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
@@ -29,14 +30,29 @@ def configure_utf8_console() -> None:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
             ctypes_mod: Any = ctypes
             kernel32 = ctypes_mod.windll.kernel32
+            kernel32.SetConsoleCP.argtypes = [wintypes.UINT]
+            kernel32.SetConsoleCP.restype = wintypes.BOOL
+            kernel32.SetConsoleOutputCP.argtypes = [wintypes.UINT]
+            kernel32.SetConsoleOutputCP.restype = wintypes.BOOL
+            kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+            kernel32.GetStdHandle.restype = wintypes.HANDLE
+            kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetConsoleMode.restype = wintypes.BOOL
+            kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.SetConsoleMode.restype = wintypes.BOOL
+
             kernel32.SetConsoleCP(65001)
             kernel32.SetConsoleOutputCP(65001)
+            invalid_handle = ctypes.c_void_p(-1).value
             for handle_id in (-11, -12):
-                handle = kernel32.GetStdHandle(handle_id)
-                mode = ctypes.c_ulong()
+                handle = kernel32.GetStdHandle(wintypes.DWORD(handle_id))
+                if not handle or handle == invalid_handle:
+                    continue
+                mode = wintypes.DWORD(0)
                 if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                     mode.value |= 0x0004 | 0x0001
                     kernel32.SetConsoleMode(handle, mode)
@@ -186,17 +202,28 @@ def run_with_spinner(
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     frame = 0
+    interrupted = False
+
+    def _write_stdout(chunk: str) -> None:
+        stream = sys.stdout
+        if stream is None:
+            return
+        try:
+            stream.write(chunk)
+            stream.flush()
+        except Exception:
+            pass
 
     try:
         while not finished.is_set():
             symbol = SPINNER[frame % len(SPINNER)]
-            sys.stdout.write(f"\r{symbol} {display_text}")
-            sys.stdout.flush()
+            _write_stdout(f"\r{symbol} {display_text}")
             frame += 1
             time.sleep(0)
             if finished.wait(SPINNER_DELAY):
                 break
     except KeyboardInterrupt:
+        interrupted = True
         if callable(on_interrupt):
             try:
                 on_interrupt()
@@ -204,9 +231,9 @@ def run_with_spinner(
                 pass
         raise
     finally:
-        sys.stdout.write("\r" + " " * (len(display_text) + 4) + "\r")
-        sys.stdout.flush()
-        thread.join(timeout=2.0)
+        _write_stdout("\r" + " " * (len(display_text) + 4) + "\r")
+        if not interrupted or on_interrupt is not None:
+            thread.join(timeout=2.0)
 
     if result["error"] is not None:
         raise result["error"]
@@ -220,15 +247,15 @@ def print_stats(stats: StatsRecord | None) -> None:
 
     if stats.get("source") == "direct_tool":
         duration = format_duration(stats.get("total_duration"))
-        tool_label = stats.get("tool_name", "инструмент")
+        tool_label = escape_markup(str(stats.get("tool_name") or "инструмент"))
         console.print(f"[dim]Ответ: {tool_label}  •  время: {duration}[/dim]")
         return
 
     duration = format_duration(stats.get("total_duration"))
     eval_time = format_duration(stats.get("eval_duration"))
-    prompt_tokens = stats.get("prompt_tokens", 0)
-    output_tokens = stats.get("output_tokens", 0)
-    speed = stats.get("speed", 0)
+    prompt_tokens = stats.get("prompt_tokens") or 0
+    output_tokens = stats.get("output_tokens") or 0
+    speed = stats.get("speed") or 0.0
     console.print(
         f"[dim]Токены: {prompt_tokens} ввод + {output_tokens} ответ  •  "
         f"скорость: {speed:.1f} т/с  •  время: {duration} (генерация {eval_time})[/dim]"

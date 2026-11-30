@@ -87,7 +87,7 @@ MODEL_CATALOG: list[_CatalogItem] = [
         "name": "granite4.1:3b",
         "size_gb": 2.0,
         "vram_min": 2.6,
-        "note": "IBM Granite 3.1 3B — корпоративная модель для документации и точных фактов",
+        "note": "IBM Granite 4.1 3B — корпоративная модель для документации и точных фактов",
     },
 
     # ── 7B–9B: Средние (универсальные рабочие лошадки) ───────────────────────
@@ -304,18 +304,19 @@ def _render_catalog(
 
     term_cols = shutil.get_terminal_size(fallback=(80, 24)).columns
     is_narrow = term_cols < 96
-    name_col_w = 26 if is_narrow else 38
+    name_col_w = 18 if term_cols < 65 else (26 if is_narrow else 38)
     mem_header = "Память" if is_narrow else "Потребление памяти"
     mem_col_w = 10 if is_narrow else 18
-    divider_len = min(86, max(60, term_cols - 2))
+    divider_len = max(20, min(86, term_cols - 2))
 
     t = Text()
 
     if is_apple_silicon:
         t.append(f" Платформа: {gpu_name}   Память (Unified): {ram_gb} GB\n", style="dim")
     else:
+        vram_scope = "на 1 GPU, " if "x " in gpu_name else ""
         t.append(
-            f" Видеокарта: {gpu_name}   VRAM: {vram_gb} GB (доступно ~{effective_vram:.0f} GB)   RAM: {ram_gb} GB\n",
+            f" Видеокарта: {gpu_name}   VRAM: {vram_gb} GB ({vram_scope}доступно ~{effective_vram:.0f} GB)   RAM: {ram_gb} GB\n",
             style="dim",
         )
     t.append(" " + chr(0x2500) * divider_len + "\n", style="dim")
@@ -439,113 +440,120 @@ def interactive_model_catalog() -> str | None:
     last_selected_model = None
 
     term_height = shutil.get_terminal_size((80, 25)).lines
-    page_size = max(2, min(12, term_height - 11))
+    page_size = max(2, min(12, term_height - 12))
 
     console.print()
     last_render = time.monotonic()
-    with Live(
-        _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
-        console=console,
-        auto_refresh=False,
-        transient=True,
-    ) as live:
-        with raw_terminal_mode():
-            while True:
-                action = poll_key_crossplatform()
-                needs_render = False
-                if action:
-                    notification = ""
-                    needs_render = True
-                    if action == "UP":
-                        cursor = (cursor - 1) % total
-                    elif action == "DOWN":
-                        cursor = (cursor + 1) % total
-                    elif action == "PGUP":
-                        cursor = max(0, cursor - page_size)
-                    elif action == "PGDN":
-                        cursor = min(total - 1, cursor + page_size)
-                    elif action == "HOME":
-                        cursor = 0
-                    elif action == "END":
-                        cursor = total - 1
-                    elif action == "ENTER":
-                        chosen = items[cursor]
-                        if chosen.get("category") == "custom":
-                            live.stop()
-                            with cooked_terminal_mode():
-                                try:
-                                    raw = secondary_session.prompt(
-                                        HTML("<b><ansigreen>Тег модели из Ollama › </ansigreen></b>")
-                                    ).strip()
-                                except (KeyboardInterrupt, EOFError):
-                                    raw = ""
-                            if raw:
-                                res = GLOBAL_PULL_MANAGER.enqueue(raw)
-                                if res != "empty":
-                                    last_selected_model = raw
-                                notification = _enqueue_status_message(res, raw)
-                            live.start()
-                        else:
-                            model_name = chosen["name"]
-                            fit = classify_model_fit(chosen["vram_min"], chosen["size_gb"], hw)
-
-                            if fit == "red":
+    try:
+        with Live(
+            _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
+            console=console,
+            auto_refresh=False,
+            transient=True,
+        ) as live:
+            with raw_terminal_mode():
+                while True:
+                    new_height = shutil.get_terminal_size((80, 25)).lines
+                    new_page_size = max(2, min(12, new_height - 12))
+                    resized = new_page_size != page_size
+                    page_size = new_page_size
+                    action = poll_key_crossplatform()
+                    needs_render = resized
+                    if action:
+                        notification = ""
+                        needs_render = True
+                        if action == "UP":
+                            cursor = (cursor - 1) % total
+                        elif action == "DOWN":
+                            cursor = (cursor + 1) % total
+                        elif action == "PGUP":
+                            cursor = max(0, cursor - page_size)
+                        elif action == "PGDN":
+                            cursor = min(total - 1, cursor + page_size)
+                        elif action == "HOME":
+                            cursor = 0
+                        elif action == "END":
+                            cursor = total - 1
+                        elif action == "ENTER":
+                            chosen = items[cursor]
+                            if chosen.get("category") == "custom":
                                 live.stop()
-                                console.print()
-                                is_apple = "Apple" in hw.get("gpu_name", "")
-                                hw_desc = (
-                                    f"На вашем Mac доступно ~{hw['ram_gb']:.0f} GB объединённой памяти (Unified Memory).\n"
-                                    if is_apple
-                                    else f"На вашем ПК доступно ~{hw['vram_gb']:.0f} GB VRAM + {hw['ram_gb']:.0f} GB RAM.\n"
-                                )
-                                console.print(
-                                    f"[bold red]⚠️ Внимание:[/bold red] Модель [bold]{escape_markup(model_name)}[/bold] требует ~{chosen['vram_min']:.1f} GB памяти.\n"
-                                    f"{hw_desc}"
-                                    "[yellow]Модель может вызвать зависание системы или не запуститься.[/yellow]"
-                                )
                                 with cooked_terminal_mode():
                                     try:
-                                        ans = secondary_session.prompt(
-                                            HTML("<b><ansired>Всё равно скачать? (y/n) › </ansired></b>")
-                                        ).strip().lower()
+                                        raw = secondary_session.prompt(
+                                            HTML("<b><ansigreen>Тег модели из Ollama › </ansigreen></b>")
+                                        ).strip()
                                     except (KeyboardInterrupt, EOFError):
-                                        ans = "n"
+                                        raw = ""
+                                if raw:
+                                    res = GLOBAL_PULL_MANAGER.enqueue(raw)
+                                    if res != "empty":
+                                        last_selected_model = raw
+                                    notification = _enqueue_status_message(res, raw)
                                 live.start()
-                                if ans not in ("y", "yes", "д", "да"):
-                                    notification = f"Загрузка {model_name} отменена"
-                                    live.update(
-                                        _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
-                                        refresh=True,
+                            else:
+                                model_name = chosen["name"]
+                                fit = classify_model_fit(chosen["vram_min"], chosen["size_gb"], hw)
+
+                                if fit == "red":
+                                    live.stop()
+                                    console.print()
+                                    is_apple = "Apple" in hw.get("gpu_name", "")
+                                    hw_desc = (
+                                        f"На вашем Mac доступно ~{hw['ram_gb']:.0f} GB объединённой памяти (Unified Memory).\n"
+                                        if is_apple
+                                        else f"На вашем ПК доступно ~{hw['vram_gb']:.0f} GB VRAM + {hw['ram_gb']:.0f} GB RAM.\n"
                                     )
-                                    last_render = time.monotonic()
-                                    continue
+                                    console.print(
+                                        f"[bold red]⚠️ Внимание:[/bold red] Модель [bold]{escape_markup(model_name)}[/bold] требует ~{chosen['vram_min']:.1f} GB памяти.\n"
+                                        f"{hw_desc}"
+                                        "[yellow]Модель может вызвать зависание системы или не запуститься.[/yellow]"
+                                    )
+                                    with cooked_terminal_mode():
+                                        try:
+                                            ans = secondary_session.prompt(
+                                                HTML("<b><ansired>Всё равно скачать? (y/n) › </ansired></b>")
+                                            ).strip().lower()
+                                        except (KeyboardInterrupt, EOFError):
+                                            ans = "n"
+                                    live.start()
+                                    if ans not in ("y", "yes", "д", "да"):
+                                        notification = f"Загрузка {model_name} отменена"
+                                        live.update(
+                                            _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
+                                            refresh=True,
+                                        )
+                                        last_render = time.monotonic()
+                                        continue
 
-                            last_selected_model = model_name
-                            res = GLOBAL_PULL_MANAGER.enqueue(model_name)
-                            notification = _enqueue_status_message(res, model_name)
+                                last_selected_model = model_name
+                                res = GLOBAL_PULL_MANAGER.enqueue(model_name)
+                                notification = _enqueue_status_message(res, model_name)
 
-                    elif action == "EXIT":
-                        break
-                    elif action.isascii() and action.isdigit():
-                        n = int(action)
-                        if 1 <= n <= total:
-                            cursor = n - 1
+                        elif action == "EXIT":
+                            break
+                        elif action.isascii() and action.isdigit():
+                            n = int(action)
+                            if 1 <= n <= total:
+                                cursor = n - 1
 
-                if cursor < scroll_offset:
-                    scroll_offset = cursor
-                elif cursor >= scroll_offset + page_size:
-                    scroll_offset = cursor - page_size + 1
+                    if cursor < scroll_offset:
+                        scroll_offset = cursor
+                    elif cursor >= scroll_offset + page_size:
+                        scroll_offset = cursor - page_size + 1
 
-                now = time.monotonic()
-                active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
-                if needs_render or ((active_cnt > 0 or pending_cnt > 0) and (now - last_render) >= 0.25):
-                    live.update(
-                        _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
-                        refresh=True,
-                    )
-                    last_render = now
+                    now = time.monotonic()
+                    active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
+                    if needs_render or ((active_cnt > 0 or pending_cnt > 0) and (now - last_render) >= 0.25):
+                        live.update(
+                            _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
+                            refresh=True,
+                        )
+                        last_render = now
 
-                time.sleep(0.04)
+                    time.sleep(0.04)
+    except KeyboardInterrupt:
+        pass
 
     return last_selected_model
 
@@ -565,10 +573,10 @@ def wait_for_download_queue() -> None:
                 active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
                 if active_cnt == 0 and pending_cnt == 0:
                     break
-                active_str_parts = []
-                for name, task in list(GLOBAL_PULL_MANAGER.tasks.items()):
-                    if task.status == "downloading":
-                        active_str_parts.append(f"{name}: {task.percentage:>2.0f}% ({task.speed})")
+                active_str_parts = [
+                    f"{name}: {snap['percentage']:>2.0f}% ({snap['speed']})"
+                    for name, snap in GLOBAL_PULL_MANAGER.get_active_snapshots()
+                ]
                 line_text = " | ".join(active_str_parts) if active_str_parts else "Подготовка..."
                 if pending_cnt > 0:
                     line_text += f" (+{pending_cnt} в очереди)"
@@ -623,17 +631,26 @@ def first_time_setup_wizard() -> str | None:
 
     snap = GLOBAL_PULL_MANAGER.get_task_snapshot(selected)
     if snap and snap["status"] == "error":
-        console.print(
-            Panel(
-                f"[bold red]Ошибка загрузки {escape_markup(selected)}: {escape_markup(snap['error_msg'] or 'Сбой соединения')}[/bold red]\n"
-                "Модель не была установлена как модель по умолчанию.\n"
-                "[dim]Попробуйте скачать повторно через /pull[/dim]",
-                title="Ошибка загрузки",
-                border_style="red",
-                padding=(1, 2),
+        wait_for_download_queue()
+        completed_other = [
+            name
+            for name in GLOBAL_PULL_MANAGER.get_installed()
+            if name != selected
+        ]
+        if completed_other:
+            selected = sorted(completed_other)[0]
+        else:
+            console.print(
+                Panel(
+                    f"[bold red]Ошибка загрузки {escape_markup(selected)}: {escape_markup(snap['error_msg'] or 'Сбой соединения')}[/bold red]\n"
+                    "Модель не была установлена как модель по умолчанию.\n"
+                    "[dim]Попробуйте скачать повторно через /pull[/dim]",
+                    title="Ошибка загрузки",
+                    border_style="red",
+                    padding=(1, 2),
+                )
             )
-        )
-        return None
+            return None
 
     cfg = load_user_config()
     cfg["default_model"] = selected
