@@ -187,18 +187,19 @@ def test_app_load_current_chat_corrupted_list(tmp_path, monkeypatch):
 def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatch):
     """Exercise arithmetic precomputation inside the real model prompt path."""
     import w1x.engine as engine
+    import w1x.prompt_prep as prompt_prep
 
     text = "События 2026-11-08 и звонок на номер +7-999-123-45-67, но посчитай 25 * 4"
     # Bypass direct tool routing to exercise precomputation in the model prompt.
-    monkeypatch.setattr(engine, "parse_math_request", lambda _: None)
-    monkeypatch.setattr(engine, "split_datetime_request", lambda _: (None, text))
-    monkeypatch.setattr(engine, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda _: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
     monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
     chat = MagicMock(return_value=iter([]))
     calculator = MagicMock(wraps=calculate_expression)
     monkeypatch.setattr(engine, "chat", chat)
-    monkeypatch.setattr(engine, "calculate_expression", calculator)
+    monkeypatch.setattr(prompt_prep, "calculate_expression", calculator)
 
     engine.generate_answer("offline-model", [
         {"role": "system", "content": "Test assistant"},
@@ -560,11 +561,11 @@ def test_poll_key_unix_handles_partial_escape_and_ctrl_keys(monkeypatch):
 def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatch):
     import types
 
-    from w1x import engine
+    from w1x import engine, prompt_prep
 
-    monkeypatch.setattr(engine, "parse_math_request", lambda _: None)
-    monkeypatch.setattr(engine, "split_datetime_request", lambda text: (None, text))
-    monkeypatch.setattr(engine, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
     monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
 
@@ -731,11 +732,11 @@ def test_run_cli_oneshot_flags_and_exit_codes(monkeypatch):
 def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypatch):
     import types
 
-    from w1x import engine
+    from w1x import engine, prompt_prep
 
-    monkeypatch.setattr(engine, "parse_math_request", lambda _: None)
-    monkeypatch.setattr(engine, "split_datetime_request", lambda text: (None, text))
-    monkeypatch.setattr(engine, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
     monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
     monkeypatch.setattr(engine, "MAX_TOOL_ROUNDS", 2)
@@ -966,7 +967,7 @@ def test_pull_manager_cooldown_and_cli_pull_abort_on_offline(monkeypatch):
 
 
 def test_combined_datetime_request_injects_precomputed_fact_into_system_prompt(monkeypatch, tmp_path):
-    from w1x import config, engine
+    from w1x import config, prompt_prep
 
     monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
     monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", tmp_path)
@@ -977,7 +978,7 @@ def test_combined_datetime_request_injects_precomputed_fact_into_system_prompt(m
         {"role": "user", "content": prompt},
     ]
 
-    shortcut, working_messages = engine._prepare_turn_or_shortcut(
+    shortcut, working_messages = prompt_prep.prepare_turn_or_shortcut(
         "qwen3.5:4b", messages, prompt, 0
     )
 
@@ -1198,7 +1199,7 @@ def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypat
 
 
 def test_trim_messages_strictly_respects_history_budget_with_large_dumps(monkeypatch):
-    from w1x import engine
+    from w1x import prompt_prep
 
     monkeypatch.setattr(config, "get_context_tokens", lambda: 1000)
 
@@ -1211,7 +1212,7 @@ def test_trim_messages_strictly_respects_history_budget_with_large_dumps(monkeyp
         {"role": "user", "content": "fresh query"},
     ]
 
-    trimmed = engine.trim_messages_for_model(messages)
+    trimmed = prompt_prep.trim_messages_for_model(messages)
     total_trimmed_len = sum(len(m.get("content", "")) for m in trimmed if m.get("role") != "system")
     assert total_trimmed_len <= 3500 + 100
 
@@ -1271,16 +1272,16 @@ def test_print_status_displays_session_totals():
 
 
 def test_engine_direct_tool_result_format_cleanup():
-    from w1x import engine
+    from w1x import prompt_prep
 
     request_started_ns = time.perf_counter_ns()
     messages = [{"role": "user", "content": "2 + 2"}]
-    shortcut, error = engine._prepare_turn_or_shortcut("test-model", messages, "2 + 2", request_started_ns)
-    assert error is None
+    shortcut, working_messages = prompt_prep.prepare_turn_or_shortcut("test-model", messages, "2 + 2", request_started_ns)
+    assert working_messages is None
     assert shortcut is not None
-    answer, stats, interrupted = shortcut
-    assert answer == "4"
-    assert interrupted is False
+    assert shortcut.answer == "4"
+    assert shortcut.interrupted is False
+    assert shortcut.tool_label == "Считаю: 2 + 2"
 
 
 def test_slash_command_autosuggest_and_submit_exact_command():
@@ -1718,7 +1719,7 @@ def test_datetime_mixed_direction_postfix_phrasing():
 
 
 def test_precompute_math_ignores_identifiers_and_aspect_ratios():
-    from w1x.engine import _precompute_math_block
+    from w1x.prompt_prep import _precompute_math_block
 
     # Should not evaluate sha256/2 or 16/9
     res = _precompute_math_block("покажи хэш sha256/2 и соотношение 16/9")

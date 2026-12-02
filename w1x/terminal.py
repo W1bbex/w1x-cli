@@ -5,10 +5,11 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, TypeVar, cast
 
-from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.live import Live
 from rich.markdown import CodeBlock, Markdown
 from rich.markup import escape as escape_markup
@@ -155,6 +156,62 @@ def render_message(
         renderable = Text(text)
 
     console.print(renderable)
+
+
+def build_live_renderable(thinking: str, answer: str) -> RenderableType | None:
+    """Собрать объект Rich для live-отрисовки стрима модели."""
+    renderables: list[RenderableType] = []
+    if thinking:
+        renderables.append(
+            Panel(
+                ChatMarkdown(thinking),
+                title="Размышление",
+                border_style="bright_black",
+                padding=(0, 1),
+            )
+        )
+    if answer:
+        renderables.append(ChatMarkdown(answer))
+    if len(renderables) == 1:
+        return renderables[0]
+    if len(renderables) > 1:
+        return Group(*renderables)
+    return None
+
+
+@contextmanager
+def live_response_stream() -> Iterator[Callable[[str, str], None]]:
+    """Открыть Rich Live-сессию и вернуть callback обновления (thinking, answer)."""
+    with Live(console=console, auto_refresh=False) as live:
+        def _update(thinking: str, answer: str) -> None:
+            renderable = build_live_renderable(thinking, answer)
+            if renderable is not None:
+                live.update(renderable, refresh=True)
+
+        yield _update
+
+
+def render_assistant_header() -> None:
+    """Вывести заголовок нового ответа ассистента."""
+    console.print()
+    render_message("ИИ ›", role="assistant_label")
+
+
+def render_shortcut_reply(answer: str, *, tool_label: str | None = None) -> None:
+    """Отрисовать мгновенный shortcut-ответ с опциональной строкой инструмента."""
+    render_assistant_header()
+    if tool_label is not None:
+        console.print()
+        render_message(tool_label, role="tool")
+        render_message("Ответ ›", role="assistant_label")
+    render_message(answer, role="assistant")
+
+
+def render_passthrough_reply(answer: str, *, label: str) -> None:
+    """Отрисовать прямой ответ инструмента без повторного вызова модели."""
+    console.print()
+    render_message(label, role="assistant_label")
+    render_message(answer, role="assistant")
 
 
 def uses_modern_windows_terminal() -> bool:

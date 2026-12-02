@@ -2,7 +2,7 @@
 import logging
 from types import SimpleNamespace
 
-from w1x import app, cli, commands, config, engine, logging_setup, models, session, stats
+from w1x import app, cli, commands, config, engine, logging_setup, models, prompt_prep, session, stats
 
 
 def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
@@ -31,7 +31,7 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
         ("Правильный результат 2**3 = 8", "", [], None, False, False),
     ])
     monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls))
-    monkeypatch.setattr(engine, "_prepare_turn_or_shortcut", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}]))
+    monkeypatch.setattr(engine, "prepare_turn_or_shortcut", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}]))
     monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "Ошибка вычисления: invalid syntax")
     ans2, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "2^3"}], False)
     assert ans2 == "Правильный результат 2**3 = 8"
@@ -74,19 +74,19 @@ def test_weak_tool_answer_uses_word_boundary_for_escalate():
 
 
 def test_precompute_math_block_skips_everyday_ratios():
-    assert engine._precompute_math_block("какой у вас график 24/7?") == ""
-    assert engine._precompute_math_block("шансы 50/50 или 1/2") == ""
-    assert "256 / 2 = 128" in engine._precompute_math_block("посчитай 256 / 2")
+    assert prompt_prep._precompute_math_block("какой у вас график 24/7?") == ""
+    assert prompt_prep._precompute_math_block("шансы 50/50 или 1/2") == ""
+    assert "256 / 2 = 128" in prompt_prep._precompute_math_block("посчитай 256 / 2")
 
 
 def test_trim_messages_for_model_enforces_combined_budget_on_last_pair(monkeypatch):
-    monkeypatch.setattr(engine, "get_max_history_chars", lambda: 100)
+    monkeypatch.setattr(prompt_prep, "get_max_history_chars", lambda: 100)
     messages = [
         {"role": "system", "content": "sys"},
         {"role": "assistant", "content": "A" * 80},
         {"role": "user", "content": "U" * 70},
     ]
-    trimmed = engine.trim_messages_for_model(messages)
+    trimmed = prompt_prep.trim_messages_for_model(messages)
     non_sys_chars = sum(len(m["content"]) for m in trimmed if m["role"] != "system")
     assert non_sys_chars <= 100
     assert trimmed[-1]["content"] == "U" * 70
@@ -165,3 +165,27 @@ def test_stats_format_duration_zero_and_merge_none_fields():
     assert merged["prompt_tokens"] == 10
     assert merged["output_tokens"] == 5
     assert merged["load_duration"] == 50
+
+
+def test_stream_model_turn_delivers_chunks_to_custom_callback_without_terminal_ui(monkeypatch):
+    chunks = [
+        SimpleNamespace(message=SimpleNamespace(thinking="Шаг 1", content="", tool_calls=[])),
+        SimpleNamespace(message=SimpleNamespace(thinking="", content="Готово", tool_calls=[])),
+    ]
+    monkeypatch.setattr(engine, "chat", lambda **kwargs: iter(chunks))
+    monkeypatch.setattr(
+        engine,
+        "live_response_stream",
+        lambda: (_ for _ in ()).throw(AssertionError("live_response_stream should not be opened")),
+    )
+    observed: list[tuple[str, str]] = []
+    answer, thinking, tool_calls, _, interrupted, retry = engine._stream_model_turn(
+        "demo",
+        [{"role": "user", "content": "hi"}],
+        True,
+        False,
+        None,
+        on_chunk=lambda t, a: observed.append((t, a)),
+    )
+    assert (answer, thinking, tool_calls, interrupted, retry) == ("Готово", "Шаг 1", [], False, False)
+    assert observed == [("Шаг 1", ""), ("Шаг 1", "Готово")]
