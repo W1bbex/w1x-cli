@@ -42,13 +42,11 @@ def load_facts_with_status() -> tuple[list[MemoryFact], bool]:
             return [], True
         payload = json.loads(facts_p.read_text(encoding="utf-8"))
     except (ValueError, TypeError):
-        config.quarantine_corrupted_file(facts_p)
-        return [], True
+        return [], config.quarantine_corrupted_file(facts_p)
     except OSError:
         return [], False
     if not isinstance(payload, list):
-        config.quarantine_corrupted_file(facts_p)
-        return [], True
+        return [], config.quarantine_corrupted_file(facts_p)
     return [
         item  # type: ignore[misc]
         for item in payload

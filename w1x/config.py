@@ -81,17 +81,16 @@ def load_user_config() -> UserConfig:
     return cfg
 
 
-def quarantine_corrupted_file(target_path: Path) -> None:
+def quarantine_corrupted_file(target_path: Path) -> bool:
     """Переместить повреждённый файл состояния в карантин с уникальным временным штампом."""
     try:
         if target_path.exists():
             corrupt_p = target_path.with_name(f"{target_path.stem}.corrupted.{time.time_ns()}.json")
             shutil.move(target_path, corrupt_p)
-    except Exception:
-        try:
-            target_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        return True
+    except (OSError, shutil.Error) as exc:
+        logger.warning("Failed to quarantine corrupted file %s: %s", target_path, exc)
+        return False
 
 
 def atomic_write_text(target_path: Path, content: str) -> None:
