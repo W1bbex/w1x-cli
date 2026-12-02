@@ -1,11 +1,54 @@
 """Хранение и восстановление истории диалога W1x."""
 import json
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
 from . import config
 from .types import ChatMessage
+
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _resolve_safe_chat_filename(requested_name: str) -> str:
+    """Проверить и нормализовать имя экспортируемого Markdown-файла диалога."""
+    if not requested_name:
+        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+
+    raw_leaf = requested_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if raw_leaf.strip(" .") == "":
+        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+
+    if _INVALID_FILENAME_CHARS_RE.search(raw_leaf):
+        raise ValueError("Имя файла содержит недопустимые символы.")
+
+    cleaned = raw_leaf.rstrip(" .")
+    if not cleaned:
+        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+
+    if not cleaned.lower().endswith(".md"):
+        cleaned += ".md"
+    else:
+        stem = cleaned[:-3].rstrip(" .")
+        if not stem:
+            return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+        cleaned = f"{stem}.md"
+
+    base_stem = cleaned.split(".", 1)[0].strip()
+    if base_stem.upper() in _WINDOWS_RESERVED_STEMS:
+        raise ValueError(f"Зарезервированное имя файла Windows: {base_stem}")
+    return cleaned
 
 
 def new_context(system_prompt: str) -> list[ChatMessage]:
@@ -14,17 +57,13 @@ def new_context(system_prompt: str) -> list[ChatMessage]:
 
 
 def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path:
-    """Экспортировать историю диалога в Markdown-файл."""
+    """Атомарно экспортировать историю диалога в безопасный Markdown-файл."""
     config.CHAT_DIR.mkdir(parents=True, exist_ok=True)
-    if requested_name:
-        safe_name = Path(requested_name).name.strip()
-        if safe_name.strip(" .") == "":
-            safe_name = datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
-        elif not safe_name.lower().endswith(".md"):
-            safe_name += ".md"
-    else:
-        safe_name = datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
-    path = config.CHAT_DIR / safe_name
+    safe_name = _resolve_safe_chat_filename(requested_name)
+    base_dir = config.CHAT_DIR.resolve()
+    path = (config.CHAT_DIR / safe_name).resolve()
+    if not path.is_relative_to(base_dir):
+        raise ValueError("Недопустимый путь сохранения диалога.")
 
     lines = ["# Ollama chat", ""]
     for message in messages:
@@ -32,7 +71,7 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
             continue
         title = "Вы" if message["role"] == "user" else "Ассистент"
         lines.extend([f"## {title}", "", message["content"], ""])
-    path.write_text("\n".join(lines), encoding="utf-8")
+    config.atomic_write_text(path, "\n".join(lines))
     return path
 
 
@@ -67,9 +106,9 @@ def save_current_chat(system_prompt: str, messages: Sequence[ChatMessage]) -> bo
         return False
 
 
-def _quarantine_corrupted_chat(target_path: Path) -> None:
+def _quarantine_corrupted_chat(target_path: Path) -> bool:
     """Переместить повреждённый файл диалога в карантин перед сбросом."""
-    config.quarantine_corrupted_file(target_path)
+    return config.quarantine_corrupted_file(target_path)
 
 
 def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
@@ -80,8 +119,8 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
             return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
         state = json.loads(target_path.read_text(encoding="utf-8"))
         if not isinstance(state, dict):
-            _quarantine_corrupted_chat(target_path)
-            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
+            quarantined = _quarantine_corrupted_chat(target_path)
+            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
         saved_system_prompt = state.get("system_prompt") or ""
         has_custom_prompt = state.get("custom_system_prompt") is True
         system_prompt = (
@@ -116,9 +155,9 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
             *saved_messages[-config.MAX_SAVED_MESSAGES:],
         ], True
     except (ValueError, TypeError, AttributeError) as error:
-        _quarantine_corrupted_chat(target_path)
+        quarantined = _quarantine_corrupted_chat(target_path)
         config.logger.warning("Corrupted chat history quarantined %s: %s", target_path, error)
-        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), True
+        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
     except OSError as error:
         config.logger.warning("Failed to restore chat history %s: %s", target_path, error)
         return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False

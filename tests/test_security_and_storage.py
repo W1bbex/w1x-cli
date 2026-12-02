@@ -195,3 +195,52 @@ def test_datetime_tool_accepts_date_only_iso_string():
     res = json.loads(datetime_tool.calculate_datetime(days=2, base_datetime="2026-05-01"))
     assert "error" not in res
     assert res["result"].startswith("2026-05-03T00:00:00")
+
+
+def test_quarantine_corrupted_file_preserves_source_on_move_failure(tmp_path, monkeypatch):
+    bad_chat = tmp_path / "current-chat.json"
+    bad_chat.write_text("{broken json", encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", bad_chat)
+    monkeypatch.setattr(
+        config.shutil,
+        "move",
+        lambda _src, _dst: (_ for _ in ()).throw(PermissionError("locked")),
+    )
+
+    _, _, ok = chat_store.load_current_chat_with_status()
+    assert ok is False
+    assert bad_chat.exists()
+    assert bad_chat.read_text(encoding="utf-8") == "{broken json"
+
+
+def test_save_chat_rejects_windows_reserved_and_invalid_names(tmp_path, monkeypatch):
+    chats_dir = tmp_path / "chats"
+    monkeypatch.setattr(config, "CHAT_DIR", chats_dir)
+
+    for bad_name in ("CON", "nul.md", "LPT1", "bad:name", "a*b", "q?w"):
+        with pytest.raises(ValueError):
+            chat_store.save_chat([{"role": "user", "content": "hi"}], bad_name)
+
+    assert list(chats_dir.glob("*")) == []
+
+
+def test_save_chat_writes_atomically_and_preserves_existing_on_failure(tmp_path, monkeypatch):
+    chats_dir = tmp_path / "chats"
+    chats_dir.mkdir()
+    existing = chats_dir / "session.md"
+    existing.write_text("previous export", encoding="utf-8")
+    monkeypatch.setattr(config, "CHAT_DIR", chats_dir)
+
+    orig_replace = Path.replace
+
+    def fail_replace(self: Path, dst: Path):
+        if dst == existing.resolve():
+            raise PermissionError("target locked")
+        return orig_replace(self, dst)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(PermissionError):
+        chat_store.save_chat([{"role": "user", "content": "new"}], "session")
+
+    assert existing.read_text(encoding="utf-8") == "previous export"
+    assert list(chats_dir.glob("*.tmp")) == []
