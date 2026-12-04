@@ -3,6 +3,7 @@ import ctypes
 import platform
 import subprocess
 import sys
+from typing import Any
 
 from .types import HardwareInfo
 
@@ -13,6 +14,8 @@ def detect_hardware() -> HardwareInfo:
 
     if sys.platform == "win32":
         try:
+            from ctypes import wintypes
+
             class _MEM(ctypes.Structure):
                 _fields_ = [
                     ("dwLength", ctypes.c_uint32),
@@ -28,7 +31,11 @@ def detect_hardware() -> HardwareInfo:
 
             stat = _MEM()
             stat.dwLength = ctypes.sizeof(_MEM)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            ctypes_mod: Any = ctypes
+            global_memory_status_ex = ctypes_mod.windll.kernel32.GlobalMemoryStatusEx
+            global_memory_status_ex.argtypes = [ctypes.POINTER(_MEM)]
+            global_memory_status_ex.restype = wintypes.BOOL
+            if global_memory_status_ex(ctypes.byref(stat)):
                 hw["ram_gb"] = round(stat.ullTotalPhys / (1024 ** 3), 1)
         except Exception:
             pass
