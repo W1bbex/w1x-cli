@@ -7,6 +7,7 @@
 ![Ollama](https://img.shields.io/badge/Ollama-Compatible-black?logo=ollama)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-brightgreen)
+[![Tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/W1bbex/459f378489d53b17ac5961f94e7a5184/raw/w1x-cli.json)](https://github.com/W1bbex/w1x-cli/actions/workflows/tests.yml)
 
 W1x — это легковесный, отзывчивый терминальный ассистент для локальных нейросетей Ollama.  
 Он превращает обычные локальные модели (Qwen, Llama, Gemma, DeepSeek) в полноценного автономного помощника с доступом в интернет, точными вычислениями, памятью между сессиями и интерактивным запуском кода в отдельном терминале.
@@ -197,7 +198,7 @@ w1x-cli/
 pytest
 ```
 
-Все **178 тестов** проверяют:
+Автотесты проверяют:
 * Точность вычислений и безопасность математического синтаксического дерева.
 * Изоляцию фоновых задач и корректное завершение воркеров загрузчика.
 * Атомарное сохранение конфигурации и обработку поврежденных файлов сессий.
