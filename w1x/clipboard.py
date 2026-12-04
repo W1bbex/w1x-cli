@@ -1,5 +1,4 @@
 """Кроссплатформенная работа с буфером обмена (Windows, macOS, Linux)."""
-import os
 import subprocess
 import sys
 from typing import Any
@@ -7,7 +6,7 @@ from typing import Any
 
 def _read_clipboard_text() -> str:
     """Получить текст из буфера обмена с поддержкой Windows, macOS, Linux и tkinter fallback."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             import ctypes
             from ctypes import wintypes
