@@ -111,6 +111,13 @@ def shutdown() -> None:
         console.print("[dim]Сессия завершена.[/dim]")
 
 
+def _persist_session_chat(state: SessionState) -> bool:
+    """Сохранить текущий диалог на диск только если загрузка сессии прошла без ошибок."""
+    if not state.chat_loaded_ok:
+        return False
+    return save_current_chat(state.system_prompt, state.messages)
+
+
 def _record_direct_reply(
     prompt_text: str,
     reply_text: str,
@@ -122,7 +129,7 @@ def _record_direct_reply(
     stats = direct_tool_stats(tool_name, started_ns)
     state.append_user_message(prompt_text)
     state.append_assistant_reply(reply_text, stats)
-    save_current_chat(state.system_prompt, state.messages)
+    _persist_session_chat(state)
     if state.stats_enabled and state.last_stats:
         print_stats(state.last_stats)
 
@@ -176,11 +183,16 @@ def _try_memory_shortcut(prompt: str, state: SessionState) -> bool:
 
 
 def _execute_chat_turn(
-    prompt: str, retrying: bool, state: SessionState
+    prompt: str,
+    retrying: bool,
+    state: SessionState,
+    *,
+    allow_antigravity: bool = True,
 ) -> None:
     """Выполнить ход диалога с Ollama и сохранить результат."""
     messages = state.messages
     if retrying:
+        effective_allow_antigravity = state.allow_antigravity_for_last_turn
         if messages and messages[-1]["role"] == "assistant":
             messages.pop()
         if not messages or messages[-1]["role"] != "user":
@@ -192,6 +204,8 @@ def _execute_chat_turn(
                 return
         retry_user_prompt = messages[-1]["content"]
     else:
+        effective_allow_antigravity = allow_antigravity
+        state.allow_antigravity_for_last_turn = allow_antigravity
         retry_user_prompt = prompt
         state.append_user_message(prompt)
 
@@ -201,13 +215,14 @@ def _execute_chat_turn(
             state.model,
             messages,
             state.think_mode,
+            allow_antigravity=effective_allow_antigravity,
         )
     except KeyboardInterrupt:
         interrupted = True
         response, response_stats = "", None
     except Exception as error:
         state.rollback_last_turn()
-        save_current_chat(state.system_prompt, messages)
+        _persist_session_chat(state)
         console.print(
             f"\n[bold red]Ошибка Ollama:[/bold red] "
             f"{type(error).__name__}: {escape_markup(str(error))}"
@@ -217,7 +232,7 @@ def _execute_chat_turn(
     if interrupted:
         state.set_cancelled_prompt(retry_user_prompt)
         state.rollback_last_turn()
-        save_current_chat(state.system_prompt, messages)
+        _persist_session_chat(state)
         if retrying:
             console.print("[yellow]Генерация остановлена. Исходный вопрос сохранён — можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]")
         else:
@@ -227,12 +242,12 @@ def _execute_chat_turn(
 
     if not response:
         state.rollback_last_turn()
-        save_current_chat(state.system_prompt, messages)
+        _persist_session_chat(state)
         console.print("[yellow]Модель не вернула текст.[/yellow]")
         return
 
     state.append_assistant_reply(response, response_stats)
-    save_current_chat(state.system_prompt, messages)
+    _persist_session_chat(state)
 
     if state.stats_enabled and state.last_stats:
         print_stats(state.last_stats)
@@ -267,8 +282,15 @@ def _run_interactive_chat(model: str) -> int:
         think_mode=False,
         stats_enabled=bool(load_user_config().get("stats_enabled", False)),
         last_response=last_response,
+        chat_loaded_ok=chat_loaded_ok,
     )
     print_header(state.model)
+    if not state.chat_loaded_ok:
+        console.print(
+            "[yellow]⚠ Не удалось прочитать сохранённый чат с диска; "
+            "автосохранение в current-chat.json отключено на эту сессию "
+            "(используй /save для ручного экспорта).[/yellow]"
+        )
     restored_turns = sum(item["role"] == "user" for item in state.messages)
     if restored_turns:
         console.print(
@@ -327,7 +349,12 @@ def _run_interactive_chat(model: str) -> int:
                     except (KeyboardInterrupt, EOFError):
                         confirm = "n"
                     if confirm not in {"y", "yes", "д", "да"}:
-                        _execute_chat_turn(prompt, retrying=False, state=state)
+                        _execute_chat_turn(
+                            prompt,
+                            retrying=False,
+                            state=state,
+                            allow_antigravity=False,
+                        )
                         continue
 
                 _run_agy_turn(prompt, prompt, state)
@@ -350,7 +377,7 @@ def main() -> None:
 
     configure_utf8_console()
     register_console_ctrl_handler()
-    set_undo_persist_callback(save_current_chat)
+    set_undo_persist_callback(lambda sp, msgs: save_current_chat(sp, msgs))
 
     if cli_args:
         exit_code = run_cli_oneshot(cli_args, run_interactive_fn=_run_interactive_chat)

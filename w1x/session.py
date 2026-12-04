@@ -35,6 +35,8 @@ class SessionState:
     totals: SessionTotals = field(default_factory=empty_totals)
     last_response: str = ""
     cancelled_prompt: str = ""
+    chat_loaded_ok: bool = True
+    allow_antigravity_for_last_turn: bool = True
 
     def __post_init__(self) -> None:
         self.sync_active_data()
@@ -44,6 +46,7 @@ class SessionState:
         config.ACTIVE_SESSION_DATA["session_state"] = self
         config.ACTIVE_SESSION_DATA["messages"] = self.messages
         config.ACTIVE_SESSION_DATA["system_prompt"] = self.system_prompt
+        config.ACTIVE_SESSION_DATA["chat_loaded_ok"] = self.chat_loaded_ok
         if self.cancelled_prompt:
             config.ACTIVE_SESSION_DATA["cancelled_prompt"] = self.cancelled_prompt
         else:
@@ -81,6 +84,7 @@ class SessionState:
         self.last_stats = None
         self.last_response = ""
         self.totals = empty_totals()
+        self.allow_antigravity_for_last_turn = True
         self.sync_active_data()
 
     def undo_turn(self) -> bool:

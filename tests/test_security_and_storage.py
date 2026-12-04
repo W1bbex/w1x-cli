@@ -20,7 +20,7 @@ def test_math_tool_rejects_nested_power_explosion_fast():
     assert math_tool.calculate_expression("2**100") == str(2**100)
 
 
-def test_workspace_list_filters_dotfiles_keys_symlinks_and_case(tmp_path):
+def test_workspace_list_filters_dotfiles_keys_and_case(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
     (project / "main.py").write_text("print(1)\n", encoding="utf-8")
@@ -36,12 +36,6 @@ def test_workspace_list_filters_dotfiles_keys_symlinks_and_case(tmp_path):
     git_dir.mkdir()
     (git_dir / "config").write_text("[core]\n", encoding="utf-8")
 
-    link_path = project / "leaked_link.txt"
-    try:
-        os.symlink(git_dir / "config", link_path)
-    except OSError:
-        pass
-
     workspace.set_file_workspace(str(project))
     listing = workspace.list_project_files(".")
     assert "main.py" in listing
@@ -49,6 +43,25 @@ def test_workspace_list_filters_dotfiles_keys_symlinks_and_case(tmp_path):
     assert "prod.key" not in listing
     assert "id_ed25519" not in listing
     assert "site.py" not in listing
+
+
+def test_workspace_list_filters_symlinks(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "main.py").write_text("print(1)\n", encoding="utf-8")
+    git_dir = project / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+
+    link_path = project / "leaked_link.txt"
+    try:
+        os.symlink(git_dir / "config", link_path)
+    except OSError as exc:
+        pytest.skip(f"Symlink creation unavailable on this host: {exc}")
+
+    workspace.set_file_workspace(str(project))
+    listing = workspace.list_project_files(".")
+    assert "main.py" in listing
     assert "leaked_link.txt" not in listing
 
 
@@ -89,7 +102,13 @@ def test_load_current_chat_with_status_preserves_file_on_oserror(tmp_path, monke
 
 
 def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeypatch):
+    from w1x import commands, prompts
+
     saved_calls: list[tuple[str, list]] = []
+    chat_file = tmp_path / "current-chat.json"
+    chat_file.write_text('{"messages": [{"role": "user", "content": "важная история"}]}', encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+    monkeypatch.setattr(config, "CHAT_DIR", tmp_path / "chats")
 
     monkeypatch.setattr(app, "start_background_preload", lambda _: None)
     monkeypatch.setattr(
@@ -99,13 +118,43 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
     )
     monkeypatch.setattr(app, "migrate_explicit_memory", lambda _: 0)
     monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+    monkeypatch.setattr(commands, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
     monkeypatch.setattr(app, "print_header", lambda _: None)
     monkeypatch.setattr(app, "shutdown", lambda: None)
-    monkeypatch.setattr(app, "read_input", lambda: (_ for _ in ()).throw(EOFError()))
+    monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(app, "generate_answer", lambda *_a, **_kw: ("def f():\n    return 1", None, False))
+    monkeypatch.setattr(app, "run_interactive_python_test", lambda _code: (0, "ok"))
+
+    def _trigger_ctrl_s_and_exit() -> str:
+        fake_buf = SimpleNamespace(text="", cursor_position=0)
+        fake_event = SimpleNamespace(app=SimpleNamespace(current_buffer=fake_buf))
+        prompts.undo_and_restore_prompt(fake_event)
+        return "/exit"
+
+    inputs = iter([
+        "напиши функцию",
+        "/system новая инструкция",
+        "/testpy",
+        "/undo",
+        "/save backup.md",
+        "/new",
+        "второй вопрос",
+    ])
+    prompts.set_undo_persist_callback(lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+
+    def _next_input() -> str:
+        try:
+            return next(inputs)
+        except StopIteration:
+            return _trigger_ctrl_s_and_exit()
+
+    monkeypatch.setattr(app, "read_input", _next_input)
 
     rc = app._run_interactive_chat("qwen3.5:4b")
     assert rc == 0
     assert saved_calls == []
+    assert json.loads(chat_file.read_text(encoding="utf-8"))["messages"][0]["content"] == "важная история"
+    assert (tmp_path / "chats" / "backup.md").exists()
 
 
 def test_atomic_write_text_uses_unique_temp_file(tmp_path, monkeypatch):

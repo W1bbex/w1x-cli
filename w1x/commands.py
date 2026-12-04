@@ -138,6 +138,8 @@ def handle_testpy_cmd(
     messages: list[ChatMessage],
     system_prompt: str,
     last_response: str,
+    *,
+    can_persist: bool = True,
 ) -> str:
     code_to_test = argument or extract_latest_python_code(messages)
     if not code_to_test:
@@ -170,7 +172,8 @@ def handle_testpy_cmd(
         "role": "assistant",
         "content": f"Лог тестирования получен (код {exit_code}). Если нужно исправить логику или ошибки ввода — напиши!"
     })
-    save_current_chat(system_prompt, messages)
+    if can_persist:
+        _app_attr("save_current_chat", save_current_chat)(system_prompt, messages)
     return messages[-1]["content"]
 
 
@@ -267,7 +270,8 @@ def dispatch_slash_command(
 
     if command in {"/new", "/clear"}:
         state.reset_context()
-        save_current_chat(state.system_prompt, state.messages)
+        if state.chat_loaded_ok:
+            _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
         console.print("[green]Новый диалог начат.[/green]")
         return True
 
@@ -307,7 +311,8 @@ def dispatch_slash_command(
             state.system_prompt = argument
             state.messages[0] = {"role": "system", "content": state.system_prompt}
             state.sync_active_data()
-            save_current_chat(state.system_prompt, state.messages)
+            if state.chat_loaded_ok:
+                _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
             console.print("[green]Системная инструкция обновлена.[/green]")
         return True
 
@@ -329,7 +334,11 @@ def dispatch_slash_command(
 
     if command == "/testpy":
         state.last_response = handle_testpy_cmd(
-            argument, state.messages, state.system_prompt, state.last_response
+            argument,
+            state.messages,
+            state.system_prompt,
+            state.last_response,
+            can_persist=state.chat_loaded_ok,
         )
         return True
 
@@ -343,7 +352,8 @@ def dispatch_slash_command(
 
     if command == "/undo":
         if state.undo_turn():
-            save_current_chat(state.system_prompt, state.messages)
+            if state.chat_loaded_ok:
+                _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
             console.print("[green]Последний ход удалён.[/green]")
         else:
             console.print("[dim]Удалять нечего.[/dim]")

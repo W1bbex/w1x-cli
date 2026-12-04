@@ -29,9 +29,15 @@ DIRECT_PASSTHROUGH_TOOLS = {
 }
 
 
-def execute_tool_call(call: Any) -> str:
+def execute_tool_call(call: Any, *, allow_antigravity: bool = True) -> str:
     """Выполнить один tool-call модели с единой обработкой ошибок и отмены."""
     name = call.function.name
+    if name == "ask_antigravity" and not allow_antigravity:
+        return (
+            "Инструмент ask_antigravity отключён для этого запроса: "
+            "пользователь отказался передавать задачу Antigravity. "
+            "Ответь самостоятельно на основе доступных данных."
+        )
     arguments = call.function.arguments or {}
     if isinstance(arguments, str):
         try:

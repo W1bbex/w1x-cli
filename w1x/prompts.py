@@ -270,7 +270,9 @@ def undo_and_restore_prompt(event: Any) -> None:
         ):
             last_user_prompt = state_messages[-2].get("content", "")
         if session_state.undo_turn():
-            if callable(_undo_persist_callback):
+            if callable(_undo_persist_callback) and getattr(
+                session_state, "chat_loaded_ok", True
+            ):
                 _undo_persist_callback(session_state.system_prompt, session_state.messages)
             if last_user_prompt:
                 buffer = event.app.current_buffer
@@ -296,7 +298,9 @@ def undo_and_restore_prompt(event: Any) -> None:
         removed = True
 
     if removed:
-        if callable(_undo_persist_callback):
+        if callable(_undo_persist_callback) and ACTIVE_SESSION_DATA.get(
+            "chat_loaded_ok", True
+        ):
             _undo_persist_callback(system_prompt, messages)
         if last_user_prompt:
             buffer = event.app.current_buffer

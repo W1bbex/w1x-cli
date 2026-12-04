@@ -1,4 +1,5 @@
 """Движок генерации ответов модели, стриминг и оркестрация инструментов."""
+import contextvars
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -13,7 +14,12 @@ from .config import (
     get_context_tokens,
     get_keep_alive,
 )
-from .prompt_prep import prepare_turn_or_shortcut
+from .prompt_prep import (
+    TRUNCATION_MARKER,
+    fit_messages_to_budget,
+    prepare_turn_or_shortcut,
+    truncate_text_to_token_budget,
+)
 from .stats import collect_stats, finalize_stats, merge_stats
 from .terminal import (
     live_response_stream,
@@ -32,6 +38,20 @@ from .tools.registry import (
     execute_tool_call,
 )
 from .types import ChatMessage, StatsRecord
+
+_ALLOW_ANTIGRAVITY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "w1x_allow_antigravity", default=True
+)
+
+
+def _available_tools_for_turn(allow_antigravity: bool) -> list[Callable[..., Any]]:
+    if allow_antigravity:
+        return list(TOOL_FUNCTIONS)
+    return [
+        fn
+        for fn in TOOL_FUNCTIONS
+        if fn is not ask_antigravity and getattr(fn, "__name__", "") != "ask_antigravity"
+    ]
 
 
 def weak_tool_answer(text: str) -> bool:
@@ -83,7 +103,7 @@ def _stream_model_turn(
         },
     }
     if not force_final_answer:
-        chat_arguments["tools"] = TOOL_FUNCTIONS
+        chat_arguments["tools"] = _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get())
     elif followup_tool_functions:
         chat_arguments["tools"] = followup_tool_functions
 
@@ -137,8 +157,12 @@ def _escalate_weak_answer(
     compact_tool_results: list[str],
     aggregate_stats: StatsRecord | None,
     request_started_ns: int,
+    *,
+    allow_antigravity: bool = True,
 ) -> tuple[str, StatsRecord | None, bool]:
     """Передать вопрос в Antigravity после неудачной локальной попытки восстановления."""
+    if not allow_antigravity:
+        return answer, finalize_stats(aggregate_stats, request_started_ns), False
     render_message(
         "Две локальные попытки не дали нормального ответа — ESCALATE",
         role="notice",
@@ -170,11 +194,20 @@ def _execute_tool_batch(
     tool_calls: list[Any],
     working_messages: list[dict[str, Any]],
     compact_tool_results: list[str],
+    *,
+    allow_antigravity: bool = True,
 ) -> list[tuple[str, str]]:
     """Выполнить пакет вызовов инструментов и зафиксировать результаты в истории."""
     round_tool_results: list[tuple[str, str]] = []
     for call in tool_calls:
-        result = execute_tool_call(call)
+        if not allow_antigravity and call.function.name == "ask_antigravity":
+            result = (
+                "Инструмент ask_antigravity отключён для этого запроса: "
+                "пользователь отказался передавать задачу Antigravity. "
+                "Ответь самостоятельно на основе доступных данных."
+            )
+        else:
+            result = execute_tool_call(call)
         round_tool_results.append((call.function.name, result))
         compact_tool_results.append(f"{call.function.name}: {result[:2200]}")
         working_messages.append(
@@ -230,8 +263,14 @@ def _try_direct_passthrough(
     round_tool_results: list[tuple[str, str]],
     aggregate_stats: StatsRecord | None,
     request_started_ns: int,
+    *,
+    allow_antigravity: bool = True,
 ) -> tuple[str, StatsRecord | None, bool] | None:
     """Вернуть и отрисовать прямой ответ инструментов на 1-м раунде, если не нужен LLM-синтез."""
+    if not allow_antigravity and any(
+        name == "ask_antigravity" for name, _ in round_tool_results
+    ):
+        return None
     if not (
         tool_rounds_used == 1
         and round_tool_results
@@ -271,6 +310,8 @@ def generate_answer(
     model: str,
     messages: Sequence[ChatMessage],
     think_mode: bool | str,
+    *,
+    allow_antigravity: bool = True,
 ) -> tuple[str, StatsRecord | None, bool]:
     """Сгенерировать ответ модели, выполнив до MAX_TOOL_ROUNDS раундов инструментов."""
     request_started_ns = time.perf_counter_ns()
@@ -288,6 +329,29 @@ def generate_answer(
         return shortcut_reply.answer, shortcut_reply.stats, shortcut_reply.interrupted
     assert working_messages is not None
 
+    emitted_notices: set[str] = set()
+    working_user_text = next(
+        (
+            str(item.get("content") or "")
+            for item in reversed(working_messages)
+            if item.get("role") == "user"
+        ),
+        "",
+    )
+    if working_user_text and (
+        TRUNCATION_MARKER in working_user_text
+        or (len(working_user_text) < len(last_user_text) and working_user_text.endswith("..."))
+    ):
+        notice_msg = (
+            "Сообщение превысило доступный бюджет контекста и было сокращено "
+            "(начало и конец сохранены)."
+        )
+        emitted_notices.add(notice_msg)
+        render_message(notice_msg, role="notice")
+        last_user_text = working_user_text
+    elif working_user_text and working_user_text != last_user_text:
+        last_user_text = working_user_text
+
     aggregate_stats: StatsRecord | None = None
     tools_used = False
     force_final_answer = False
@@ -298,107 +362,159 @@ def generate_answer(
 
     tool_rounds_used = 0
     max_loop_attempts = MAX_TOOL_ROUNDS + 3
-    for _attempt in range(max_loop_attempts):
-        answer, thinking, tool_calls, last_chunk, interrupted, retry_no_tools = (
-            _stream_model_turn(
-                model,
-                working_messages,
-                think_mode,
-                force_final_answer,
-                followup_tool_functions,
-            )
-        )
-        if retry_no_tools:
-            force_final_answer = True
-            followup_tool_functions = None
-            continue
-
-        should_recover = (
-            tools_used
-            and not tool_calls
-            and weak_tool_answer(answer)
-            and not recovery_attempted
-        )
-        should_escalate_after_recovery = (
-            tools_used
-            and not tool_calls
-            and weak_tool_answer(answer)
-            and recovery_attempted
-        )
-
-        aggregate_stats = merge_stats(aggregate_stats, collect_stats(last_chunk))
-        if interrupted:
-            return answer, finalize_stats(aggregate_stats, request_started_ns), True
-
-        if thinking or answer or tool_calls:
-            working_messages.append(
-                {
-                    "role": "assistant",
-                    "thinking": thinking,
-                    "content": answer,
-                    "tool_calls": tool_calls,
-                }
-            )
-
-        if not tool_calls:
-            if should_escalate_after_recovery:
-                return _escalate_weak_answer(
-                    last_user_text,
-                    answer,
-                    compact_tool_results,
-                    aggregate_stats,
-                    request_started_ns,
+    agy_token = _ALLOW_ANTIGRAVITY_CTX.set(allow_antigravity)
+    try:
+        for _attempt in range(max_loop_attempts):
+            active_tools = (
+                None
+                if force_final_answer and not followup_tool_functions
+                else (
+                    followup_tool_functions
+                    if force_final_answer
+                    else _available_tools_for_turn(allow_antigravity)
                 )
-            if should_recover:
-                recovery_attempted = True
+            )
+            working_messages, step_notices = fit_messages_to_budget(
+                working_messages,
+                tools=active_tools,
+            )
+            for notice in step_notices:
+                if notice not in emitted_notices:
+                    emitted_notices.add(notice)
+                    render_message(notice, role="notice")
+            if not tools_used:
+                synced_user_text = next(
+                    (
+                        str(item.get("content") or "")
+                        for item in reversed(working_messages)
+                        if item.get("role") == "user"
+                    ),
+                    "",
+                )
+                if synced_user_text:
+                    last_user_text = synced_user_text
+
+            answer, thinking, tool_calls, last_chunk, interrupted, retry_no_tools = (
+                _stream_model_turn(
+                    model,
+                    working_messages,
+                    think_mode,
+                    force_final_answer,
+                    followup_tool_functions,
+                )
+            )
+            if retry_no_tools:
                 force_final_answer = True
                 followup_tool_functions = None
+                continue
+
+            should_recover = (
+                tools_used
+                and not tool_calls
+                and weak_tool_answer(answer)
+                and not recovery_attempted
+            )
+            should_escalate_after_recovery = (
+                allow_antigravity
+                and tools_used
+                and not tool_calls
+                and weak_tool_answer(answer)
+                and recovery_attempted
+            )
+
+            aggregate_stats = merge_stats(aggregate_stats, collect_stats(last_chunk))
+            if interrupted:
+                return answer, finalize_stats(aggregate_stats, request_started_ns), True
+
+            if thinking or answer or tool_calls:
                 working_messages.append(
                     {
-                        "role": "user",
-                        "content": (
-                            "Твой предыдущий ответ пустой или содержит отказ, хотя "
-                            "инструменты уже вернули полезные данные. Ответь по "
-                            "найденным данным прямо сейчас. Если информации точно "
-                            "нет, ответь одним словом: ESCALATE"
-                        ),
+                        "role": "assistant",
+                        "thinking": thinking,
+                        "content": answer,
+                        "tool_calls": tool_calls,
                     }
                 )
-                continue
-            return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
-        if tool_rounds_used >= MAX_TOOL_ROUNDS:
-            break
-        tool_rounds_used += 1
+            if not tool_calls:
+                if should_escalate_after_recovery:
+                    return _escalate_weak_answer(
+                        last_user_text,
+                        answer,
+                        compact_tool_results,
+                        aggregate_stats,
+                        request_started_ns,
+                        allow_antigravity=allow_antigravity,
+                    )
+                if should_recover:
+                    recovery_attempted = True
+                    force_final_answer = True
+                    followup_tool_functions = None
+                    recovery_prompt = (
+                        "Твой предыдущий ответ пустой или содержит отказ, хотя "
+                        "инструменты уже вернули полезные данные. Ответь по "
+                        "найденным данным прямо сейчас. Если информации точно "
+                        "нет, ответь одним словом: ESCALATE"
+                        if allow_antigravity
+                        else "Твой предыдущий ответ пустой или содержит отказ, хотя "
+                        "инструменты уже вернули полезные данные. Ответь по "
+                        "найденным данным прямо сейчас или честно укажи, каких "
+                        "данных не хватает."
+                    )
+                    working_messages.append(
+                        {
+                            "role": "user",
+                            "content": recovery_prompt,
+                        }
+                    )
+                    continue
+                if not allow_antigravity and answer.strip().upper() == "ESCALATE":
+                    answer = "Не удалось получить достаточный ответ локально."
+                    render_message(answer, role="notice")
+                return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
-        try:
-            round_tool_results = _execute_tool_batch(
-                tool_calls, working_messages, compact_tool_results
+            if tool_rounds_used >= MAX_TOOL_ROUNDS:
+                break
+            tool_rounds_used += 1
+
+            try:
+                round_tool_results = _execute_tool_batch(
+                    tool_calls,
+                    working_messages,
+                    compact_tool_results,
+                    allow_antigravity=allow_antigravity,
+                )
+            except KeyboardInterrupt:
+                return (
+                    "Отменено пользователем.",
+                    finalize_stats(aggregate_stats, request_started_ns),
+                    True,
+                )
+            if round_tool_results:
+                tools_used = True
+            passthrough_result = _try_direct_passthrough(
+                tool_rounds_used,
+                round_tool_results,
+                aggregate_stats,
+                request_started_ns,
+                allow_antigravity=allow_antigravity,
             )
-        except KeyboardInterrupt:
-            return (
-                "Отменено пользователем.",
-                finalize_stats(aggregate_stats, request_started_ns),
-                True,
-            )
-        if round_tool_results:
-            tools_used = True
-        passthrough_result = _try_direct_passthrough(
-            tool_rounds_used, round_tool_results, aggregate_stats, request_started_ns
-        )
-        if passthrough_result is not None:
-            return passthrough_result
+            if passthrough_result is not None:
+                return passthrough_result
 
-        used_names = {name for name, _ in round_tool_results}
-        force_final_answer, followup_tool_functions, next_instruction = (
-            _build_round_instruction(tool_rounds_used, used_names)
-        )
-        working_messages.append(
-            {
-                "role": "user",
-                "content": f"{next_instruction}\nИсходный вопрос: {last_user_text}",
-            }
-        )
+            used_names = {name for name, _ in round_tool_results}
+            force_final_answer, followup_tool_functions, next_instruction = (
+                _build_round_instruction(tool_rounds_used, used_names)
+            )
+            question_summary, _ = truncate_text_to_token_budget(last_user_text, 120)
+            working_messages.append(
+                {
+                    "role": "user",
+                    "content": f"{next_instruction}\nИсходный вопрос: {question_summary}",
+                }
+            )
+    finally:
+        _ALLOW_ANTIGRAVITY_CTX.reset(agy_token)
 
     answer = "Остановился: модель превысила лимит последовательных вызовов инструментов."
     render_message(answer, role="notice")
