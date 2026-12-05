@@ -1,5 +1,6 @@
 """Тесты определения железа и Win32 ctypes ABI в w1x.hardware."""
 import ctypes
+import platform
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -61,8 +62,28 @@ def test_hardware_multi_gpu_formatting(monkeypatch):
         "NVIDIA GeForce RTX 3080, 10240\n"
         "NVIDIA GeForce RTX 3080, 10240\n"
     )
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: fake_output)
 
     info = hardware.detect_hardware()
     assert "2x" in info["gpu_name"]
     assert info["vram_gb"] == 10.0
+
+
+def test_hardware_apple_silicon_returns_unified_memory(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+
+    def fake_sysctl(cmd, *args, **kwargs):
+        if "hw.memsize" in cmd:
+            return str(16 * (1024**3))
+        if "machdep.cpu.brand_string" in cmd:
+            return "Apple M2 Pro"
+        raise FileNotFoundError(cmd)
+
+    monkeypatch.setattr(subprocess, "check_output", fake_sysctl)
+
+    info = hardware.detect_hardware()
+    assert info["gpu_name"] == "Apple Silicon (Unified Memory)"
+    assert info["ram_gb"] == 16.0
+    assert info["vram_gb"] == 16.0
