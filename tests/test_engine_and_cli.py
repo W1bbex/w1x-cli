@@ -1,7 +1,11 @@
 """Регрессионные тесты движка генерации, CLI-флагов, команд, логирования и статистики."""
+import io
+import json
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
+
+from rich.console import Console
 
 from w1x import app, cli, commands, config, engine, logging_setup, models, prompt_prep, session, stats
 
@@ -452,3 +456,46 @@ def test_default_escalation_still_allows_antigravity_when_not_declined(monkeypat
     assert interrupted is False
     assert ans == "escalated:найди ответ"
     assert "ask_antigravity" in chat_tools_seen[0]
+
+
+def test_memory_command_preview_hint_and_show_all(tmp_path, monkeypatch):
+    facts_file = tmp_path / "memory-facts.json"
+    facts = [
+        {"id": f"id-{idx:02d}", "fact": f"Факт #{idx:02d}", "created_at": "2026-01-01"}
+        for idx in range(1, 16)
+    ]
+    facts_file.write_text(json.dumps(facts, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+
+    output_buf = io.StringIO()
+    test_console = Console(file=output_buf, force_terminal=False, width=120, color_system=None)
+    monkeypatch.setattr(commands, "console", test_console)
+
+    state = session.SessionState(model="m", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+
+    assert commands.dispatch_slash_command("/memory", "", state) is True
+    preview_out = output_buf.getvalue()
+    assert "Показаны последние 10 из 15 — используй /memory all" in preview_out
+    assert "Факт #05" not in preview_out
+    assert "Факт #06" in preview_out
+    assert "Факт #15" in preview_out
+
+    output_buf.seek(0)
+    output_buf.truncate(0)
+    assert commands.dispatch_slash_command("/memory", "all", state) is True
+    all_out = output_buf.getvalue()
+    assert "Показаны последние 10 из" not in all_out
+    for idx in range(1, 16):
+        assert f"{idx}. Факт #{idx:02d}" in all_out
+
+    output_buf.seek(0)
+    output_buf.truncate(0)
+    assert commands.dispatch_slash_command("/memory", "все", state) is True
+    ru_all_out = output_buf.getvalue()
+    assert "1. Факт #01" in ru_all_out
+    assert "15. Факт #15" in ru_all_out
+
+    output_buf.seek(0)
+    output_buf.truncate(0)
+    assert commands.dispatch_slash_command("/memory", "invalid", state) is True
+    assert "Используй: /memory или /memory all" in output_buf.getvalue()

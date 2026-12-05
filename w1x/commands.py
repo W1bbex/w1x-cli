@@ -111,12 +111,34 @@ def handle_think_cmd(argument: str, think_mode: bool | str) -> bool | str:
     return think_mode
 
 
-def handle_memory_cmd(messages: Sequence[ChatMessage]) -> None:
+def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "") -> None:
+    normalized_arg = ("" if argument is None else str(argument)).strip().casefold()
+    if normalized_arg and normalized_arg not in {"all", "все"}:
+        console.print("[red]Используй: /memory или /memory all[/red]")
+        return
+
+    show_all = normalized_arg in {"all", "все"}
     turns = sum(item["role"] == "user" for item in messages)
     facts = load_facts()
-    fact_preview = "\n".join(
-        f"• {escape_markup(item['fact'])}" for item in facts[-10:]
-    ) or "Постоянных фактов пока нет."
+    if not facts:
+        fact_block = "Постоянных фактов пока нет."
+    elif show_all:
+        fact_block = "\n".join(
+            f"{idx}. {escape_markup(item['fact'])}"
+            for idx, item in enumerate(facts, start=1)
+        )
+    else:
+        fact_lines = "\n".join(
+            f"• {escape_markup(item['fact'])}" for item in facts[-10:]
+        )
+        if len(facts) > 10:
+            fact_block = (
+                f"{fact_lines}\n\n"
+                f"[dim]Показаны последние 10 из {len(facts)} — используй /memory all[/dim]"
+            )
+        else:
+            fact_block = fact_lines
+
     console.print(
         Panel(
             f"Сохранено сообщений пользователя: [bold]{turns}[/bold]\n"
@@ -124,7 +146,7 @@ def handle_memory_cmd(messages: Sequence[ChatMessage]) -> None:
             f"Постоянных фактов: [bold]{len(facts)}[/bold]\n"
             f"Файл диалога: {escape_markup(str(config.CURRENT_CHAT_PATH))}\n"
             f"Файл фактов: {escape_markup(str(config.FACTS_PATH))}\n\n"
-            f"{fact_preview}\n\n"
+            f"{fact_block}\n\n"
             "[dim]/new очищает диалог, но не постоянные факты; "
             "/forget текст удаляет факт[/dim]",
             title="Постоянная память",
@@ -242,7 +264,7 @@ def dispatch_slash_command(
         ),
         "/tools": lambda: _app_attr("print_tools_panel", print_tools_panel)(),
         "/workspace": lambda: handle_workspace_cmd(argument),
-        "/memory": lambda: handle_memory_cmd(state.messages),
+        "/memory": lambda: handle_memory_cmd(state.messages, argument),
         "/status": lambda: _app_attr("print_status", print_status)(
             state.model,
             state.think_mode,
