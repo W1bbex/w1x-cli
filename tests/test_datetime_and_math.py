@@ -1,6 +1,9 @@
 import json
+from datetime import datetime
 
-from w1x.tools.datetime_tool import calculate_datetime
+from w1x.tools import datetime_tool as w1x_datetime
+from w1x.tools import math_tool as w1x_math
+from w1x.tools.datetime_tool import _extract_base_datetime, calculate_datetime, parse_datetime_request
 from w1x.tools.math_tool import calculate_expression
 
 
@@ -39,3 +42,103 @@ def test_calculate_expression_integer_and_power():
     assert calculate_expression("2 ** 10") == "1024"
     assert calculate_expression("10 // 3") == "3"
     assert calculate_expression("10 % 3") == "1"
+
+
+
+def test_datetime_normalizes_string_and_none_offsets():
+    """Fractional strings follow the integer offset contract; None becomes zero."""
+    res_str = calculate_datetime(
+        days="1.5", hours=None, minutes="0", seconds=10,
+        base_datetime="2026-01-01T12:00:00+03:00",
+    )
+    data = json.loads(res_str)
+    assert "error" not in data
+    assert data["current"] == "2026-01-01T12:00:00+03:00"
+    assert data["result"] == "2026-01-02T12:00:10+03:00"
+    assert data["offset"] == {"days": 1, "hours": 0, "minutes": 0, "seconds": 10}
+    assert data["answer"]
+
+
+def test_datetime_rejects_invalid_offset():
+    res_err = calculate_datetime(days="invalid_days")
+    data_err = json.loads(res_err)
+    assert "error" in data_err
+
+
+def test_calculate_datetime_overflow_safety():
+    res = json.loads(calculate_datetime(days="999999999999"))
+    assert "error" in res
+
+
+def test_floor_division_and_modulo_preserve_python_operator_semantics():
+    observed = (calculate_expression("-5 // 2"), calculate_expression("-5 % 2"))
+    assert observed == ("-3", "1")
+
+
+def test_decimal_literal_is_not_rounded_through_binary_float():
+    assert calculate_expression("9007199254740993.0 - 9007199254740992.0") == "1"
+
+
+def test_numeric_base_date_is_used_instead_of_today():
+    arguments = parse_datetime_request("если сейчас 01.01.2025 10:00, через 2 часа")
+    assert arguments is not None
+    result = datetime.fromisoformat(json.loads(calculate_datetime(**arguments))["result"])
+    assert result.replace(tzinfo=None) == datetime(2025, 1, 1, 12)
+
+
+def test_time_components_keep_their_individual_directions():
+    arguments = parse_datetime_request(
+        "если сейчас 1 января 2025 12:00 прибавь 1 час и вычти 30 минут"
+    )
+    assert arguments is not None
+    result = datetime.fromisoformat(json.loads(calculate_datetime(**arguments))["result"])
+    assert result.replace(tzinfo=None) == datetime(2025, 1, 1, 12, 30)
+
+
+def test_math_precision_filters_and_datetime_guards():
+    assert calculate_expression("2 ** 100") == str(2 ** 100)
+    assert calculate_expression("-0") == "0"
+    assert w1x_math.parse_math_request("посчитай 2026-11-08") is None
+    assert w1x_math.parse_math_request("1,000 + 2,000") is None
+    assert w1x_datetime.parse_datetime_request("12:30 ч", require_pure=False) is None
+    invalid = w1x_datetime.parse_datetime_request("31.02.2025 через 1 день", require_pure=False)
+    assert isinstance(invalid, dict) and "error" in invalid
+    assert w1x_datetime.split_datetime_request("сколько сейчас времени в Токио?") == (None, "сколько сейчас времени в Токио?")
+
+
+def test_parse_math_request_syntax_validation():
+    assert w1x_math.parse_math_request("посчитай 100 - 20%") is None
+    assert w1x_math.parse_math_request("посчитай 1 000 + 2 000") is None
+    assert w1x_math.parse_math_request("посчитай 100 - 20") == "100 - 20"
+    assert w1x_math.parse_math_request("сколько будет 25 * 4") == "25 * 4"
+
+
+def test_datetime_tool_utc_z_suffix_python310():
+    res = json.loads(calculate_datetime(base_datetime="2026-11-15T12:00:00Z", hours=1))
+    assert "error" not in res
+    assert "2026-11-15" in res["result"]
+
+
+def test_datetime_mixed_direction_postfix_phrasing():
+    req = parse_datetime_request("1 час назад и 30 минут вперед")
+    assert req is not None
+    assert req["hours"] == -1
+    assert req["minutes"] == 30
+
+    req_rev = parse_datetime_request("через 1 час и 30 минут назад")
+    assert req_rev is not None
+    assert req_rev["hours"] == 1
+    assert req_rev["minutes"] == -30
+
+
+def test_math_tool_hex_and_octal_literals():
+    assert calculate_expression("0x10 + 0b101") == "21"
+    assert calculate_expression("0o77") == "63"
+
+
+def test_datetime_historical_year_and_explicit_time():
+    iso_1995 = _extract_base_datetime("15 мая 1995 года")
+    assert "1995-05-15" in iso_1995
+
+    iso_time = _extract_base_datetime("через 2 часа от 14:00")
+    assert "14:00:00" in iso_time

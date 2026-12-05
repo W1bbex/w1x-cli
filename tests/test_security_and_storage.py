@@ -293,3 +293,61 @@ def test_save_chat_writes_atomically_and_preserves_existing_on_failure(tmp_path,
 
     assert existing.read_text(encoding="utf-8") == "previous export"
     assert list(chats_dir.glob("*.tmp")) == []
+
+
+
+def test_app_load_current_chat_corrupted_list(tmp_path, monkeypatch):
+    """Verify chat memory loader recovers gracefully from empty or list-typed JSON."""
+    chat_file = tmp_path / "current-chat.json"
+    chat_file.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    sys_prompt, messages = chat_store.load_current_chat()
+    assert sys_prompt == config.DEFAULT_SYSTEM_PROMPT
+    assert len(messages) >= 1
+    assert messages[0]["role"] == "system"
+
+
+def test_save_chat_empty_or_dot_name_defaults_to_timestamp(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CHAT_DIR", tmp_path / "chats")
+
+    # Saving with "." or "/" should generate chat-*.md, not ".md"
+    saved_path = chat_store.save_chat([], ".")
+    assert saved_path.name.startswith("chat-")
+    assert saved_path.name.endswith(".md")
+    assert saved_path.name != ".md"
+
+
+def test_chat_store_load_current_chat_handles_null_messages(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    chat_file.write_text(
+        json.dumps({"custom_system_prompt": True, "system_prompt": "Custom prompt", "messages": None}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    prompt, messages = chat_store.load_current_chat()
+    assert prompt == "Custom prompt"
+    assert len(messages) == 1
+    assert messages[0]["content"] == "Custom prompt"
+
+
+def test_conftest_hermetic_isolation_active():
+    # The autouse fixture must guarantee isolated directories
+    assert config.DATA_DIR != Path.home() / ".w1x"
+    assert config.CONFIG_FILE_PATH != Path.home() / ".w1x" / "config.json"
+    assert config.CURRENT_CHAT_PATH != Path.home() / ".w1x" / "current-chat.json"
+    assert config.FACTS_PATH != Path.home() / ".w1x" / "memory-facts.json"
+
+
+def test_chat_store_quarantines_corrupted_json(tmp_path, monkeypatch):
+    corrupted_chat = tmp_path / "current-chat.json"
+    corrupted_chat.write_text("{\"broken_json\": ", encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", corrupted_chat)
+
+    prompt, messages = chat_store.load_current_chat()
+    assert prompt == config.DEFAULT_SYSTEM_PROMPT
+    assert len(messages) == 1
+
+    corrupted_backups = list(tmp_path.glob("current-chat.corrupted.*.json"))
+    assert len(corrupted_backups) == 1

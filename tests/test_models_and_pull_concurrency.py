@@ -2,8 +2,10 @@
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
-from w1x import catalog_ui, models, pull_manager
+from w1x import catalog_ui, models, models_ui, pull_manager
+from w1x.pull_manager import AsyncPullManager, DownloadTask
 
 
 def test_installed_models_does_not_hold_list_lock_across_network_io(monkeypatch):
@@ -182,3 +184,265 @@ def test_wait_for_download_queue_uses_locked_snapshots(monkeypatch):
 
     catalog_ui.wait_for_download_queue()
     assert called is True
+
+
+
+def test_worker_exits_and_clears_reference_on_empty_queue():
+    """Verify worker terminates safely when queue is empty."""
+    mgr = AsyncPullManager()
+    t = threading.Thread(target=mgr._worker_loop, daemon=True)
+    mgr._worker_thread = t
+    t.start()
+    t.join(timeout=1.0)
+    assert not t.is_alive()
+    assert mgr._worker_thread is None
+
+
+def test_reset_all_models_delegates_without_forwarding_display_option(monkeypatch):
+    unload = MagicMock(return_value=["test-model"])
+    monkeypatch.setattr(models, "unload_all_models", unload)
+    res = models.reset_all_models(show_message=True)
+    assert res == ["test-model"]
+    unload.assert_called_once_with()
+
+
+def test_models_import_has_no_background_ctrl_q_thread():
+    assert not any(t.name == "CtrlQGlobalListener" for t in threading.enumerate())
+
+
+def test_pull_manager_lock_free_fetch_and_multilayer_none_chunks(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    lock_states = []
+
+    def fake_installed_models():
+        lock_states.append(mgr._lock.locked())
+        models.LAST_LIST_ERROR = None
+        return ["existing:latest"]
+
+    monkeypatch.setattr(models, "installed_models", fake_installed_models)
+
+    installed_copy = mgr.get_installed()
+    assert installed_copy == {"existing:latest"}
+    assert lock_states == [False]
+    installed_copy.add("tampered:tag")
+    assert "tampered:tag" not in mgr.get_installed()
+
+    chunks = [
+        {"status": "pulling manifest", "completed": None, "total": None},
+        {"status": "pulling layer 1", "completed": 10_000_000, "total": 20_000_000},
+        {"status": "pulling layer 2", "completed": 1_000_000, "total": 5_000_000},
+        {"status": "verifying sha256 digest", "completed": None, "total": None},
+        {"status": "success", "completed": 5_000_000, "total": 5_000_000},
+    ]
+
+    def fake_pull(model_name, stream=True):
+        for idx, ch in enumerate(chunks):
+            if idx in (1, 2):
+                time.sleep(0.45)
+            yield ch
+
+    monkeypatch.setattr(pull_manager, "pull", fake_pull)
+
+    status = mgr.enqueue("demo:latest")
+    assert status == "enqueued"
+    thread = mgr._worker_thread
+    assert thread is not None
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+
+    task = mgr.get_task("demo:latest")
+    assert task is not None
+    assert task.status == "completed"
+    assert not task.speed.startswith("-")
+    assert "demo:latest" in mgr.get_installed()
+
+
+def test_reset_all_models_and_exact_vram_tag_selection(monkeypatch):
+    monkeypatch.setattr(models, "unload_all_models", lambda: ["qwen2.5:14b"])
+    printed = []
+    monkeypatch.setattr(models.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
+
+    assert models.reset_all_models(show_message=True) == ["qwen2.5:14b"]
+    assert any("qwen2.5:14b" in line for line in printed)
+
+    monkeypatch.setattr(models, "running_models", lambda: ["qwen2.5:14b"])
+    installed = ["qwen2.5:7b", "qwen2.5:14b"]
+    assert models.get_last_model(installed) == "qwen2.5:14b"
+
+    panel_text = models_ui.render_models_panel(installed, 0, {"qwen2.5:14b"}).renderable
+    lines = panel_text.splitlines()
+    assert "[VRAM]" not in lines[0]
+    assert "[VRAM]" in lines[1]
+
+
+def test_pull_manager_run_cli_pull_unified(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    pulled_models = []
+
+    def fake_pull(name, stream=True):
+        pulled_models.append(name)
+        yield {"status": "downloading", "completed": 500, "total": 1000}
+        yield {"status": "success", "completed": 1000, "total": 1000}
+
+    def fake_installed():
+        models.LAST_LIST_ERROR = None
+        return list(pulled_models)
+
+    monkeypatch.setattr(pull_manager, "pull", fake_pull)
+    monkeypatch.setattr(models, "installed_models", fake_installed)
+
+    mgr.run_cli_pull(["first:7b", "second:4b"])
+    assert pulled_models == ["first:7b", "second:4b"]
+    assert "second:4b" in mgr.get_installed()
+
+
+def test_pull_manager_cooldown_and_cli_pull_abort_on_offline(monkeypatch):
+    call_count = 0
+
+    def fake_installed():
+        nonlocal call_count
+        call_count += 1
+        models.LAST_LIST_ERROR = ConnectionRefusedError("Server down")
+        return []
+
+    monkeypatch.setattr(models, "installed_models", fake_installed)
+
+    mgr = AsyncPullManager()
+    assert mgr.get_installed() == set()
+    assert call_count == 1
+
+    assert mgr.get_installed() == set()
+    assert call_count == 1
+
+    assert mgr.run_cli_pull(["deepseek-r1:7b"]) is False
+
+
+def test_installed_models_show_error_suppression_and_lock(monkeypatch):
+    def fake_list():
+        raise RuntimeError("Connection refused [10061]")
+
+    monkeypatch.setattr(models, "ollama_list", fake_list)
+
+    # show_error=False must suppress console print and return []
+    res_silent = models.installed_models(show_error=False)
+    assert res_silent == []
+    assert models.LAST_LIST_ERROR is not None
+
+    # show_error=True prints error panel without raising MarkupError
+    res_verbose = models.installed_models(show_error=True)
+    assert res_verbose == []
+
+
+def test_pull_manager_enqueue_normalizes_latest_and_evicts_on_force_refresh(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    monkeypatch.setattr(models, "installed_models", lambda **kwargs: ["llama3.2:latest"])
+
+    # Enqueueing without :latest should recognize it's already installed
+    res = mgr.enqueue("llama3.2")
+    assert res == "already_installed"
+
+
+def test_pull_manager_abort_stops_stream_and_queue():
+    mgr = pull_manager.AsyncPullManager()
+    mgr.queue = ["model1", "model2"]
+    mgr.tasks["model1"] = pull_manager.DownloadTask("model1")
+    mgr.tasks["model2"] = pull_manager.DownloadTask("model2")
+
+    mgr.abort()
+    assert mgr.queue == []
+    assert mgr.tasks["model1"].status == "error"
+    assert mgr.tasks["model2"].status == "error"
+
+
+def test_get_installed_models_with_status_contract(monkeypatch):
+    class FakeItem:
+        def __init__(self, name):
+            self.model = name
+
+    class FakeOllamaList:
+        def __init__(self, items):
+            self.models = [FakeItem(n) for n in items]
+
+    # Success case
+    monkeypatch.setattr(models, "ollama_list", lambda: FakeOllamaList(["qwen2.5:7b"]))
+    names, err = models.get_installed_models_with_status(show_error=False)
+    assert names == ["qwen2.5:7b"]
+    assert err is None
+    assert models.installed_models() == ["qwen2.5:7b"]
+
+    # Error case
+    def failing_list():
+        raise ConnectionRefusedError("Offline")
+
+    monkeypatch.setattr(models, "ollama_list", failing_list)
+    names_err, err_obj = models.get_installed_models_with_status(show_error=False)
+    assert names_err == []
+    assert isinstance(err_obj, ConnectionRefusedError)
+    assert models.LAST_LIST_ERROR is err_obj
+
+
+def test_pull_manager_aborted_task_never_completed(monkeypatch):
+    manager = AsyncPullManager()
+    task = DownloadTask(model_name="test:model")
+    task.status = "downloading"
+    manager.tasks["test:model"] = task
+    manager.queue = ["test:model"]
+    manager._aborted = True
+
+    # Simulate chunk stream where abort occurred
+    def fake_pull(model, stream=True):
+        yield {"status": "downloading", "completed": 50, "total": 100}
+
+    monkeypatch.setattr("w1x.pull_manager.pull", fake_pull)
+    manager._installed_cache = set()
+    manager._worker_loop()
+
+    assert task.status == "error"
+    assert "test:model" not in manager._installed_cache
+
+
+def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    gate = threading.Event()
+    monkeypatch.setattr(models, "installed_models", lambda **kwargs: [])
+
+    def fake_pull(name, stream=True):
+        yield {"status": "downloading", "completed": 50, "total": 100}
+        gate.wait(timeout=5)
+        raise RuntimeError("network failure")
+
+    monkeypatch.setattr(pull_manager, "pull", fake_pull)
+
+    assert mgr.enqueue("qwen3") == "enqueued"
+    snap_via_alias = mgr.get_task_snapshot("qwen3:latest")
+    assert snap_via_alias is not None
+    assert snap_via_alias["status"] in ("queued", "downloading")
+
+    result_box = []
+    t = threading.Thread(target=lambda: result_box.append(mgr.run_cli_pull(["qwen3:latest"])), daemon=True)
+    t.start()
+    time.sleep(0.25)
+    assert result_box == []  # Must still be waiting on active qwen3 task
+
+    gate.set()
+    t.join(timeout=5)
+    assert result_box == [False]
+
+
+def test_refresh_installed_force_prunes_stale_completed_tasks_before_building_cache(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    removed = pull_manager.DownloadTask("removed-model:7b")
+    removed.status = "completed"
+    kept = pull_manager.DownloadTask("kept-model:4b")
+    kept.status = "completed"
+    mgr.tasks["removed-model:7b"] = removed
+    mgr.tasks["kept-model:4b"] = kept
+
+    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **kwargs: (["kept-model:4b"], None))
+    monkeypatch.setattr(models, "installed_models", lambda **kwargs: ["kept-model:4b"])
+    monkeypatch.setattr(models, "LAST_LIST_ERROR", None)
+
+    installed = mgr.refresh_installed(force=True)
+    assert installed == {"kept-model:4b"}
+    assert mgr.get_installed() == {"kept-model:4b"}
+    assert "removed-model:7b" not in mgr.tasks

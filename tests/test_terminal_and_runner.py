@@ -1,9 +1,33 @@
 """Регрессионные тесты терминального ввода, UI-меню, раннера testpy и целостности памяти."""
+import ast
 import os
+import subprocess
 import sys
+import threading
+import types
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
-from w1x import catalog_ui, config, hardware, key_input, memory, models_ui, prompts, session, testpy
+import pytest
+from prompt_toolkit.auto_suggest import Suggestion
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import HTML
+
+from w1x import (
+    catalog_ui,
+    clipboard,
+    config,
+    hardware,
+    key_input,
+    memory,
+    models_ui,
+    prompts,
+    session,
+    terminal,
+    testpy,
+)
+from w1x.prompts import SlashCommandAutoSuggest, _format_prompt_for_input, submit_message
+from w1x.testpy import has_explicit_top_call, is_valid_python
 from w1x.tools import python_runner
 
 
@@ -161,3 +185,379 @@ def test_is_multiline_paste_event_ignores_empty_queue():
     prompts._last_paste_burst_time = 0.0
     event = SimpleNamespace(app=SimpleNamespace(key_processor=SimpleNamespace(input_queue=[]), input=None))
     assert prompts._is_multiline_paste_event(event) is False
+
+
+
+@pytest.mark.parametrize("exit_value, expected_code", [(None, 0), (7, 7), ("failure", 1)])
+def test_python_runner_forwards_stream_attributes_and_exit_codes(tmp_path, monkeypatch, exit_value, expected_code):
+    """Execute the generated runner through pipes, without opening a terminal window."""
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    run = subprocess.run
+    child_results = []
+
+    def run_without_window(arguments, **_):
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        result = run(arguments, input="q\n", capture_output=True, text=True,
+                     encoding="utf-8", env=env, timeout=10)
+        child_results.append(result)
+        return result
+
+    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+    code = (
+        "import sys\n"
+        "print('stream-encoding=' + sys.stdout.encoding)\n"
+        "print('stream-fd=' + str(sys.stdout.fileno()))\n"
+        f"raise SystemExit({exit_value!r})\n"
+    )
+    exit_code, log = testpy.run_interactive_python_test(code)
+
+    assert len(child_results) == 1
+    assert child_results[0].returncode == 0
+    assert exit_code == expected_code
+    assert "stream-encoding=utf-8" in log
+    assert "stream-fd=" in log
+    assert "Traceback" not in log
+    assert not session_dir.exists()
+
+
+def test_testpy_null_byte_safety():
+    assert is_valid_python("print('hello')\x00extra") is False
+
+
+def test_terminal_runner_captures_subprocess_crash_returncode(tmp_path, monkeypatch):
+    session_dir = tmp_path / "crash_session"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    (session_dir / "exit_code.txt").write_text("0", encoding="utf-8")
+
+    fake_proc = subprocess.CompletedProcess(args=["python", "runner.py"], returncode=42)
+    monkeypatch.setattr(testpy.subprocess, "run", lambda *args, **kwargs: fake_proc)
+
+    exit_code, log = testpy.run_interactive_python_test("print('crash')")
+    assert exit_code == 42
+
+
+def test_run_with_spinner_joins_thread_and_calls_on_interrupt(monkeypatch):
+    release_worker = threading.Event()
+    interrupted = threading.Event()
+    worker_finished = threading.Event()
+
+    def slow_work():
+        release_worker.wait(timeout=2.0)
+        worker_finished.set()
+        return "done"
+
+    def on_interrupt():
+        interrupted.set()
+        release_worker.set()
+
+    monkeypatch.setattr(terminal.time, "sleep", MagicMock(side_effect=KeyboardInterrupt))
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal.run_with_spinner("Working...", slow_work, on_interrupt=on_interrupt)
+
+    assert interrupted.is_set()
+    assert worker_finished.is_set()
+
+
+def test_poll_key_unix_handles_partial_escape_and_ctrl_keys(monkeypatch):
+    def run_sequence(byte_chunks):
+        queue = list(byte_chunks)
+
+        fake_select = types.SimpleNamespace(
+            select=lambda r, w, x, timeout=0: ([r[0]] if queue and queue[0] is not None else [], [], [])
+        )
+        fake_termios = types.SimpleNamespace(
+            TCSADRAIN=0,
+            tcgetattr=lambda fd: [0],
+            tcsetattr=lambda fd, when, attrs: None,
+        )
+        fake_tty = types.SimpleNamespace(setraw=lambda fd: None)
+
+        def fake_read(fd, n):
+            item = queue.pop(0)
+            if item is None:
+                return b""
+            return item
+
+        monkeypatch.setitem(sys.modules, "select", fake_select)
+        monkeypatch.setitem(sys.modules, "termios", fake_termios)
+        monkeypatch.setitem(sys.modules, "tty", fake_tty)
+        monkeypatch.setattr(key_input.os, "read", fake_read)
+        fake_stdin = types.SimpleNamespace(isatty=lambda: True, fileno=lambda: 0)
+        monkeypatch.setattr(key_input.sys, "stdin", fake_stdin)
+        return key_input._poll_key_unix()
+
+    assert run_sequence([b"\x1b", b"[", None]) is None
+    assert run_sequence([b"\x1b", b"[", b"A"]) == "UP"
+    assert run_sequence([b"\x03"]) == "EXIT"
+    assert run_sequence([b"\x11"]) == "EXIT"
+    assert run_sequence([b"\xb2"]) is None
+
+
+def test_secondary_session_isolated_and_ctrl_s_keeps_lone_assistant(monkeypatch):
+    sec = prompts._create_prompt_session(with_repl_bindings=False)
+    if sec is not None:
+        assert sec.completer is None
+        assert sec.auto_suggest is None
+        sec_keys = {tuple(b.keys) for b in sec.key_bindings.bindings} if sec.key_bindings else set()
+        assert ("c-s",) not in sec_keys
+        assert ("c-q",) not in sec_keys
+
+    messages = [{"role": "assistant", "content": "only assistant"}]
+    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "messages", messages)
+    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "cancelled_prompt", "")
+    event = types.SimpleNamespace(
+        app=types.SimpleNamespace(
+            current_buffer=types.SimpleNamespace(text="", cursor_position=0)
+        )
+    )
+    prompts.undo_and_restore_prompt(event)
+    assert len(messages) == 1
+    assert messages[0]["role"] == "assistant"
+
+
+def test_testpy_extract_skips_non_python_blocks():
+    messages = [
+        {
+            "role": "assistant",
+            "content": (
+                "```python\nprint('ok')\n```\n"
+                "```json\n{\"key\": 1}\n```\n"
+                "```bash\necho=1\n```"
+            ),
+        }
+    ]
+    assert testpy.extract_latest_python_code(messages) == "print('ok')"
+
+
+def test_run_python_code_uses_devnull_when_no_inputs(monkeypatch):
+    monkeypatch.setattr(python_runner.secondary_session, "prompt", lambda *a, **kw: "y")
+
+    calls = []
+    real_run = subprocess.run
+
+    def spying_run(*args, **kwargs):
+        calls.append({"input": kwargs.get("input"), "stdin": kwargs.get("stdin")})
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(python_runner.subprocess, "run", spying_run)
+
+    eof_result = python_runner.run_python_code(
+        "input('name: ')",
+        purpose="verify immediate EOFError without blocking",
+        inputs="",
+    )
+    assert calls[0] == {"input": None, "stdin": subprocess.DEVNULL}
+    assert "EOFError" in eof_result
+
+    ok_result = python_runner.run_python_code(
+        "print(input())",
+        purpose="verify provided stdin delivery",
+        inputs="42",
+    )
+    assert calls[1] == {"input": b"42\n", "stdin": None}
+    assert "42" in ok_result
+
+
+def test_terminal_undo_uses_injected_callback(monkeypatch):
+    saved = []
+
+    def fake_save(system_prompt, messages):
+        saved.append((system_prompt, list(messages)))
+
+    prompts.set_undo_persist_callback(fake_save)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "messages", messages)
+    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "system_prompt", "sys")
+    buf = types.SimpleNamespace(text="", cursor_position=0)
+    event = types.SimpleNamespace(app=types.SimpleNamespace(current_buffer=buf))
+
+    try:
+        prompts.undo_and_restore_prompt(event)
+    finally:
+        prompts.set_undo_persist_callback(None)
+
+    assert buf.text == "hello"
+    assert len(messages) == 1
+    assert saved == [("sys", [{"role": "system", "content": "sys"}])]
+
+
+def test_testpy_avoids_duplicate_main_call(tmp_path, monkeypatch):
+    count_file = tmp_path / "call_count.txt"
+    code = f"""
+called = 0
+def main():
+    with open(r"{count_file}", "a") as f:
+        f.write("call\\n")
+
+if __name__ == "__main__":
+    main()
+"""
+    real_run = subprocess.run
+
+    def run_without_window(arguments, **kwargs):
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        return real_run(
+            arguments,
+            input="q\\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=10,
+        )
+
+    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+    exit_code, log = testpy.run_interactive_python_test(code)
+    assert count_file.exists()
+    assert count_file.read_text(encoding="utf-8").strip().splitlines() == ["call"]
+
+
+def test_terminal_raw_and_cooked_modes(monkeypatch):
+    calls = []
+    fake_termios = MagicMock()
+    fake_tty = MagicMock()
+    fake_termios.tcgetattr.return_value = ["dummy_attrs"]
+    fake_termios.TCSADRAIN = 1
+
+    def fake_setraw(fd):
+        calls.append(("setraw", fd))
+
+    def fake_tcsetattr(fd, when, attrs):
+        calls.append(("tcsetattr", fd, attrs))
+
+    fake_tty.setraw = fake_setraw
+    fake_termios.tcsetattr = fake_tcsetattr
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdin, "fileno", lambda: 0)
+    monkeypatch.setitem(sys.modules, "termios", fake_termios)
+    monkeypatch.setitem(sys.modules, "tty", fake_tty)
+
+    with key_input.raw_terminal_mode():
+        assert key_input._UNIX_RAW_DEPTH == 1
+        with key_input.cooked_terminal_mode():
+            assert ("tcsetattr", 0, ["dummy_attrs"]) in calls
+    assert key_input._UNIX_RAW_DEPTH == 0
+    assert calls[-1] == ("tcsetattr", 0, ["dummy_attrs"])
+
+
+def test_slash_command_autosuggest_and_submit_exact_command():
+    suggest = SlashCommandAutoSuggest()
+    doc_prefix = Document("/mode", 5)
+    s_prefix = suggest.get_suggestion(None, doc_prefix)
+    assert s_prefix is not None
+    assert s_prefix.text in {"l", "ls"}
+
+    doc_exact = Document("/model", 6)
+    assert suggest.get_suggestion(None, doc_exact) is None
+
+    class FakeBuffer:
+        def __init__(self, text: str, suggestion_text: str | None = None):
+            self.text = text
+            self.document = Document(text, len(text))
+            self.complete_state = None
+            self.suggestion = Suggestion(suggestion_text) if suggestion_text else None
+            self.inserted: list[str] = []
+            self.handled = False
+
+        def insert_text(self, t: str) -> None:
+            self.inserted.append(t)
+
+        def validate_and_handle(self) -> None:
+            self.handled = True
+
+    buf_exact = FakeBuffer("/model", "s")
+    event = types.SimpleNamespace(
+        current_buffer=buf_exact,
+        app=types.SimpleNamespace(key_processor=None, input=None),
+    )
+    submit_message(event)
+    assert buf_exact.handled is True
+    assert buf_exact.inserted == []
+
+    buf_partial = FakeBuffer("/mode", "l")
+    event.current_buffer = buf_partial
+    submit_message(event)
+    assert buf_partial.handled is False
+    assert buf_partial.inserted == ["l"]
+
+
+def test_poll_key_crossplatform_non_tty_returns_exit(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert key_input.poll_key_crossplatform() == "EXIT"
+
+
+def test_run_interactive_python_test_handles_signals_and_errors(monkeypatch):
+    def fake_interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(testpy.subprocess, "run", fake_interrupt)
+    code, log = testpy.run_interactive_python_test("print('hello')")
+    assert code == 130
+    assert "прервано пользователем" in log
+
+    def fake_oserror(*args, **kwargs):
+        raise OSError("Permission denied")
+
+    monkeypatch.setattr(testpy.subprocess, "run", fake_oserror)
+    code_err, log_err = testpy.run_interactive_python_test("print('hello')")
+    assert code_err == 1
+    assert "Не удалось запустить процесс" in log_err
+
+
+def test_python_runner_preview_handles_zero_input(monkeypatch):
+    rendered = []
+    monkeypatch.setattr(python_runner, "render_message", lambda msg, role=None: rendered.append(msg))
+    monkeypatch.setattr(python_runner.secondary_session, "prompt", lambda *args, **kwargs: "n")
+
+    python_runner.run_python_code("print('ok')", "проверка", inputs=0)  # type: ignore[arg-type]
+    preview = [m for m in rendered if "Входные данные для input()" in m]
+    assert len(preview) == 1
+    assert "'0'" in preview[0]
+
+
+def test_has_explicit_top_call_detects_assignment_and_try():
+    tree1 = ast.parse("rc = main()")
+    assert has_explicit_top_call(tree1, "main") is True
+
+    tree2 = ast.parse("try:\n    main()\nexcept Exception:\n    pass")
+    assert has_explicit_top_call(tree2, "main") is True
+
+    tree3 = ast.parse("if True:\n    pass\nelse:\n    main()")
+    assert has_explicit_top_call(tree3, "main") is True
+
+    tree4 = ast.parse("def helper():\n    main()\nx = 1")
+    assert has_explicit_top_call(tree4, "main") is False
+
+
+def test_decomposed_domain_modules_integrity():
+    # Verify each module exposes its expected domain interfaces
+    assert hasattr(clipboard, "copy_to_clipboard")
+    assert hasattr(clipboard, "_read_clipboard_text")
+    assert hasattr(key_input, "poll_key_crossplatform")
+    assert hasattr(key_input, "raw_terminal_mode")
+    assert hasattr(key_input, "cooked_terminal_mode")
+    assert hasattr(prompts, "read_input")
+    assert hasattr(prompts, "session")
+    assert hasattr(prompts, "secondary_session")
+    assert hasattr(prompts, "SlashCommandCompleter")
+    assert hasattr(terminal, "console")
+    assert hasattr(terminal, "render_message")
+    assert hasattr(terminal, "run_with_spinner")
+
+
+def test_prompts_session_proxy_plain_text_fallback():
+    plain = _format_prompt_for_input(HTML("<b><ansigreen>Ты › </ansigreen></b>"))
+    assert "Ты ›" in plain
+    assert "<b>" not in plain

@@ -1,5 +1,6 @@
 """Тесты определения железа и Win32 ctypes ABI в w1x.hardware."""
 import ctypes
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -52,3 +53,16 @@ def test_win32_real_global_memory_status_ex_signature_on_windows():
     hardware.detect_hardware()
     assert fn.restype == wintypes.BOOL
     assert fn.argtypes is not None and len(fn.argtypes) == 1
+
+
+
+def test_hardware_multi_gpu_formatting(monkeypatch):
+    fake_output = (
+        "NVIDIA GeForce RTX 3080, 10240\n"
+        "NVIDIA GeForce RTX 3080, 10240\n"
+    )
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: fake_output)
+
+    info = hardware.detect_hardware()
+    assert "2x" in info["gpu_name"]
+    assert info["vram_gb"] == 10.0

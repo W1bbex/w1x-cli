@@ -2,12 +2,20 @@
 import io
 import json
 import logging
+import time
+import types
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
 from rich.console import Console
 
 from w1x import app, cli, commands, config, engine, logging_setup, models, prompt_prep, session, stats
+from w1x.prompt_prep import _precompute_math_block
+from w1x.stats import add_to_totals, empty_totals
+from w1x.tools import registry
+from w1x.tools.math_tool import calculate_expression
 
 
 def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
@@ -499,3 +507,218 @@ def test_memory_command_preview_hint_and_show_all(tmp_path, monkeypatch):
     output_buf.truncate(0)
     assert commands.dispatch_slash_command("/memory", "invalid", state) is True
     assert "Используй: /memory или /memory all" in output_buf.getvalue()
+
+
+
+def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatch):
+    """Exercise arithmetic precomputation inside the real model prompt path."""
+    text = "События 2026-11-08 и звонок на номер +7-999-123-45-67, но посчитай 25 * 4"
+    # Bypass direct tool routing to exercise precomputation in the model prompt.
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda _: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
+    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+    chat = MagicMock(return_value=iter([]))
+    calculator = MagicMock(wraps=calculate_expression)
+    monkeypatch.setattr(engine, "chat", chat)
+    monkeypatch.setattr(prompt_prep, "calculate_expression", calculator)
+
+    engine.generate_answer("offline-model", [
+        {"role": "system", "content": "Test assistant"},
+        {"role": "user", "content": text},
+    ], False)
+
+    calculator.assert_called_once_with("25 * 4")
+    chat.assert_called_once()
+    prompt = chat.call_args.kwargs["messages"][0]["content"]
+    math_block = prompt.split("Точные математические вычисления системы:\n", 1)[1]
+    assert "- 25 * 4 = 100" in math_block
+    assert "2026-11-08" not in math_block
+    assert "999-123" not in math_block
+
+
+def test_weak_tool_answer_escalate():
+    assert engine.weak_tool_answer("ESCALATE") is True
+    assert engine.weak_tool_answer("Пожалуйста, escalate") is True
+
+
+def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatch):
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
+    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+
+    tool_call = types.SimpleNamespace(
+        function=types.SimpleNamespace(name="search_web", arguments={"query": "test"})
+    )
+
+    def make_chunk(content="", tool_calls=None):
+        return types.SimpleNamespace(
+            message=types.SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            prompt_eval_count=10,
+            eval_count=5,
+            eval_duration=1_000_000,
+            total_duration=2_000_000,
+            load_duration=0,
+            prompt_eval_duration=500_000,
+        )
+
+    responses = [
+        iter([make_chunk(tool_calls=[tool_call])]),
+        iter([make_chunk(content="Не могу найти.")]),
+        iter([make_chunk(content="ESCALATE")]),
+    ]
+    monkeypatch.setattr(engine, "chat", lambda **kwargs: responses.pop(0))
+    monkeypatch.setattr(engine, "execute_tool_call", lambda call: "Поиск не вернул результатов.")
+    monkeypatch.setattr(engine, "run_with_spinner", MagicMock(side_effect=KeyboardInterrupt))
+
+    answer, _, interrupted = engine.generate_answer(
+        "test-model",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "find info"}],
+        False,
+    )
+    assert interrupted is True
+    assert answer == "ESCALATE"
+
+
+def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypatch):
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
+    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+    monkeypatch.setattr(engine, "MAX_TOOL_ROUNDS", 2)
+
+    search_call = types.SimpleNamespace(
+        function=types.SimpleNamespace(name="search_web", arguments={"query": "python"})
+    )
+
+    def make_chunk(content="", tool_calls=None):
+        return types.SimpleNamespace(
+            message=types.SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            prompt_eval_count=10,
+            eval_count=5,
+            eval_duration=1_000_000,
+            total_duration=2_000_000,
+            load_duration=0,
+            prompt_eval_duration=500_000,
+        )
+
+    calls = []
+
+    def fake_chat(**kwargs):
+        calls.append(kwargs.get("tools"))
+        if len(calls) == 1:
+            return iter([make_chunk(tool_calls=[search_call])])
+        if len(calls) == 2:
+            raise RuntimeError("XML syntax error while parsing tool call")
+        if len(calls) == 3:
+            return iter([make_chunk(content="Не могу найти.")])
+        return iter([make_chunk(content="Итоговый ответ по результатам поиска.")])
+
+    monkeypatch.setattr(engine, "chat", fake_chat)
+    monkeypatch.setattr(engine, "execute_tool_call", lambda call: "Python 3.13 released")
+
+    answer, _, interrupted = engine.generate_answer(
+        "test-model",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "что нового"}],
+        False,
+    )
+    assert interrupted is False
+    assert "Итоговый ответ" in answer
+    assert calls[0] is not None
+    assert calls[1] is not None  # followup tools for search_web
+    assert calls[2] is None      # XML error stripped followup tools
+    assert calls[3] is None      # recovery prompt also succeeded without exceeding MAX_TOOL_ROUNDS
+
+
+def test_combined_datetime_request_injects_precomputed_fact_into_system_prompt(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", tmp_path)
+
+    prompt = "Какая сегодня дата? И напиши стих"
+    messages = [
+        {"role": "system", "content": "Base system instruction."},
+        {"role": "user", "content": prompt},
+    ]
+
+    shortcut, working_messages = prompt_prep.prepare_turn_or_shortcut(
+        "qwen3.5:4b", messages, prompt, 0
+    )
+
+    assert shortcut is None
+    assert working_messages is not None
+    assert working_messages[-1]["content"] == "И напиши стих"
+    system_text = working_messages[0]["content"]
+    assert "Точный результат вычисления даты/времени для запроса пользователя:" in system_text
+    assert "Сейчас:" in system_text
+
+
+def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypatch):
+    fake_call = types.SimpleNamespace(
+        function=types.SimpleNamespace(name="ask_antigravity", arguments='{"task": "help"}')
+    )
+
+    def fake_run_with_spinner(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(registry, "run_with_spinner", fake_run_with_spinner)
+
+    with pytest.raises(KeyboardInterrupt):
+        registry.execute_tool_call(fake_call)
+
+    monkeypatch.setattr(
+        engine,
+        "chat",
+        lambda **kw: iter([types.SimpleNamespace(message=types.SimpleNamespace(content="", thinking="", tool_calls=[fake_call]))]),
+    )
+    answer, stats, interrupted = engine.generate_answer("test-model", [{"role": "user", "content": "hi"}], False)
+    assert interrupted is True
+
+
+def test_trim_messages_strictly_respects_history_budget_with_large_dumps(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 1000)
+
+    huge_text = "x" * 2000
+    messages = [
+        {"role": "user", "content": huge_text},
+        {"role": "assistant", "content": huge_text},
+        {"role": "user", "content": huge_text},
+        {"role": "assistant", "content": huge_text},
+        {"role": "user", "content": "fresh query"},
+    ]
+
+    trimmed = prompt_prep.trim_messages_for_model(messages)
+    total_trimmed_len = sum(len(m.get("content", "")) for m in trimmed if m.get("role") != "system")
+    assert total_trimmed_len <= 3500 + 100
+
+
+def test_engine_direct_tool_result_format_cleanup():
+    request_started_ns = time.perf_counter_ns()
+    messages = [{"role": "user", "content": "2 + 2"}]
+    shortcut, working_messages = prompt_prep.prepare_turn_or_shortcut("test-model", messages, "2 + 2", request_started_ns)
+    assert working_messages is None
+    assert shortcut is not None
+    assert shortcut.answer == "4"
+    assert shortcut.interrupted is False
+    assert shortcut.tool_label == "Считаю: 2 + 2"
+
+
+def test_precompute_math_ignores_identifiers_and_aspect_ratios():
+    # Should not evaluate sha256/2 or 16/9
+    res = _precompute_math_block("покажи хэш sha256/2 и соотношение 16/9")
+    assert res == ""
+
+    # Explicit computation should be evaluated
+    calc_res = _precompute_math_block("посчитай 256 / 2")
+    assert "128" in calc_res
+
+
+def test_stats_none_token_values_safe():
+    totals = empty_totals()
+    stats_item = {"prompt_tokens": None, "output_tokens": None, "total_tokens": None, "total_duration": None}
+    add_to_totals(totals, stats_item)  # Must not raise TypeError
+    assert totals["requests"] == 1
+    assert totals["prompt_tokens"] == 0

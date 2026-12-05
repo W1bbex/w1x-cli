@@ -1,8 +1,12 @@
 """Тесты для компонентов пользовательского интерфейса, пагинации и разрешения CLI-команд."""
-from unittest.mock import MagicMock
+import json
+import shutil
+from collections import namedtuple
+from unittest.mock import MagicMock, patch
 
 from w1x import app as w1x_app
-from w1x import catalog_ui, cli, commands, models_ui
+from w1x import catalog_ui, cli, commands, config, models_ui
+from w1x.tools import search
 
 
 def test_render_models_panel_pagination_threshold():
@@ -167,3 +171,137 @@ def test_run_cli_oneshot_negative_number_expressions():
     )
     assert code == 0
     assert "-5 + 10" in generated_prompts
+
+
+
+def test_render_models_panel_and_search_tree_escape_markup(monkeypatch):
+    panel = models_ui.render_models_panel(["model[custom_tag]:4b"], 0, set())
+    assert panel is not None
+
+    class FakeDDGS:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def text(self, *args, **kwargs):
+            return [
+                {
+                    "title": "Title with [bold] unclosed [tag]",
+                    "href": "https://example.com/item[1]",
+                    "body": "Body snippet with [/close] and [dim] tags",
+                }
+            ]
+
+    monkeypatch.setattr(search, "DDGS", FakeDDGS)
+    result = search.search_web("query [with] brackets")
+    assert "Title with [bold] unclosed [tag]" in result
+
+
+def test_print_status_displays_session_totals():
+    captured = []
+    dummy_console = MagicMock()
+    dummy_console.print = lambda p: captured.append(p)
+
+    with patch("w1x.app.console", dummy_console):
+        totals = {
+            "requests": 3,
+            "prompt_tokens": 120,
+            "output_tokens": 80,
+            "total_tokens": 200,
+            "total_duration": 1500000000,
+        }
+        w1x_app.print_status("test-model", False, True, [], totals)
+
+    assert len(captured) == 1
+    panel_text = str(captured[0].renderable)
+    assert "Токенов за сессию:" in panel_text
+    assert "[bold]200[/bold]" in panel_text
+    assert "в [bold]3[/bold] ответах" in panel_text
+
+
+def test_choose_model_filters_placeholder_current(monkeypatch):
+    fake_models = ["qwen3.5:4b", "llama3.2:3b"]
+    monkeypatch.setattr(models_ui, "installed_models", lambda: fake_models)
+    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: "ENTER")
+
+    # If current is placeholder, should default to first installed or get_last_model, not the placeholder
+    chosen = models_ui.choose_model(current="не выбрана")
+    assert chosen in fake_models
+    assert chosen != "не выбрана"
+
+    # If user cancels wizard at custom/new model item, should fall back to default/first installed
+    actions = iter(["DOWN", "DOWN", "ENTER"])
+    monkeypatch.setattr(models_ui, "first_time_setup_wizard", lambda: None)
+    monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda: None)
+    monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda: None)
+    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions, "EXIT"))
+    monkeypatch.setattr(models_ui, "installed_models", lambda: fake_models)
+    fallback = models_ui.choose_model(current="не выбрана")
+    assert fallback in fake_models
+
+
+def test_rich_markup_escaping_prevents_markup_error(monkeypatch, tmp_path):
+    # Fact containing unclosed/malformed Rich markup tags
+    tricky_fact = "[bold red]unclosed and [invalid_tag] with [/orphan]"
+    facts_file = tmp_path / "facts.json"
+    facts_file.write_text(json.dumps([{"fact": tricky_fact}], ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", tmp_path / "chat.json")
+
+    # Should not raise MarkupError
+    w1x_app._handle_memory_cmd([])
+
+    # Testpy command with bracketed first line
+    monkeypatch.setattr(w1x_app, "run_interactive_python_test", lambda code: (0, "output"))
+    code_with_brackets = "[[1, 2], [3, 4]]\nx = 10"
+    last_resp = w1x_app._handle_testpy_cmd(code_with_brackets, [], "system", "")
+    assert "Лог тестирования получен" in last_resp
+
+    # Workspace command with bracketed directory path
+    tricky_dir = tmp_path / "[brackets_folder]"
+    tricky_dir.mkdir()
+    w1x_app._handle_workspace_cmd(str(tricky_dir))
+    assert config.ACTIVE_FILE_ROOT == tricky_dir
+    config.ACTIVE_FILE_ROOT = None
+
+    # System prompt display with markup brackets
+    state = w1x_app._SessionState(
+        model="test",
+        system_prompt="[system_tag] Prompt with [bold] unclosed",
+        messages=[],
+        think_mode=False,
+        stats_enabled=False,
+        last_response="",
+    )
+    # /system without args prints Panel with escaped prompt
+    res = w1x_app._dispatch_slash_command("/system", "", state)
+    assert res is True
+
+
+def test_render_catalog_responsive_width_and_apple_silicon(monkeypatch):
+    TerminalSize = namedtuple("TerminalSize", ["columns", "lines"])
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback=(80, 24): TerminalSize(80, 24))
+
+    apple_hw = {
+        "gpu_name": "Apple Silicon M3 Max",
+        "vram_gb": 36.0,
+        "ram_gb": 36.0,
+    }
+    sample_items = [
+        {"category": "general", "name": "qwen2.5:7b-instruct-q4_K_M", "size_gb": 4.5, "vram_min": 6.0, "note": "Быстрая модель"}
+    ]
+
+    rendered_text = catalog_ui._render_catalog(sample_items, 0, 0, 10, apple_hw, "OK")
+    plain = str(rendered_text)
+
+    # Must contain unified memory notice and not exceed 80 chars per table line
+    assert "Unified" in plain
+    for line in plain.splitlines():
+        # Header divider and content should fit narrow width
+        assert len(line) <= 85

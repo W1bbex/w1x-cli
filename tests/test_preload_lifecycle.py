@@ -1,6 +1,11 @@
 import threading
+import time
+from unittest.mock import patch
+
+import pytest
 
 from w1x import models
+from w1x.models import _PRELOAD_LOCK, PreloadTask, wait_for_model_ready
 
 
 def test_cancelled_inflight_preload_is_unloaded(monkeypatch):
@@ -113,3 +118,86 @@ def test_same_model_replacement_cancelled_before_start_unloads_inherited(monkeyp
         old.thread.join(5)
     assert new.event.wait(5)
     assert loaded == set()
+
+
+
+def test_preload_task_isolation():
+    """Verify that multiple preload calls create isolated tasks and don't mix events."""
+    a_entered = threading.Event()
+    a_finished = threading.Event()
+    b_started = threading.Event()
+    b_finished = threading.Event()
+    task_a = None
+    task_b = None
+
+    def fake_generate_a(*args, **kwargs):
+        a_entered.set()
+        b_started.wait(timeout=2.0)
+        time.sleep(0.05)
+        a_finished.set()
+
+    def fake_generate_b(*args, **kwargs):
+        if kwargs.get("keep_alive") == 0:
+            return
+        b_finished.wait(timeout=2.0)
+
+    try:
+        with patch("w1x.models.generate", side_effect=fake_generate_a):
+            models.start_background_preload("model_a")
+            task_a = models._CURRENT_PRELOAD
+            assert task_a is not None
+            assert task_a.name == "model_a"
+            assert not task_a.event.is_set()
+            assert a_entered.wait(timeout=2.0)
+
+            with patch("w1x.models.generate", side_effect=fake_generate_b):
+                b_started.set()
+                models.start_background_preload("model_b")
+                task_b = models._CURRENT_PRELOAD
+                assert task_b is not None
+                assert task_b.name == "model_b"
+                assert task_b is not task_a
+
+                assert a_finished.wait(timeout=2.0)
+                assert task_a.event.wait(timeout=2.0)
+                assert not task_b.event.is_set()
+                b_finished.set()
+    finally:
+        b_started.set()
+        b_finished.set()
+        for task in (task_a, task_b):
+            if task is not None and task.thread is not None:
+                task.thread.join(timeout=2.0)
+        with _PRELOAD_LOCK:
+            models._CURRENT_PRELOAD = None
+
+
+def test_models_preload_error_clears_task():
+    """Verify failed model preloads clear _CURRENT_PRELOAD so subsequent requests are not blocked."""
+    task = PreloadTask(name="broken_model")
+    task.error = RuntimeError("Ollama connection failed")
+    task.event.set()
+
+    with _PRELOAD_LOCK:
+        models._CURRENT_PRELOAD = task
+
+    with pytest.raises(RuntimeError, match="Ollama connection failed"):
+        wait_for_model_ready("broken_model")
+
+    with _PRELOAD_LOCK:
+        assert models._CURRENT_PRELOAD is None
+
+    wait_for_model_ready("broken_model")
+
+
+def test_preload_task_cancellation_and_reset_all_models(monkeypatch):
+    monkeypatch.setattr(models, "generate", lambda **kwargs: None)
+    monkeypatch.setattr(models, "ps", lambda: type("Response", (), {"models": []})())
+    models.start_background_preload("first-model")
+    task1 = models._CURRENT_PRELOAD
+    assert task1 is not None
+
+    # Resetting models should cancel current preload and reset to None
+    models.reset_all_models()
+    assert task1.cancelled is True
+    assert models._CURRENT_PRELOAD is None
