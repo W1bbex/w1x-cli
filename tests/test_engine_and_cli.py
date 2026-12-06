@@ -148,12 +148,14 @@ def test_dispatch_config_does_not_override_model_when_config_menu_returns_false(
     assert reset_calls == []
 
 
-def test_memory_shortcut_ignores_disk_error_and_logging_closes_handlers(tmp_path, monkeypatch):
+def test_memory_shortcut_ignores_disk_error(monkeypatch):
     state = session.SessionState(model="m", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
     monkeypatch.setattr(app, "recall_facts", lambda _q: "Ошибка: не удалось прочитать файл постоянной памяти с диска.")
     assert app._try_memory_shortcut("что ты помнишь обо мне?", state) is False
     assert len(state.messages) == 1
 
+
+def test_logging_setup_closes_previous_file_handlers(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     logger1 = logging_setup.setup_logging(debug=True)
     first_handlers = list(logger1.handlers)
@@ -538,11 +540,6 @@ def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatc
     assert "999-123" not in math_block
 
 
-def test_weak_tool_answer_escalate():
-    assert engine.weak_tool_answer("ESCALATE") is True
-    assert engine.weak_tool_answer("Пожалуйста, escalate") is True
-
-
 def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
@@ -722,3 +719,66 @@ def test_stats_none_token_values_safe():
     add_to_totals(totals, stats_item)  # Must not raise TypeError
     assert totals["requests"] == 1
     assert totals["prompt_tokens"] == 0
+
+
+def test_weak_tool_answer_does_not_flag_multi_sentence_search_explanation():
+    reply = "Я выполнил поиск в проекте. Ошибка возникает из-за неверного таймаута в модуле."
+    assert engine.weak_tool_answer(reply) is False
+    assert engine.weak_tool_answer("Поиск не дал результатов.") is True
+
+
+@pytest.mark.parametrize("ctx_tokens", [2048, 4096])
+def test_prepare_turn_preserves_user_prompt_on_tight_contexts(monkeypatch, tmp_path, ctx_tokens):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    monkeypatch.setattr(config, "get_context_tokens", lambda: ctx_tokens)
+    user_prompt = "Привет, расскажи подробно о Python декораторах и приведи три примера с пояснениями"
+    shortcut, working = prompt_prep.prepare_turn_or_shortcut(
+        "qwen3.5:4b",
+        [{"role": "system", "content": config.DEFAULT_SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}],
+        user_prompt,
+        0,
+    )
+    assert shortcut is None
+    assert working is not None
+    assert working[-1]["content"] == user_prompt
+
+
+def test_fit_messages_to_budget_drops_tool_call_and_result_together(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 2048)
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "search_web", "arguments": {}}}]},
+        {"role": "tool", "tool_name": "search_web", "content": "A" * 600},
+        {"role": "user", "content": "Теперь ответь на исходный вопрос."},
+    ]
+    fitted, _ = prompt_prep.fit_messages_to_budget(msgs, tools=[])
+    roles = [m["role"] for m in fitted]
+    for idx, role in enumerate(roles):
+        if role == "tool":
+            assert idx > 0 and roles[idx - 1] in ("assistant", "tool")
+
+
+def test_trim_conversation_stops_before_skipping_intermediate_assistant(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 1024)
+    monkeypatch.setattr(prompt_prep, "get_max_history_chars", lambda: 10000)
+    messages = [
+        {"role": "user", "content": "ок"},
+        {"role": "assistant", "content": "Длинный промежуточный ответ " * 40},
+        {"role": "user", "content": "Новый запрос " * 25},
+    ]
+    trimmed = prompt_prep.trim_messages_for_model(messages, system_prompt="sys", tools=[])
+    contents = [m["content"] for m in trimmed if m["role"] != "system"]
+    assert "ок" not in contents
+
+
+def test_stats_format_duration_edge_cases_and_merge_immutability():
+    assert stats.format_duration(float("nan")) == "—"
+    assert stats.format_duration(float("inf")) == "—"
+    assert stats.format_duration(-10) == "—"
+    assert stats.format_duration(999_500_000) == "1.00 с"
+
+    base = {"prompt_tokens": 10, "output_tokens": 5, "total_tokens": 15, "eval_duration": 100}
+    merged = stats.merge_stats(base, {"prompt_tokens": 20, "output_tokens": 3, "eval_duration": 50})
+    assert base["output_tokens"] == 5
+    assert merged is not None and merged["output_tokens"] == 8

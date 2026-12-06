@@ -67,7 +67,7 @@ def weak_tool_answer(text: str) -> bool:
             normalized,
         )
         or re.search(
-            r"(?:поиск|инструмент).*(?:не\s+дал|не\s+вернул|не\s+помог|ошибк)",
+            r"(?:поиск|инструмент)[^.!?\n]{0,80}(?:не\s+дал|не\s+вернул|не\s+помог|вернул\s+ошибк|завершился\s+с?\s*ошибк|выдал\s+ошибк)",
             normalized,
         )
     )
@@ -185,8 +185,6 @@ def _escalate_weak_answer(
 
     render_message("Antigravity ›", role="assistant_label")
     render_message(escalated, role="assistant")
-    if aggregate_stats is not None:
-        aggregate_stats["tool_answers"] = aggregate_stats.get("tool_answers", 0) + 1
     return escalated, finalize_stats(aggregate_stats, request_started_ns), False
 
 
@@ -299,10 +297,6 @@ def _try_direct_passthrough(
         else "Ответ ›"
     )
     render_passthrough_reply(answer, label=label)
-    if aggregate_stats is not None:
-        aggregate_stats["tool_answers"] = (
-            aggregate_stats.get("tool_answers", 0) + len(round_tool_results)
-        )
     return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
 

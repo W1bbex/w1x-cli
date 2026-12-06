@@ -32,7 +32,6 @@ class StatsRecord(TypedDict, total=False):
     prompt_duration: int | None
     eval_duration: int
     speed: float
-    tool_answers: int
 
 
 class SessionTotals(TypedDict):

@@ -345,6 +345,7 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
     current_time_patterns = [
         r"\bкоторый\s+час\b",
         r"\bсколько\s+(?:сейчас\s+)?времени\b",
+        r"\bкакое\s+сейчас\s+время\b",
         r"\bсколько\s+сейчас\b",
         r"\bкакая\s+(?:сейчас|сегодня)\s+дата\b",
         r"\bкакой\s+сегодня\s+день\b",

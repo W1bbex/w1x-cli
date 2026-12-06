@@ -142,3 +142,9 @@ def test_datetime_historical_year_and_explicit_time():
 
     iso_time = _extract_base_datetime("через 2 часа от 14:00")
     assert "14:00:00" in iso_time
+
+
+def test_split_datetime_request_handles_kakoe_seychas_vremya():
+    args, remaining = w1x_datetime.split_datetime_request("Какое сейчас время? И напиши стих")
+    assert args == {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}
+    assert remaining == "И напиши стих"

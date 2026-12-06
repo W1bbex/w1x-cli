@@ -27,7 +27,8 @@ TRUNCATION_MARKER = "\n... [сокращено из-за лимита конте
 TOOL_TRUNCATION_MARKER = "\n... [вывод инструмента сокращён из-за лимита контекста] ...\n"
 MEMORY_TRUNCATION_MARKER = "... (часть фактов памяти опущена из-за лимита контекста)"
 
-_TOOL_SCHEMA_TOKENS_CACHE: dict[tuple[int, str | None], int] = {}
+_TOOL_SCHEMA_CACHE_MAX = 128
+_TOOL_SCHEMA_TOKENS_CACHE: dict[tuple[str, str | None], int] = {}
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,9 @@ def estimate_message_tokens(message: Mapping[str, Any]) -> int:
 
 def _tool_schema_tokens(tool_fn: Any) -> int:
     doc = getattr(tool_fn, "__doc__", None)
-    cache_key = (id(tool_fn), doc if isinstance(doc, str) else None)
+    fn_id = getattr(tool_fn, "__qualname__", None) or getattr(tool_fn, "__name__", None) or repr(tool_fn)
+    mod_name = getattr(tool_fn, "__module__", "")
+    cache_key = (f"{mod_name}.{fn_id}", doc if isinstance(doc, str) else None)
     cached = _TOOL_SCHEMA_TOKENS_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -100,6 +103,8 @@ def _tool_schema_tokens(tool_fn: Any) -> int:
             "parameters": sig_str,
         }
     tokens = estimate_tokens(json.dumps(schema_obj, ensure_ascii=False, default=str))
+    if len(_TOOL_SCHEMA_TOKENS_CACHE) >= _TOOL_SCHEMA_CACHE_MAX:
+        _TOOL_SCHEMA_TOKENS_CACHE.clear()
     _TOOL_SCHEMA_TOKENS_CACHE[cache_key] = tokens
     return tokens
 
@@ -277,12 +282,12 @@ def _trim_conversation_with_notices(
 
         if idx == 1 and (msg_tokens > rem_tokens or (char_budget > 0 and len(content) > rem_chars)):
             if rem_tokens < 24 or (char_budget > 0 and rem_chars < 24):
-                continue
+                break
             content, _ = truncate_text_to_token_budget(content, max(16, rem_tokens - 4))
             if char_budget > 0 and len(content) > rem_chars:
                 content, _ = _truncate_text_to_char_budget(content, rem_chars)
             if not content.strip():
-                continue
+                break
             msg_tokens = estimate_message_tokens({"role": item["role"], "content": content})
 
         selected.append({"role": item["role"], "content": content})
@@ -409,11 +414,29 @@ def fit_messages_to_budget(
     if _total_tokens() <= input_budget:
         return msgs, notices
 
-    # 4. Если всё ещё превышен бюджет — удаляем старые промежуточные шаги цикла или сжимаем сообщения
+    # 4. Если всё ещё превышен бюджет — удаляем старые промежуточные шаги цикла группами (assistant+tool) или сжимаем сообщения
     start_protect = active_user_idx if active_user_idx is not None else 1
     while _total_tokens() > input_budget and len(msgs) > start_protect + 2:
         # Оставляем system (0), active_user (start_protect) и хвост последних шагов
-        msgs.pop(start_protect + 1)
+        popped = msgs.pop(start_protect + 1)
+        if popped.get("role") == "assistant" and popped.get("tool_calls"):
+            while (
+                len(msgs) > start_protect + 1
+                and msgs[start_protect + 1].get("role") == "tool"
+            ):
+                msgs.pop(start_protect + 1)
+
+    if _total_tokens() > input_budget and msgs[0].get("role") == "system":
+        min_conv_reserve = max(256, input_budget // 3)
+        max_sys_tokens = max(128, input_budget - min_conv_reserve)
+        sys_tok = estimate_message_tokens(msgs[0])
+        if sys_tok > max_sys_tokens:
+            sys_content = str(msgs[0].get("content") or "")
+            new_sys, changed = truncate_text_to_token_budget(
+                sys_content, max(64, max_sys_tokens - 4)
+            )
+            if changed:
+                msgs[0]["content"] = new_sys
 
     compress_order = list(range(1, len(msgs) - 1)) + ([len(msgs) - 1] if len(msgs) > 1 else [])
     for idx in compress_order:
@@ -520,17 +543,23 @@ def _build_runtime_system_prompt(
         else ""
     )
 
-    def _assemble(sys_base: str, mem_text: str) -> str:
-        return (
-            f"{sys_base}\n\n"
-            f"Сейчас внутри W1x работает базовая модель Ollama: {model}. "
-            "Это не меняет твою личность W1x.\n\n"
-            f"{date_info_block}\n\n"
-            f"{TOOL_INSTRUCTIONS}\n\n{FORMAT_INSTRUCTIONS}"
-            + (f"\n\n{mem_text}" if mem_text else "")
-            + (f"\n\n{math_pre_block}" if math_pre_block else "")
-            + (f"\n\n{datetime_pre_block}" if datetime_pre_block else "")
-        )
+    def _assemble(
+        sys_base: str,
+        mem_text: str,
+        tool_inst: str = TOOL_INSTRUCTIONS,
+        fmt_inst: str = FORMAT_INSTRUCTIONS,
+    ) -> str:
+        parts = [p for p in (
+            sys_base,
+            f"Сейчас внутри W1x работает базовая модель Ollama: {model}. Это не меняет твою личность W1x.",
+            date_info_block,
+            tool_inst,
+            fmt_inst,
+            mem_text,
+            math_pre_block,
+            datetime_pre_block,
+        ) if p]
+        return "\n\n".join(parts)
 
     num_ctx = config.get_context_tokens()
     response_reserve = _effective_response_reserve(num_ctx)
@@ -540,18 +569,33 @@ def _build_runtime_system_prompt(
     min_conversation_reserve = max(256, available_input // 3)
     max_system_tokens = max(128, available_input - min_conversation_reserve)
 
-    base_only = _assemble(base_prompt, "")
+    cur_tool_inst = TOOL_INSTRUCTIONS
+    cur_fmt_inst = FORMAT_INSTRUCTIONS
+    base_only = _assemble(base_prompt, "", cur_tool_inst, cur_fmt_inst)
     base_only_tokens = estimate_tokens(base_only) + 4
-    if base_only_tokens > max_system_tokens and base_prompt:
-        overhead = estimate_tokens(_assemble("", "")) + 4
-        allowed_base = max(64, max_system_tokens - overhead)
-        base_prompt, _ = truncate_text_to_token_budget(base_prompt, allowed_base)
-        base_only = _assemble(base_prompt, "")
+    if base_only_tokens > max_system_tokens:
+        cur_fmt_inst = ""
+        base_only = _assemble(base_prompt, "", cur_tool_inst, cur_fmt_inst)
+        base_only_tokens = estimate_tokens(base_only) + 4
+
+    if base_only_tokens > max_system_tokens:
+        core_overhead = estimate_tokens(_assemble("", "", "", "")) + 4
+        rem_budget = max(32, max_system_tokens - core_overhead)
+        if base_prompt:
+            target_base = min(estimate_tokens(base_prompt), max(48, rem_budget // 2))
+            base_prompt, _ = truncate_text_to_token_budget(base_prompt, target_base)
+        without_tools_tokens = estimate_tokens(_assemble(base_prompt, "", "", "")) + 4
+        rem_tools = max(0, max_system_tokens - without_tools_tokens)
+        if rem_tools >= 48 and cur_tool_inst:
+            cur_tool_inst, _ = truncate_text_to_token_budget(cur_tool_inst, rem_tools)
+        else:
+            cur_tool_inst = ""
+        base_only = _assemble(base_prompt, "", cur_tool_inst, cur_fmt_inst)
         base_only_tokens = estimate_tokens(base_only) + 4
 
     memory_budget = max(0, max_system_tokens - base_only_tokens)
     trimmed_memory = _trim_memory_block(memory_block, memory_budget) if memory_block else ""
-    return _assemble(base_prompt, trimmed_memory)
+    return _assemble(base_prompt, trimmed_memory, cur_tool_inst, cur_fmt_inst)
 
 
 def prepare_turn_or_shortcut(
