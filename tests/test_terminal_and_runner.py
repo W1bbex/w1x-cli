@@ -598,7 +598,7 @@ def test_testpy_uses_exit_code_file_on_windows_ctrl_close(tmp_path, monkeypatch)
     session_dir.mkdir()
     monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
     (session_dir / "exit_code.txt").write_text("0", encoding="utf-8")
-    monkeypatch.setattr(testpy.os, "name", "nt")
+    monkeypatch.setattr(testpy.sys, "platform", "win32")
     fake_proc = subprocess.CompletedProcess(args=["python", "runner.py"], returncode=3221225786)
     monkeypatch.setattr(testpy.subprocess, "run", lambda *args, **kwargs: fake_proc)
 

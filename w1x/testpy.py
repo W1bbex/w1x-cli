@@ -115,7 +115,7 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
     runner_code = Path(__file__).with_name("_testpy_runner.py").read_text(encoding="utf-8")
     creation_flags = (
         getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        if os.name == "nt" and not os.environ.get("PYTEST_CURRENT_TEST")
+        if sys.platform == "win32" and not os.environ.get("PYTEST_CURRENT_TEST")
         else 0
     )
     exit_code = 0
@@ -125,7 +125,7 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
         runner_file.write_text(runner_code, encoding="utf-8")
 
         console.print()
-        if os.name == "nt":
+        if sys.platform == "win32":
             render_message("Открываю отдельное окно CMD для тестирования…", role="tool")
             console.print("[dim]Окно открыто. Протестируйте программу и завершите её для возврата в чат.[/dim]")
         else:
@@ -179,7 +179,7 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
 
         # 0xC000013A (3221225786 / -1073741510): пользователь закрыл окно CMD крестиком [X]
         ctrl_close_codes = {3221225786, -1073741510}
-        if (proc_returncode == 0 or (os.name == "nt" and proc_returncode in ctrl_close_codes)) and exit_code_file.exists():
+        if (proc_returncode == 0 or (sys.platform == "win32" and proc_returncode in ctrl_close_codes)) and exit_code_file.exists():
             try:
                 exit_code = int(exit_code_file.read_text(encoding="utf-8").strip())
             except Exception:
