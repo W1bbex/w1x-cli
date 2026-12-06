@@ -176,7 +176,7 @@ def test_atomic_write_text_uses_unique_temp_file(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8") == '{"a": 2}'
 
 
-def test_antigravity_redacts_bearer_stderr_and_sanitizes_cmd_newlines(monkeypatch):
+def test_antigravity_redacts_bearer_stderr(monkeypatch):
     captured_cmds: list[list[str]] = []
 
     class FakeProc:
@@ -197,15 +197,35 @@ def test_antigravity_redacts_bearer_stderr_and_sanitizes_cmd_newlines(monkeypatc
         captured_cmds.append(cmd)
         return FakeProc()
 
-    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.cmd")
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.exe")
     monkeypatch.setattr(antigravity.subprocess, "Popen", fake_popen)
 
     res = antigravity.ask_antigravity("Header Authorization: Bearer supersecret_jwt_token_value")
     assert "supersecret_jwt_token_value" not in res
     assert "eyJhbGci" not in res
     assert "[СЕКРЕТ СКРЫТ]" in res
-    if os.name == "nt":
-        assert "\n" not in captured_cmds[0][2]
+    assert len(captured_cmds) == 1
+
+
+def test_antigravity_rejects_cmd_bat_wrappers_on_windows(monkeypatch):
+    monkeypatch.setattr(antigravity.os, "name", "nt")
+    monkeypatch.setattr(
+        antigravity.shutil,
+        "which",
+        lambda cmd: "C:/fake/agy.cmd" if cmd == "agy" else None,
+    )
+    called = False
+
+    def fail_popen(*_a, **_kw):
+        nonlocal called
+        called = True
+        raise AssertionError("Popen must not run for .cmd/.bat shims")
+
+    monkeypatch.setattr(antigravity.subprocess, "Popen", fail_popen)
+    res = antigravity.ask_antigravity('test " & calc.exe')
+    assert res.startswith("ESCALATE_ERROR:")
+    assert "agy.exe" in res
+    assert called is False
 
 
 def test_antigravity_cancel_invokes_tree_kill(monkeypatch):

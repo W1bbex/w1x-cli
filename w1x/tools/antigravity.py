@@ -82,6 +82,15 @@ def ask_antigravity(task: str, context: str = "") -> str:
     executable = shutil.which("agy")
     if not executable:
         return "ESCALATE_ERROR: команда agy не найдена в PATH."
+    if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
+        native_exe = shutil.which("agy.exe")
+        if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
+            executable = native_exe
+        else:
+            return (
+                "ESCALATE_ERROR: пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
+                "соображениям безопасности; используйте нативный agy.exe."
+            )
     if len(task) > 4000:
         task = task[:4000] + "\n… задача сокращена W1x"
     if len(context) > 1200:
@@ -110,13 +119,8 @@ def ask_antigravity(task: str, context: str = "") -> str:
         _AGY_CANCELLED = False
         config.ACTIVE_AGY_PROCESS = None
 
-    with tempfile.TemporaryDirectory(prefix="w1x-agy-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
         process: subprocess.Popen[str] | None = None
-        cli_prompt = (
-            " ".join(prompt.splitlines())
-            if os.name == "nt" and executable.lower().endswith((".cmd", ".bat"))
-            else prompt
-        )
         popen_kwargs: dict[str, Any] = {
             "cwd": temp_dir,
             "stdout": subprocess.PIPE,
@@ -131,7 +135,7 @@ def ask_antigravity(task: str, context: str = "") -> str:
             popen_kwargs["start_new_session"] = True
         try:
             process = subprocess.Popen(
-                [executable, "-p", cli_prompt],
+                [executable, "-p", prompt],
                 **popen_kwargs,
             )
             with config.ACTIVE_AGY_LOCK:
@@ -164,6 +168,10 @@ def ask_antigravity(task: str, context: str = "") -> str:
 
     output = (stdout or "").strip()
     error_text = (stderr or "").strip()
+    with config.ACTIVE_AGY_LOCK:
+        was_cancelled = _AGY_CANCELLED
+    if was_cancelled:
+        return "ESCALATE_ERROR: Antigravity отменена пользователем."
     if return_code != 0:
         combined_error = f"{error_text}\n{output}".lower()
         if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):

@@ -21,7 +21,7 @@ def test_ask_antigravity_kills_process_before_tempdir_cleanup_on_timeout(tmp_pat
     events = []
 
     class FakeTempDir:
-        def __init__(self, prefix=""):
+        def __init__(self, prefix="", ignore_cleanup_errors=False):
             self.path = tmp_path / "agy-temp"
             self.path.mkdir(exist_ok=True)
 
@@ -160,3 +160,26 @@ def test_antigravity_secret_mask_handles_hyphens():
     assert "sk-ant" not in redacted
     assert "ghp_" not in redacted
     assert "[СЕКРЕТ СКРЫТ]" in redacted
+
+
+def test_ask_antigravity_cancel_during_communicate_returns_cancel_message(monkeypatch):
+    class FakeProc:
+        pid = 99999
+        returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout=None):
+            antigravity.cancel_active_agy()
+            return "", "terminated"
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.exe")
+    monkeypatch.setattr(antigravity.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(antigravity, "_kill_process_tree", lambda _p: None)
+
+    res = antigravity.ask_antigravity("analyze")
+    assert res == "ESCALATE_ERROR: Antigravity отменена пользователем."
