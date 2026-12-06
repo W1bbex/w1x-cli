@@ -1,4 +1,5 @@
 """Сбор и агрегация телеметрии генерации и инструментов."""
+import math
 import time
 from typing import Any
 
@@ -7,12 +8,15 @@ from .types import SessionTotals, StatsRecord
 
 def format_duration(nanoseconds: int | float | None) -> str:
     """Форматировать длительность из наносекунд в читаемую строку."""
-    if nanoseconds is None:
+    if nanoseconds is None or not math.isfinite(nanoseconds) or nanoseconds < 0:
         return "—"
     if nanoseconds < 1_000_000:
         return "<1 мс"
+    ms = round(nanoseconds / 1_000_000)
+    if ms < 1000:
+        return f"{ms} мс"
     seconds = nanoseconds / 1_000_000_000
-    return f"{seconds * 1000:.0f} мс" if seconds < 1 else f"{seconds:.2f} с"
+    return f"{seconds:.2f} с"
 
 
 def collect_stats(response: Any) -> StatsRecord | None:
@@ -63,37 +67,38 @@ def merge_stats(
 ) -> StatsRecord | None:
     """Объединить статистику нескольких раундов генерации/инструментов."""
     if step_stats is None:
-        return aggregate
+        return dict(aggregate) if aggregate is not None else None  # type: ignore[return-value]
     if aggregate is None:
         return dict(step_stats)  # type: ignore[return-value]
 
-    aggregate["prompt_tokens"] = max(
-        aggregate.get("prompt_tokens") or 0,
+    merged: StatsRecord = dict(aggregate)  # type: ignore[assignment]
+    merged["prompt_tokens"] = max(
+        merged.get("prompt_tokens") or 0,
         step_stats.get("prompt_tokens") or 0,
     )
-    aggregate["output_tokens"] = (
-        (aggregate.get("output_tokens") or 0)
+    merged["output_tokens"] = (
+        (merged.get("output_tokens") or 0)
         + (step_stats.get("output_tokens") or 0)
     )
-    aggregate["total_tokens"] = (
-        (aggregate.get("prompt_tokens") or 0)
-        + (aggregate.get("output_tokens") or 0)
+    merged["total_tokens"] = (
+        (merged.get("prompt_tokens") or 0)
+        + (merged.get("output_tokens") or 0)
     )
-    aggregate["eval_duration"] = (
-        (aggregate.get("eval_duration") or 0)
+    merged["eval_duration"] = (
+        (merged.get("eval_duration") or 0)
         + (step_stats.get("eval_duration") or 0)
     )
     if step_stats.get("load_duration") is not None:
-        aggregate["load_duration"] = (
-            (aggregate.get("load_duration") or 0)
+        merged["load_duration"] = (
+            (merged.get("load_duration") or 0)
             + (step_stats.get("load_duration") or 0)
         )
     if step_stats.get("prompt_duration") is not None:
-        aggregate["prompt_duration"] = (
-            (aggregate.get("prompt_duration") or 0)
+        merged["prompt_duration"] = (
+            (merged.get("prompt_duration") or 0)
             + (step_stats.get("prompt_duration") or 0)
         )
-    return aggregate
+    return merged
 
 
 def finalize_stats(aggregate: StatsRecord | None, started_ns: int) -> StatsRecord | None:
