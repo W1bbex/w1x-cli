@@ -2,12 +2,15 @@
 import json
 import re
 import secrets
+import threading
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
 from . import config
 from .types import ChatMessage, MemoryFact
+
+_MEMORY_LOCK = threading.Lock()
 
 
 def _get_facts_path() -> Path | None:
@@ -91,22 +94,23 @@ def remember_fact(fact: str) -> str:
     if len(fact) > 500:
         return "Ошибка: один факт не должен быть длиннее 500 символов."
 
-    facts, ok = load_facts_with_status()
-    if not ok:
-        return "Ошибка: не удалось прочитать существующую память (файл заблокирован)."
-    normalized = fact.casefold()
-    for item in facts:
-        if item["fact"].casefold() == normalized:
-            return f"Уже помню: {item['fact']}."
-    facts.append(
-        {
-            "id": secrets.token_hex(4),
-            "fact": fact,
-            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        }
-    )
-    if not save_facts(facts[-200:]):
-        return "Ошибка: не удалось сохранить память."
+    with _MEMORY_LOCK:
+        facts, ok = load_facts_with_status()
+        if not ok:
+            return "Ошибка: не удалось прочитать существующую память (файл заблокирован)."
+        normalized = fact.casefold()
+        for item in facts:
+            if item["fact"].casefold() == normalized:
+                return f"Уже помню: {item['fact']}."
+        facts.append(
+            {
+                "id": secrets.token_hex(4),
+                "fact": fact,
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+        )
+        if not save_facts(facts[-200:]):
+            return "Ошибка: не удалось сохранить память."
     return f"Запомнил: {fact}."
 
 
@@ -212,25 +216,26 @@ def forget_facts(query: str) -> str:
     query_words = _memory_words(query)
     if not query_words:
         return "Ошибка: уточни, какой факт забыть."
-    facts, ok = load_facts_with_status()
-    if not ok:
-        return "Ошибка: не удалось прочитать память (файл заблокирован)."
-    kept = []
-    removed = []
-    for item in facts:
-        fact_words = _memory_words(item["fact"])
-        match = all(
-            qw in fact_words or (len(qw) >= 3 and any(qw in fw or fw in qw for fw in fact_words))
-            for qw in query_words
-        )
-        if match:
-            removed.append(item["fact"])
-        else:
-            kept.append(item)
-    if not removed:
-        return "Подходящий факт в памяти не найден."
-    if not save_facts(kept):
-        return "Ошибка: не удалось обновить память."
+    with _MEMORY_LOCK:
+        facts, ok = load_facts_with_status()
+        if not ok:
+            return "Ошибка: не удалось прочитать память (файл заблокирован)."
+        kept = []
+        removed = []
+        for item in facts:
+            fact_words = _memory_words(item["fact"])
+            match = all(
+                qw in fact_words or (len(qw) >= 3 and any(qw in fw or fw in qw for fw in fact_words))
+                for qw in query_words
+            )
+            if match:
+                removed.append(item["fact"])
+            else:
+                kept.append(item)
+        if not removed:
+            return "Подходящий факт в памяти не найден."
+        if not save_facts(kept):
+            return "Ошибка: не удалось обновить память."
     return "Забыл: " + "; ".join(removed) + "."
 
 
@@ -303,7 +308,9 @@ def looks_like_memory_question(text: str) -> bool:
 
 
 def is_memory_migrated() -> bool:
-    cfg = config.load_user_config()
+    cfg, ok = config.load_user_config_with_status()
+    if not ok:
+        return True
     return bool(cfg.get("memory_migrated", False))
 
 
@@ -318,34 +325,36 @@ def set_memory_migrated() -> None:
 
 def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
     """Один раз подобрать старые фразы «запомни» из сохранённого диалога."""
-    if is_memory_migrated():
-        return 0
-    facts, ok = load_facts_with_status()
-    if not ok:
-        return 0
-    existing = {item["fact"].casefold() for item in facts}
-    migrated = 0
-    for message in messages:
-        if message.get("role") != "user":
-            continue
-        fact = extract_remember_request(message.get("content", "") or "")
-        cleaned = " ".join(fact.split()).strip(" .")
-        if not cleaned or len(cleaned) > 500:
-            continue
-        normalized = cleaned.casefold()
-        if normalized in existing:
-            continue
-        existing.add(normalized)
-        facts.append(
-            {
-                "id": secrets.token_hex(4),
-                "fact": cleaned,
-                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            }
-        )
-        migrated += 1
-    if migrated:
-        if not save_facts(facts[-200:]):
+    with _MEMORY_LOCK:
+        if is_memory_migrated():
             return 0
-    set_memory_migrated()
+        facts, ok = load_facts_with_status()
+        if not ok:
+            return 0
+        existing = {item["fact"].casefold() for item in facts}
+        migrated = 0
+        for message in messages:
+            if message.get("role") != "user":
+                continue
+            fact = extract_remember_request(message.get("content", "") or "")
+            cleaned = " ".join(fact.split()).strip(" .")
+            if not cleaned or len(cleaned) > 500:
+                continue
+            normalized = cleaned.casefold()
+            if normalized in existing:
+                continue
+            existing.add(normalized)
+            facts.append(
+                {
+                    "id": secrets.token_hex(4),
+                    "fact": cleaned,
+                    "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                }
+            )
+            migrated += 1
+        if migrated:
+            if not save_facts(facts[-200:]):
+                return 0
+        set_memory_migrated()
+        return migrated
     return migrated

@@ -43,8 +43,8 @@ def ensure_data_dirs() -> None:
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         CHAT_DIR.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.warning("Failed to create data directories %s: %s", DATA_DIR, exc)
 
 DEFAULT_CONFIG: UserConfig = {
     "default_model": "qwen3.5:4b",
@@ -67,7 +67,10 @@ def load_user_config_with_status() -> tuple[UserConfig, bool]:
         data = json.loads(CONFIG_FILE_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
-            cfg.update(data)
+            for key, value in data.items():
+                if value is None and key in DEFAULT_CONFIG:
+                    continue
+                cfg[key] = value
             return cfg, True  # type: ignore[return-value]
         logger.warning("Corrupted config file %s (expected JSON object); using defaults", CONFIG_FILE_PATH)
         return dict(DEFAULT_CONFIG), False  # type: ignore[return-value]
@@ -104,10 +107,22 @@ def atomic_write_text(target_path: Path, content: str) -> None:
     )
     tmp_path = Path(raw_tmp)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        with handle:
             handle.write(content)
         tmp_path.replace(target_path)
-    except OSError:
+    except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -128,8 +143,11 @@ def save_user_config(cfg: UserConfig | dict[str, Any]) -> bool:
 
 
 def get_keep_alive() -> str:
+    val = load_user_config().get("keep_alive_minutes", 30)
+    if isinstance(val, bool):
+        return "30m"
     try:
-        mins = int(load_user_config().get("keep_alive_minutes", 30))
+        mins = int(val)
     except Exception:
         mins = 30
     if mins <= 0:

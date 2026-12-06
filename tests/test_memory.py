@@ -145,3 +145,16 @@ def test_memory_migration_runs_only_once_and_persists_flag(tmp_path, monkeypatch
     migrated_again = memory.migrate_explicit_memory(messages)
     assert migrated_again == 0
     assert len(memory.load_facts()) == 0
+
+
+def test_is_memory_migrated_fails_closed_on_unreadable_config(tmp_path, monkeypatch):
+    bad_cfg = tmp_path / "config.json"
+    bad_cfg.write_text("{corrupt", encoding="utf-8")
+    facts_file = tmp_path / "facts.json"
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", bad_cfg)
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+
+    assert memory.is_memory_migrated() is True
+    migrated = memory.migrate_explicit_memory([{"role": "user", "content": "запомни секрет"}])
+    assert migrated == 0
+    assert memory.load_facts() == []
