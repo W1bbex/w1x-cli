@@ -8,6 +8,13 @@ _UNIX_RAW_DEPTH = 0
 _UNIX_SAVED_ATTRS: Any = None
 
 
+def _stdin_is_tty() -> bool:
+    try:
+        return bool(sys.stdin and sys.stdin.isatty())
+    except (ValueError, OSError):
+        return False
+
+
 def _poll_key_windows() -> str | None:
     import msvcrt
 
@@ -50,7 +57,7 @@ def _read_unix_byte(fd: int, select_mod: Any, timeout: float = 0.02) -> bytes:
 def raw_terminal_mode() -> Any:
     """Контекстный менеджер для удержания raw-режима терминала на Unix без переключения на каждом тике."""
     global _UNIX_RAW_DEPTH, _UNIX_SAVED_ATTRS
-    if os.name == "nt" or not sys.stdin.isatty():
+    if os.name == "nt" or not _stdin_is_tty():
         yield
         return
 
@@ -90,7 +97,7 @@ def cooked_terminal_mode() -> Any:
     global _UNIX_RAW_DEPTH, _UNIX_SAVED_ATTRS
     if (
         os.name == "nt"
-        or not sys.stdin.isatty()
+        or not _stdin_is_tty()
         or _UNIX_RAW_DEPTH == 0
         or _UNIX_SAVED_ATTRS is None
     ):
@@ -146,7 +153,7 @@ def _poll_key_unix() -> str | None:
     termios_mod: Any = termios
     tty_mod: Any = tty
 
-    if not sys.stdin.isatty():
+    if not _stdin_is_tty():
         return None
     try:
         fd = sys.stdin.fileno()
@@ -163,7 +170,7 @@ def _poll_key_unix() -> str | None:
             return None
 
     try:
-        raw = _read_unix_byte(fd, select, 0.04)
+        raw = _read_unix_byte(fd, select, 0.02)
         if not raw:
             return None
         ch = raw.decode("latin1")
@@ -226,7 +233,7 @@ def _poll_key_unix() -> str | None:
 
 def poll_key_crossplatform() -> str | None:
     """Неблокирующее чтение навигационных клавиш на Windows и Unix-терминалах."""
-    if not sys.stdin.isatty():
+    if not _stdin_is_tty():
         return "EXIT"
     try:
         if os.name == "nt":

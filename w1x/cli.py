@@ -1,4 +1,6 @@
 """Обработка аргументов командной строки и одиночных (oneshot) запросов W1x."""
+import re
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -49,7 +51,6 @@ def run_cli_oneshot(
     run_interactive_fn: Callable[[str], int] | None = None,
 ) -> int:
     """Обработать одиночные CLI-аргументы и флаги без входа в интерактивный цикл."""
-    import sys
 
     def _app_attr(name: str, fallback: Any) -> Any:
         app_mod = sys.modules.get("w1x.app")
@@ -65,11 +66,21 @@ def run_cli_oneshot(
     _config_menu_fn: Any = _app_attr("interactive_config_menu", interactive_config_menu)
     _pull_mgr: Any = _app_attr("GLOBAL_PULL_MANAGER", GLOBAL_PULL_MANAGER)
 
-    if len(cli_args) == 1 and cli_args[0].lower() in ("-h", "--help"):
+    def _fetch_models() -> tuple[list[str], Exception | None]:
+        if installed_models_fn is None and _inst_fn is installed_models and models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
+            return models_mod.get_installed_models_with_status()
+        res = _inst_fn()
+        return res, (None if res else models_mod.LAST_LIST_ERROR)
+
+    if not cli_args:
         print_cli_help()
         return 0
 
     first_arg = cli_args[0].lower()
+    if len(cli_args) == 1 and first_arg in ("-h", "--help"):
+        print_cli_help()
+        return 0
+
     if len(cli_args) == 1 and first_arg in ("-v", "--version"):
         console.print(f"w1x {APP_VERSION}")
         return 0
@@ -87,16 +98,19 @@ def run_cli_oneshot(
         return 0
 
     is_pull_cmd = first_arg in ("pull", "download", "--pull", "скачать")
-    is_question_pull = is_pull_cmd and any(
-        kw in " ".join(cli_args).lower()
-        for kw in ("request", "git", "репозитор", "запрос", "how", "как", "what", "что", "menu", "down")
+    tail_args_text = " ".join(cli_args[1:]).lower()
+    is_question_pull = is_pull_cmd and bool(
+        re.search(
+            r"(?:^|\s)(?:request|git|репозитор\w*|запрос\w*|how|как|what|что|menu)(?=\s|[?!.,]|$)",
+            tail_args_text,
+        )
     )
     if is_pull_cmd and not is_question_pull:
         models_to_pull = cli_args[1:]
         if not models_to_pull:
-            models = _inst_fn()
+            models, list_err = _fetch_models()
             if not models:
-                if models_mod.LAST_LIST_ERROR is not None:
+                if list_err is not None:
                     return 1
                 _wizard_fn()
             else:
@@ -116,13 +130,19 @@ def run_cli_oneshot(
     i = 0
     while i < len(cli_args):
         arg = cli_args[i]
-        if arg in ("-m", "--model"):
+        if arg == "--" and not question_parts:
+            question_parts.extend(cli_args[i + 1 :])
+            break
+        if arg in ("-m", "--model") and not question_parts:
             if i + 1 >= len(cli_args):
                 console.print("[red]Ошибка: для флага -m/--model не указано имя модели.[/red]")
                 return 2
-            requested_model = cli_args[i + 1]
+            requested_model = cli_args[i + 1].strip()
+            if not requested_model:
+                console.print("[red]Ошибка: для флага -m/--model не указано имя модели.[/red]")
+                return 2
             i += 2
-        elif arg.lower().startswith("--model="):
+        elif arg.lower().startswith("--model=") and not question_parts:
             requested_model = arg.split("=", 1)[1].strip()
             if not requested_model:
                 console.print("[red]Ошибка: для флага --model не указано имя модели.[/red]")
@@ -131,27 +151,31 @@ def run_cli_oneshot(
         elif arg in ("-h", "--help") and not question_parts:
             print_cli_help()
             return 0
+        elif arg in ("-v", "--version") and not question_parts:
+            console.print(f"w1x {APP_VERSION}")
+            return 0
+        elif arg == "--debug" and not question_parts:
+            i += 1
         elif arg.startswith("-") and not question_parts:
-            clean_num = arg[1:]
-            if clean_num.isdigit() or (clean_num.replace(".", "", 1).isdigit() and clean_num != "."):
+            if re.match(r"^-\d", arg):
                 question_parts.append(arg)
                 i += 1
             else:
-                console.print(f"[red]Неизвестный флаг: {arg}. Используйте --help для справки.[/red]")
+                console.print(f"[red]Неизвестный флаг: {escape_markup(arg)}. Используйте --help для справки.[/red]")
                 return 2
         else:
             question_parts.append(arg)
             i += 1
 
-    models = _inst_fn()
+    models, list_err = _fetch_models()
     if not models:
-        if models_mod.LAST_LIST_ERROR is not None:
+        if list_err is not None:
             return 1
         console.print("[yellow]W1x: первый запуск. Выберите стартовую модель для загрузки:[/yellow]")
         downloaded = _wizard_fn()
         if not downloaded:
             return 1
-        models = _inst_fn()
+        models, _ = _fetch_models()
         if not models:
             return 1
 
@@ -190,5 +214,5 @@ def run_cli_oneshot(
         console.print("\n[yellow]Прервано пользователем.[/yellow]")
         return 130
     except Exception as error:
-        console.print(f"[red]Ошибка: {error}[/red]")
+        console.print(f"[red]Ошибка: {escape_markup(str(error))}[/red]")
         return 1

@@ -46,7 +46,9 @@ class TeeStream:
             pass
 
     def isatty(self) -> bool:
-        return bool(getattr(self.original, "isatty", lambda: True)())
+        if self.original is None:
+            return False
+        return bool(getattr(self.original, "isatty", lambda: False)())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.original, name)
@@ -75,6 +77,13 @@ def main() -> None:
     if os.name == "nt":
         os.system("chcp 65001 >nul 2>&1")
         os.system("title W1x — Интерактивное тестирование Python")
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError, AttributeError):
+                    pass
 
     run_count = 0
     all_sessions_log: list[str] = []
@@ -92,11 +101,8 @@ def main() -> None:
                 os.remove(exit_code_path)
         except Exception:
             pass
-        if run_count == 1:
-            if os.name == "nt":
-                os.system("cls")
-            else:
-                os.system("clear")
+        if run_count == 1 and os.name == "nt":
+            os.system("cls")
 
         print("=" * 64)
         print(f"  [W1x Chat] Интерактивное тестирование (Запуск #{run_count})")
@@ -105,16 +111,26 @@ def main() -> None:
         session_log: list[str] = []
         inputs_called = 0
 
-        def logged_input(prompt: object = "", _log: list[str] = session_log) -> str:
+        tee_out = TeeStream(sys.__stdout__, session_log)
+        tee_err = TeeStream(sys.__stderr__, session_log)
+
+        def logged_input(
+            prompt: object = "",
+            _log: list[str] = session_log,
+            _out: TeeStream = tee_out,
+        ) -> str:
             nonlocal inputs_called
             inputs_called += 1
-            val = orig_input(prompt)
+            prompt_str = str(prompt) if prompt is not None and prompt != "" else ""
+            if prompt_str:
+                _out.write(prompt_str)
+                val = orig_input("")
+            else:
+                val = orig_input()
             _log.append(str(val) + "\n")
             return val
 
         builtins.input = logged_input
-        tee_out = TeeStream(sys.__stdout__, session_log)
-        tee_err = TeeStream(sys.__stderr__, session_log)
 
         sys.stdout = tee_out
         sys.stderr = tee_err

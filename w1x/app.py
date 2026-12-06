@@ -280,7 +280,7 @@ def _run_interactive_chat(model: str) -> int:
         system_prompt=system_prompt,
         messages=messages,
         think_mode=False,
-        stats_enabled=bool(load_user_config().get("stats_enabled", False)),
+        stats_enabled=(load_user_config().get("stats_enabled", False) is True),
         last_response=last_response,
         chat_loaded_ok=chat_loaded_ok,
     )
@@ -302,77 +302,85 @@ def _run_interactive_chat(model: str) -> int:
             f"[dim]В постоянную память перенесено фактов: {migrated_facts}.[/dim]"
         )
 
-    while True:
-        try:
-            prompt = read_input().strip()
-        except KeyboardInterrupt:
-            console.print("\n[dim]Для выхода введи q или /exit.[/dim]")
-            continue
-        except EOFError:
-            shutdown()
-            return 0
-
-        if not prompt:
-            continue
-
-        command_line = prompt.split(maxsplit=1)
-        command = command_line[0].lower()
-        argument = command_line[1].strip() if len(command_line) > 1 else ""
-
-        try:
-            if prompt.lower() in EXIT_COMMANDS:
-                shutdown()
+    try:
+        while True:
+            try:
+                prompt = read_input().strip()
+            except KeyboardInterrupt:
+                console.print("\n[dim]Для выхода введи q или /exit.[/dim]")
+                continue
+            except EOFError:
                 return 0
 
-            if looks_like_launch_command(prompt):
-                console.print(
-                    "[yellow]Это команда запуска Python. Сейчас ты внутри чата: "
-                    "введи q, а затем выполни команду в CMD или PowerShell.[/yellow]"
-                )
+            if not prompt:
                 continue
 
-            if dispatch_slash_command(command, argument, state, run_agy_turn_fn=_run_agy_turn):
-                continue
+            command_line = prompt.split(maxsplit=1)
+            command = command_line[0].lower()
+            argument = command_line[1].strip() if len(command_line) > 1 else ""
 
-            if _try_memory_shortcut(prompt, state):
-                continue
+            try:
+                if prompt.lower() in EXIT_COMMANDS:
+                    return 0
 
-            if command != "/retry" and should_auto_escalate(prompt):
-                if not is_explicit_agy_request(prompt):
+                if looks_like_launch_command(prompt):
                     console.print(
-                        "\n[cyan]💡 Запрос похож на сложную задачу для старшей модели.[/cyan]"
+                        "[yellow]Это команда запуска Python. Сейчас ты внутри чата: "
+                        "введи q, а затем выполни команду в CMD или PowerShell.[/yellow]"
                     )
-                    try:
-                        confirm = secondary_session.prompt(
-                            HTML("<b><ansicyan>Передать задачу в Antigravity? [y/N] › </ansicyan></b>")
-                        ).strip().lower()
-                    except (KeyboardInterrupt, EOFError):
-                        confirm = "n"
-                    if confirm not in {"y", "yes", "д", "да"}:
-                        _execute_chat_turn(
-                            prompt,
-                            retrying=False,
-                            state=state,
-                            allow_antigravity=False,
+                    continue
+
+                if dispatch_slash_command(command, argument, state, run_agy_turn_fn=_run_agy_turn):
+                    continue
+
+                if _try_memory_shortcut(prompt, state):
+                    continue
+
+                if command != "/retry" and should_auto_escalate(prompt):
+                    if not is_explicit_agy_request(prompt):
+                        console.print(
+                            "\n[cyan]💡 Запрос похож на сложную задачу для старшей модели.[/cyan]"
                         )
-                        continue
+                        try:
+                            confirm = secondary_session.prompt(
+                                HTML("<b><ansicyan>Передать задачу в Antigravity? [y/N] › </ansicyan></b>")
+                            ).strip().lower()
+                        except (KeyboardInterrupt, EOFError):
+                            confirm = "n"
+                        if confirm not in {"y", "yes", "д", "да"}:
+                            _execute_chat_turn(
+                                prompt,
+                                retrying=False,
+                                state=state,
+                                allow_antigravity=False,
+                            )
+                            continue
 
-                _run_agy_turn(prompt, prompt, state)
+                    _run_agy_turn(prompt, prompt, state)
+                    continue
+
+                _execute_chat_turn(prompt, retrying=(command == "/retry"), state=state)
+            except KeyboardInterrupt:
+                console.print("\n[dim]Действие прервано. Для выхода введи q или /exit.[/dim]")
                 continue
-
-            _execute_chat_turn(prompt, retrying=(command == "/retry"), state=state)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Действие прервано. Для выхода введи q или /exit.[/dim]")
-            continue
+    finally:
+        shutdown()
 
 
 def main() -> None:
     """Точка входа CLI-приложения W1x."""
     config.ensure_data_dirs()
-    cli_args = sys.argv[1:]
-    is_debug = "--debug" in cli_args
-    if is_debug:
-        cli_args = [a for a in cli_args if a != "--debug"]
+    raw_args = sys.argv[1:]
+    is_debug = False
+    cli_args: list[str] = []
+    seen_positional = False
+    for arg in raw_args:
+        if arg == "--debug" and not seen_positional:
+            is_debug = True
+            continue
+        if not arg.startswith("-") or arg == "--":
+            seen_positional = True
+        cli_args.append(arg)
     setup_logging(debug=is_debug)
 
     configure_utf8_console()

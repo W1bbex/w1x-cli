@@ -202,9 +202,14 @@ def handle_testpy_cmd(
 def handle_pull_cmd(argument: str, model: str) -> str:
     models_to_pull = argument.split()
     if not models_to_pull:
-        installed = _app_attr("installed_models", models_mod.installed_models)()
+        inst_fn = _app_attr("installed_models", models_mod.installed_models)
+        if inst_fn is models_mod.installed_models and models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
+            installed, list_err = models_mod.get_installed_models_with_status()
+        else:
+            installed = inst_fn()
+            list_err = None if installed else models_mod.LAST_LIST_ERROR
         if not installed:
-            if models_mod.LAST_LIST_ERROR is not None:
+            if list_err is not None:
                 return model
             wizard_fn = _app_attr("first_time_setup_wizard", first_time_setup_wizard)
             downloaded = wizard_fn()
@@ -315,6 +320,8 @@ def dispatch_slash_command(
             console.print("[dim]Используй: /agy задача для старшей модели[/dim]")
         elif run_agy_turn_fn is not None:
             run_agy_turn_fn(argument, argument, state)
+        else:
+            console.print("[yellow]Эскалация Antigravity недоступна в текущем контексте.[/yellow]")
         return True
 
     if command == "/think":
@@ -331,7 +338,10 @@ def dispatch_slash_command(
             console.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
         else:
             state.system_prompt = argument
-            state.messages[0] = {"role": "system", "content": state.system_prompt}
+            if state.messages and state.messages[0].get("role") == "system":
+                state.messages[0] = {"role": "system", "content": state.system_prompt}
+            else:
+                state.messages.insert(0, {"role": "system", "content": state.system_prompt})
             state.sync_active_data()
             if state.chat_loaded_ok:
                 _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)

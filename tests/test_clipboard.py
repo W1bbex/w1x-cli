@@ -19,7 +19,7 @@ def test_macos_read_clipboard_uses_pbpaste(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert clipboard._read_clipboard_text() == "hello from macos"
+    assert clipboard.read_clipboard_text() == "hello from macos"
     assert calls == [["pbpaste"]]
 
 
@@ -102,23 +102,71 @@ def test_win32_copy_to_clipboard_unicode_and_emojis():
 
     had_text = bool(user32.IsClipboardFormatAvailable(13))
     total_formats = int(user32.CountClipboardFormats())
-    if not had_text and total_formats > 0:
+    if total_formats > (1 if had_text else 0):
         pytest.skip("Skipped live clipboard roundtrip to avoid overwriting non-text host clipboard data")
 
-    old_clip = clipboard._read_clipboard_text() if had_text else None
+    old_clip = clipboard.read_clipboard_text() if had_text else None
     test_string = "Привет мир! 🚀 W1x CLI UTF-8: 100 - 20% = 80."
     try:
         clipboard.copy_to_clipboard(test_string)
-        read_back = clipboard._read_clipboard_text()
+        read_back = clipboard.read_clipboard_text()
         assert read_back == test_string
     finally:
-        try:
-            if old_clip is not None:
-                clipboard.copy_to_clipboard(old_clip)
-            elif user32.OpenClipboard(None):
-                try:
-                    user32.EmptyClipboard()
-                finally:
-                    user32.CloseClipboard()
-        except Exception:
-            pass
+        if old_clip is not None:
+            clipboard.copy_to_clipboard(old_clip)
+        elif user32.OpenClipboard(None):
+            try:
+                user32.EmptyClipboard()
+            finally:
+                user32.CloseClipboard()
+
+
+def test_win32_copy_to_clipboard_does_not_empty_clipboard_on_encode_error(monkeypatch):
+    import ctypes
+
+    empty_calls: list[bool] = []
+
+    class FakeFn:
+        argtypes = None
+        restype = None
+
+        def __init__(self, ret=1, on_call=None):
+            self._ret = ret
+            self._on_call = on_call
+
+        def __call__(self, *args):
+            if self._on_call:
+                self._on_call()
+            return self._ret
+
+    fake_user32 = SimpleNamespace(
+        OpenClipboard=FakeFn(1),
+        EmptyClipboard=FakeFn(1, lambda: empty_calls.append(True)),
+        SetClipboardData=FakeFn(1),
+        CloseClipboard=FakeFn(1),
+    )
+    fake_kernel32 = SimpleNamespace(
+        GlobalAlloc=FakeFn(1),
+        GlobalLock=FakeFn(1),
+        GlobalUnlock=FakeFn(1),
+        GlobalFree=FakeFn(1),
+    )
+    fake_windll = SimpleNamespace(user32=fake_user32, kernel32=fake_kernel32)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    assert clipboard._win32_copy_to_clipboard("lone surrogate \ud800") is False
+    assert empty_calls == []
+
+
+def test_posix_clipboard_passes_utf8_encoding(monkeypatch):
+    seen_kwargs: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_kwargs.append(kwargs)
+        return SimpleNamespace(stdout="Привет")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert clipboard.read_clipboard_text() == "Привет"
+    assert seen_kwargs and seen_kwargs[0].get("encoding") == "utf-8"

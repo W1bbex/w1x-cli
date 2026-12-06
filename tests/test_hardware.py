@@ -87,3 +87,18 @@ def test_hardware_apple_silicon_returns_unified_memory(monkeypatch):
     assert info["gpu_name"] == "Apple Silicon (Unified Memory)"
     assert info["ram_gb"] == 16.0
     assert info["vram_gb"] == 16.0
+
+
+def test_detect_hardware_passes_utf8_encoding_to_subprocess(monkeypatch):
+    seen_kwargs: list[dict] = []
+
+    def fake_check_output(cmd, **kwargs):
+        seen_kwargs.append(kwargs)
+        return "NVIDIA RTX 4070, 12288\n"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    info = hardware.detect_hardware()
+    assert info["gpu_name"] == "NVIDIA RTX 4070"
+    assert seen_kwargs and seen_kwargs[0].get("encoding") == "utf-8"
+    assert seen_kwargs[0].get("errors") == "replace"

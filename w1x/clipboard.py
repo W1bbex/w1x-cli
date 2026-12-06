@@ -1,10 +1,20 @@
 """Кроссплатформенная работа с буфером обмена (Windows, macOS, Linux)."""
 import subprocess
 import sys
+import time
 from typing import Any
 
 
-def _read_clipboard_text() -> str:
+def _open_clipboard_with_retry(user32: Any, retries: int = 5) -> bool:
+    for attempt in range(retries):
+        if user32.OpenClipboard(None):
+            return True
+        if attempt + 1 < retries:
+            time.sleep(0.01)
+    return False
+
+
+def read_clipboard_text() -> str:
     """Получить текст из буфера обмена с поддержкой Windows, macOS, Linux и tkinter fallback."""
     if sys.platform == "win32":
         try:
@@ -31,7 +41,7 @@ def _read_clipboard_text() -> str:
             CF_UNICODETEXT = 13
             if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
                 return ""
-            if user32.OpenClipboard(None):
+            if _open_clipboard_with_retry(user32):
                 try:
                     handle = user32.GetClipboardData(CF_UNICODETEXT)
                     if handle:
@@ -53,6 +63,8 @@ def _read_clipboard_text() -> str:
                 ["pbpaste"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=2.0,
             )
@@ -70,6 +82,8 @@ def _read_clipboard_text() -> str:
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                     timeout=2.0,
                 )
@@ -122,11 +136,11 @@ def _win32_copy_to_clipboard(text: str) -> bool:
         user32.CloseClipboard.argtypes = []
         user32.CloseClipboard.restype = wintypes.BOOL
 
-        if not user32.OpenClipboard(None):
+        encoded = (text + "\0").encode("utf-16le")
+        if not _open_clipboard_with_retry(user32):
             return False
         try:
             user32.EmptyClipboard()
-            encoded = (text + "\0").encode("utf-16le")
             handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
             if not handle:
                 return False
@@ -181,6 +195,8 @@ def copy_to_clipboard(text: str) -> None:
                 ["pbcopy"],
                 input=text,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
@@ -200,6 +216,8 @@ def copy_to_clipboard(text: str) -> None:
                     cmd,
                     input=text,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=True,
@@ -223,3 +241,6 @@ def copy_to_clipboard(text: str) -> None:
         return
     except Exception as exc:
         raise RuntimeError("Буфер обмена недоступен в текущем окружении.") from exc
+
+
+_read_clipboard_text = read_clipboard_text

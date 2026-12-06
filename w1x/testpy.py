@@ -67,8 +67,9 @@ def extract_latest_python_code(messages: Sequence[ChatMessage]) -> str:
             if is_valid_python(candidate):
                 return candidate
 
-        # 2. Если тройных кавычек нет, ищем непрерывный блок кода по ключевым словам
-        lines = content.splitlines()
+        # 2. Если тройных кавычек нет, ищем непрерывный блок кода по ключевым словам вне fenced-блоков
+        unfenced_content = re.sub(r"```[\s\S]*?```", "", content)
+        lines = unfenced_content.splitlines()
         code_candidates: list[str] = []
         current_chunk: list[str] = []
         for line in lines:
@@ -150,23 +151,40 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
         except KeyboardInterrupt:
             if child_proc is not None and child_proc.poll() is None:
                 try:
-                    child_proc.terminate()
-                    child_proc.wait(timeout=2)
+                    child_proc.wait(timeout=0.5)
                 except Exception:
                     try:
-                        child_proc.kill()
+                        child_proc.terminate()
                         child_proc.wait(timeout=2)
                     except Exception:
-                        pass
+                        try:
+                            child_proc.kill()
+                            child_proc.wait(timeout=2)
+                        except Exception:
+                            pass
             exit_code = 130
-            log_content = "[Тестирование прервано пользователем по Ctrl+C]"
+            partial_log = ""
+            if log_file.exists():
+                try:
+                    partial_log = log_file.read_text(encoding="utf-8", errors="replace").strip()
+                except Exception:
+                    partial_log = ""
+            marker = "[Тестирование прервано пользователем по Ctrl+C]"
+            log_content = f"{partial_log}\n\n{marker}" if partial_log else marker
             return exit_code, log_content
         except OSError as err:
             exit_code = 1
             log_content = f"[Не удалось запустить процесс: {err}]"
             return exit_code, log_content
 
-        if proc_returncode != 0:
+        # 0xC000013A (3221225786 / -1073741510): пользователь закрыл окно CMD крестиком [X]
+        ctrl_close_codes = {3221225786, -1073741510}
+        if (proc_returncode == 0 or (os.name == "nt" and proc_returncode in ctrl_close_codes)) and exit_code_file.exists():
+            try:
+                exit_code = int(exit_code_file.read_text(encoding="utf-8").strip())
+            except Exception:
+                exit_code = 1
+        elif proc_returncode != 0:
             exit_code = proc_returncode
         elif exit_code_file.exists():
             try:

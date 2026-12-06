@@ -17,7 +17,7 @@ from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.selection import SelectionType
 
-from .clipboard import _read_clipboard_text, copy_to_clipboard
+from .clipboard import copy_to_clipboard, read_clipboard_text
 from .config import ACTIVE_SESSION_DATA, COMMAND_HINTS
 from .types import ChatMessage
 
@@ -377,7 +377,7 @@ def copy_selection_or_abort(event: Any) -> None:
 
 @bindings.add("c-v", eager=True)
 def paste_clipboard(event: Any) -> None:
-    text = _read_clipboard_text()
+    text = read_clipboard_text()
     if not text:
         event.app.output.bell()
         return

@@ -43,7 +43,12 @@ def detect_hardware() -> HardwareInfo:
     elif sys.platform == "darwin":
         try:
             mem_raw = subprocess.check_output(
-                ["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL, timeout=5
+                ["sysctl", "-n", "hw.memsize"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.DEVNULL,
+                timeout=5,
             ).strip()
             if mem_raw.isdigit():
                 hw["ram_gb"] = round(int(mem_raw) / (1024 ** 3), 1)
@@ -52,6 +57,8 @@ def detect_hardware() -> HardwareInfo:
                 brand = subprocess.check_output(
                     ["sysctl", "-n", "machdep.cpu.brand_string"],
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     stderr=subprocess.DEVNULL,
                     timeout=5,
                 ).strip()
@@ -80,6 +87,8 @@ def detect_hardware() -> HardwareInfo:
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

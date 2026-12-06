@@ -147,7 +147,7 @@ def test_hardware_x86_macos_does_not_treat_cpu_brand_as_gpu(monkeypatch):
     assert hw["gpu_name"] == "Не определена"
 
 
-def test_testpy_extracts_try_except_and_runner_handles_trailing_newline(monkeypatch):
+def test_testpy_extracts_try_except():
     unfenced = (
         "Вот код:\n"
         "try:\n"
@@ -161,6 +161,8 @@ def test_testpy_extracts_try_except_and_runner_handles_trailing_newline(monkeypa
     assert "except ValueError:" in extracted
     assert "else:" in extracted
 
+
+def test_python_runner_handles_trailing_newline_in_inputs(monkeypatch):
     captured_inputs = []
 
     def fake_sub_run(*args, **kwargs):
@@ -298,15 +300,23 @@ def test_poll_key_unix_handles_partial_escape_and_ctrl_keys(monkeypatch):
     assert run_sequence([b"\xb2"]) is None
 
 
-def test_secondary_session_isolated_and_ctrl_s_keeps_lone_assistant(monkeypatch):
-    sec = prompts._create_prompt_session(with_repl_bindings=False)
-    if sec is not None:
-        assert sec.completer is None
-        assert sec.auto_suggest is None
-        sec_keys = {tuple(b.keys) for b in sec.key_bindings.bindings} if sec.key_bindings else set()
-        assert ("c-s",) not in sec_keys
-        assert ("c-q",) not in sec_keys
+def test_secondary_session_isolated_from_repl_bindings(monkeypatch):
+    from prompt_toolkit.application.current import create_app_session
+    from prompt_toolkit.input.defaults import DummyInput
+    from prompt_toolkit.output.defaults import DummyOutput
 
+    monkeypatch.setattr(prompts.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        sec = prompts._create_prompt_session(with_repl_bindings=False)
+    assert sec is not None
+    assert sec.completer is None
+    assert sec.auto_suggest is None
+    sec_keys = {tuple(b.keys) for b in sec.key_bindings.bindings} if sec.key_bindings else set()
+    assert ("c-s",) not in sec_keys
+    assert ("c-q",) not in sec_keys
+
+
+def test_ctrl_s_keeps_lone_assistant_message(monkeypatch):
     messages = [{"role": "assistant", "content": "only assistant"}]
     monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "messages", messages)
     monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "cancelled_prompt", "")
@@ -561,3 +571,50 @@ def test_prompts_session_proxy_plain_text_fallback():
     plain = _format_prompt_for_input(HTML("<b><ansigreen>Ты › </ansigreen></b>"))
     assert "Ты ›" in plain
     assert "<b>" not in plain
+
+
+def test_testpy_runner_handles_utf8_symbols_and_records_input_prompts(tmp_path, monkeypatch):
+    session_dir = tmp_path / "session_utf8"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    run = subprocess.run
+
+    def run_cp866(arguments, **_):
+        env = os.environ.copy()
+        env.pop("PYTHONIOENCODING", None)
+        env.pop("PYTHONUTF8", None)
+        return run(arguments, input="Alice\nq\n", capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", env=env, timeout=10)
+
+    monkeypatch.setattr(testpy.subprocess, "run", run_cp866)
+    exit_code, log = testpy.run_interactive_python_test("name = input('Введите имя: ')\nprint('Привет', name)")
+    assert exit_code == 0
+    assert "Введите имя: " in log
+    assert "Привет Alice" in log
+
+
+def test_testpy_uses_exit_code_file_on_windows_ctrl_close(tmp_path, monkeypatch):
+    session_dir = tmp_path / "ctrl_close_session"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    (session_dir / "exit_code.txt").write_text("0", encoding="utf-8")
+    monkeypatch.setattr(testpy.os, "name", "nt")
+    fake_proc = subprocess.CompletedProcess(args=["python", "runner.py"], returncode=3221225786)
+    monkeypatch.setattr(testpy.subprocess, "run", lambda *args, **kwargs: fake_proc)
+
+    exit_code, _ = testpy.run_interactive_python_test("print('ok')")
+    assert exit_code == 0
+
+
+def test_extract_latest_python_code_ignores_bash_fenced_block():
+    content = "Пример команды:\n```bash\n# comment\nx = 1\n```\nВот так."
+    assert testpy.extract_latest_python_code([{"role": "assistant", "content": content}]) == ""
+
+
+def test_key_input_handles_none_stdin(monkeypatch):
+    monkeypatch.setattr(key_input.sys, "stdin", None)
+    assert key_input.poll_key_crossplatform() == "EXIT"
+    with key_input.raw_terminal_mode():
+        pass
+    with key_input.cooked_terminal_mode():
+        pass

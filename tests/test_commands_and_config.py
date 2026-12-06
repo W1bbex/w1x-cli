@@ -1,9 +1,11 @@
 """Тесты конфигурации, slash-команд, SessionState, мастера первого запуска и CLI-режима."""
+import io
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from rich.console import Console
 
 import w1x.app as w1x_app
 import w1x.config as w1x_config
@@ -362,3 +364,107 @@ def test_looks_like_launch_command_allows_code_questions():
     assert w1x_app.looks_like_launch_command("python main.py") is True
     assert w1x_app.looks_like_launch_command("Python script test.py fails with error, why?") is False
     assert w1x_app.looks_like_launch_command("Как запустить py script.py?") is False
+
+
+def test_run_cli_oneshot_download_alias_and_model_tags_with_substrings(monkeypatch):
+    from w1x import cli
+
+    pulled: list[list[str]] = []
+    monkeypatch.setattr(w1x_app.GLOBAL_PULL_MANAGER, "run_cli_pull", lambda m: pulled.append(m) or True)
+
+    assert cli.run_cli_oneshot(["download", "qwen3.5:4b"]) == 0
+    assert cli.run_cli_oneshot(["pull", "markdown:latest"]) == 0
+    assert cli.run_cli_oneshot(["pull", "show-model:7b"]) == 0
+    assert pulled == [["qwen3.5:4b"], ["markdown:latest"], ["show-model:7b"]]
+
+    asked: list[str] = []
+    rc = cli.run_cli_oneshot(
+        ["pull", "как", "скачать", "модель"],
+        installed_models_fn=lambda: ["qwen3.5:4b"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda _m, msgs, **_kw: (asked.append(msgs[-1]["content"]) or "ok", None, False),
+    )
+    assert rc == 0
+    assert asked == ["pull как скачать модель"]
+
+
+def test_run_cli_oneshot_escapes_markup_in_errors_and_handles_quoted_negative(monkeypatch):
+    from w1x import cli
+
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
+
+    rc = cli.run_cli_oneshot(
+        ["hello"],
+        installed_models_fn=lambda: ["qwen3.5:4b"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("bad [unclosed markup")),
+    )
+    assert rc == 1
+    assert "bad [unclosed markup" in buf.getvalue()
+
+    assert cli.run_cli_oneshot(["-m", "   ", "hi"]) == 2
+
+    prompts: list[str] = []
+    rc_math = cli.run_cli_oneshot(
+        ["-5 + 10"],
+        installed_models_fn=lambda: ["qwen3.5:4b"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda _m, msgs, **_kw: (prompts.append(msgs[-1]["content"]) or "5", None, False),
+    )
+    assert rc_math == 0
+    assert prompts == ["-5 + 10"]
+
+
+def test_atomic_write_text_cleans_tmp_on_unicode_encode_error(tmp_path):
+    target = tmp_path / "bad.txt"
+    with pytest.raises(UnicodeEncodeError):
+        config.atomic_write_text(target, "unpaired surrogate \ud800")
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_config_ignores_null_overrides_and_bool_keep_alive(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({"default_model": None, "keep_alive_minutes": True, "stats_enabled": "false"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+    loaded, ok = config.load_user_config_with_status()
+    assert ok is True
+    assert loaded["default_model"] == config.DEFAULT_CONFIG["default_model"]
+    assert config.get_keep_alive() == "30m"
+
+
+def test_system_command_on_empty_messages_and_agy_without_callback(monkeypatch):
+    from w1x import commands, session
+
+    state = session.SessionState(model="m", system_prompt="old", messages=[])
+    assert commands.dispatch_slash_command("/system", "new sys", state) is True
+    assert state.messages == [{"role": "system", "content": "new sys"}]
+
+    state2 = session.SessionState(model="m", system_prompt="old", messages=[{"role": "user", "content": "hi"}])
+    assert commands.dispatch_slash_command("/system", "new sys 2", state2) is True
+    assert state2.messages[0] == {"role": "system", "content": "new sys 2"}
+    assert state2.messages[1] == {"role": "user", "content": "hi"}
+
+    printed: list[str] = []
+    monkeypatch.setattr(commands.console, "print", lambda *a, **kw: printed.append(" ".join(str(x) for x in a)))
+    assert commands.dispatch_slash_command("/agy", "solve", state) is True
+    assert any("недоступна" in line for line in printed)
+
+
+def test_interactive_chat_runs_shutdown_on_unexpected_exception(monkeypatch):
+    shutdown_calls: list[bool] = []
+    monkeypatch.setattr(w1x_app, "start_background_preload", lambda _: None)
+    monkeypatch.setattr(w1x_app, "load_current_chat_with_status", lambda: ("sys", [{"role": "system", "content": "sys"}], True))
+    monkeypatch.setattr(w1x_app, "migrate_explicit_memory", lambda _: 0)
+    monkeypatch.setattr(w1x_app, "save_current_chat", lambda *_a, **_kw: True)
+    monkeypatch.setattr(w1x_app, "print_header", lambda _: None)
+    monkeypatch.setattr(w1x_app, "shutdown", lambda: shutdown_calls.append(True))
+    monkeypatch.setattr(w1x_app, "read_input", lambda: "/help")
+    monkeypatch.setattr(w1x_app, "dispatch_slash_command", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        w1x_app._run_interactive_chat("qwen3.5:4b")
+    assert shutdown_calls == [True]
