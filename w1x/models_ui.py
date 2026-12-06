@@ -1,4 +1,6 @@
 """Интерактивные меню выбора модели и конфигурации W1x CLI."""
+import os
+import shutil
 import time
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -32,6 +34,9 @@ from .terminal import console
 def installed_models() -> list[str]:
     """Вернуть установленные модели через текущую ссылку модуля models."""
     return models_mod.installed_models()
+
+
+_DEFAULT_UI_INSTALLED_MODELS = installed_models
 
 
 def render_models_panel(
@@ -112,10 +117,14 @@ def print_models(models: Sequence[str], default_model: str | None = None) -> Non
 
 def choose_model(current: str | None = None) -> str | None:
     """Интерактивно выбрать активную модель или запустить загрузку новой."""
-    models = installed_models()
+    if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS and installed_models is _DEFAULT_UI_INSTALLED_MODELS:
+        models, list_err = models_mod.get_installed_models_with_status()
+    else:
+        models = installed_models()
+        list_err = None if models else models_mod.LAST_LIST_ERROR
 
     if not models:
-        if models_mod.LAST_LIST_ERROR is not None:
+        if list_err is not None:
             return None
         new_model = first_time_setup_wizard()
         if new_model:
@@ -136,7 +145,8 @@ def choose_model(current: str | None = None) -> str | None:
         pass
 
     console.print()
-    page_size = 10
+    term_height = shutil.get_terminal_size((80, 25)).lines
+    page_size = max(4, min(12, term_height - 10))
     try:
         with Live(
             render_models_panel(models, selected_idx, active_in_vram, page_size=page_size),
@@ -146,6 +156,8 @@ def choose_model(current: str | None = None) -> str | None:
         ) as live:
             with raw_terminal_mode():
                 while True:
+                    term_height = shutil.get_terminal_size((80, 25)).lines
+                    page_size = max(4, min(12, term_height - 10))
                     action = poll_key_crossplatform()
                     if action:
                         prev_idx = selected_idx
@@ -175,7 +187,8 @@ def choose_model(current: str | None = None) -> str | None:
                                 render_models_panel(models, selected_idx, active_in_vram, page_size=page_size),
                                 refresh=True,
                             )
-                    time.sleep(0.04)
+                    if os.name == "nt":
+                        time.sleep(0.04)
     except KeyboardInterrupt:
         return None
 
@@ -196,7 +209,11 @@ def choose_model(current: str | None = None) -> str | None:
 
     chosen = models[selected_idx]
     save_last_model(chosen)
-    console.print(render_models_panel(models, selected_idx, active_in_vram))
+    console.print(
+        render_models_panel(
+            models, selected_idx, active_in_vram, page_size=page_size, interactive=False
+        )
+    )
     return chosen
 
 
@@ -254,14 +271,20 @@ def interactive_config_menu() -> bool:
         if choice == "1":
             console.print()
             new_m = choose_model(current=current_m if current_m != "не выбрана" else None)
-            if new_m and new_m in models_mod.installed_models():
-                cfg = dict(load_user_config())
-                cfg["default_model"] = new_m
-                if save_user_config(cfg):
-                    model_changed = True
-                    console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
+            if new_m:
+                if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
+                    inst_list, inst_err = models_mod.get_installed_models_with_status(show_error=False)
                 else:
-                    console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
+                    inst_list = models_mod.installed_models()
+                    inst_err = None if inst_list else models_mod.LAST_LIST_ERROR
+                if new_m in inst_list or (inst_err is not None and new_m != current_m):
+                    cfg = dict(load_user_config())
+                    cfg["default_model"] = new_m
+                    if save_user_config(cfg):
+                        model_changed = True
+                        console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
+                    else:
+                        console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
 
         elif choice == "2":
             console.print()
@@ -307,9 +330,13 @@ def interactive_config_menu() -> bool:
                 console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
 
         elif choice == "5":
-            installed = models_mod.installed_models()
+            if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
+                installed, list_err = models_mod.get_installed_models_with_status()
+            else:
+                installed = models_mod.installed_models()
+                list_err = None if installed else models_mod.LAST_LIST_ERROR
             if not installed:
-                if models_mod.LAST_LIST_ERROR is not None:
+                if list_err is not None:
                     continue
                 downloaded = first_time_setup_wizard()
                 if downloaded:

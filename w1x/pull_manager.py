@@ -1,4 +1,5 @@
 """Единый менеджер загрузки и очереди моделей Ollama."""
+import copy
 import threading
 import time
 from typing import Any
@@ -81,6 +82,7 @@ class AsyncPullManager:
         self._last_fetch_failed: bool = False
         self._last_fetch_time: float = 0.0
         self._aborted: bool = False
+        self._active_stream: Any = None
 
     def _fetch_installed_set(self) -> set[str] | None:
         from . import models
@@ -112,6 +114,9 @@ class AsyncPullManager:
             if not force and self._last_fetch_failed and (now - self._last_fetch_time < 3.0):
                 cached = set(self._installed_cache) if self._installed_cache is not None else set()
                 return cached, True
+            pre_fetch_completed = {
+                name for name, t in self.tasks.items() if t.status == "completed"
+            }
 
         fetched = self._fetch_installed_set()
         now = time.monotonic()
@@ -121,7 +126,11 @@ class AsyncPullManager:
                 if force:
                     norm_fetched = {_normalize_tag(m) for m in fetched}
                     for name, task in list(self.tasks.items()):
-                        if task.status == "completed" and _normalize_tag(name) not in norm_fetched:
+                        if (
+                            name in pre_fetch_completed
+                            and task.status == "completed"
+                            and _normalize_tag(name) not in norm_fetched
+                        ):
                             del self.tasks[name]
                 self._installed_cache = fetched.union(
                     name for name, t in self.tasks.items() if t.status == "completed"
@@ -201,7 +210,7 @@ class AsyncPullManager:
     def get_task(self, model_name: str) -> DownloadTask | None:
         with self._lock:
             _, task = self._resolve_task_entry_locked(model_name)
-            return task
+            return copy.copy(task) if task is not None else None
 
     def get_task_snapshot(self, model_name: str) -> PullTaskSnapshot | None:
         """Получить согласованный снимок состояния задачи под блокировкой."""
@@ -277,6 +286,11 @@ class AsyncPullManager:
 
         _, list_failed = self.refresh_installed_with_status(force=True)
         if list_failed:
+            from . import models as models_mod
+
+            err = getattr(models_mod, "LAST_LIST_ERROR", None)
+            details = f": {escape_markup(str(err))}" if err else "."
+            console.print(f"[red]Не удалось подключиться к Ollama для проверки моделей{details}[/red]")
             return False
         console.print(f"\n[cyan]Очередь загрузки:[/cyan] {len(ordered_names)} моделей")
         tracked: list[str] = []
@@ -372,8 +386,10 @@ class AsyncPullManager:
 
     def abort(self) -> None:
         """Остановить очередь загрузок и пометить активную и ожидающие задачи отменёнными."""
+        active_stream: Any = None
         with self._lock:
             self._aborted = True
+            active_stream = self._active_stream
             for active_task in self.tasks.values():
                 if active_task.status == "downloading":
                     active_task.cancelled = True
@@ -388,6 +404,13 @@ class AsyncPullManager:
                     queued_task.error_msg = "Загрузка отменена пользователем"
                     queued_task.status_msg = "Отменено"
             self.queue.clear()
+        if active_stream is not None:
+            close = getattr(active_stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def _worker_loop(self) -> None:
         while True:
@@ -413,6 +436,14 @@ class AsyncPullManager:
 
             try:
                 stream = pull(current_model, stream=True)
+                with self._lock:
+                    if self._aborted or task.cancelled:
+                        task.cancelled = True
+                        task.status = "error"
+                        task.error_msg = "Загрузка отменена пользователем"
+                        task.status_msg = "Отменено"
+                        continue
+                    self._active_stream = stream
                 for chunk in stream:
                     with self._lock:
                         if self._aborted or task.cancelled:
@@ -461,10 +492,19 @@ class AsyncPullManager:
 
             except Exception as err:
                 with self._lock:
-                    task.status = "error"
-                    task.error_msg = str(err)
-                    task.status_msg = f"Ошибка: {err}"
+                    if task.cancelled or self._aborted:
+                        task.cancelled = True
+                        task.status = "error"
+                        task.error_msg = "Загрузка отменена пользователем"
+                        task.status_msg = "Отменено"
+                    else:
+                        task.status = "error"
+                        task.error_msg = str(err)
+                        task.status_msg = f"Ошибка: {err}"
             finally:
+                with self._lock:
+                    if self._active_stream is stream:
+                        self._active_stream = None
                 if stream is not None:
                     close = getattr(stream, "close", None)
                     if callable(close):

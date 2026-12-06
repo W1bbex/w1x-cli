@@ -2,6 +2,7 @@
 import logging
 import os
 import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -14,6 +15,7 @@ from .config import (
     get_context_tokens,
     get_keep_alive,
     load_user_config,
+    load_user_config_with_status,
     save_user_config,
 )
 from .terminal import console, run_with_spinner
@@ -25,9 +27,10 @@ _CONSOLE_CTRL_HANDLER_REF: Any = None
 
 def model_name(item: Any) -> str | None:
     """Извлечь строковое имя модели из структуры ответа Ollama."""
-    raw = getattr(item, "model", None) or (
-        item.get("name") if isinstance(item, dict) else getattr(item, "name", None)
-    )
+    if isinstance(item, dict):
+        raw = item.get("model") or item.get("name")
+    else:
+        raw = getattr(item, "model", None) or getattr(item, "name", None)
     return str(raw) if raw else None
 
 
@@ -78,12 +81,12 @@ def get_installed_models_with_status(
     global LAST_LIST_ERROR
     if installed_models is _DEFAULT_INSTALLED_MODELS:
         return _fetch_installed_models_unlocked(show_error=show_error)
-    with _LIST_LOCK:
-        LAST_LIST_ERROR = None
     try:
         names = installed_models(show_error=show_error)
     except TypeError:
         names = installed_models()
+    if names:
+        return names, None
     with _LIST_LOCK:
         err = LAST_LIST_ERROR
     return names, err
@@ -149,13 +152,16 @@ def register_console_ctrl_handler() -> None:
         def _console_ctrl_handler(ctrl_type: int) -> bool:
             if ctrl_type in {2, 5, 6}:
                 try:
-                    unload_all_models()
-                except Exception:
-                    pass
+                    reset_all_models(wait_timeout=2.0)
+                except Exception as exc:
+                    logging.getLogger("w1x").warning("Console ctrl handler unload failed: %s", exc)
             return False
 
+        kernel32 = ctypes_mod.windll.kernel32
+        kernel32.SetConsoleCtrlHandler.argtypes = [_PHANDLER_ROUTINE, wintypes.BOOL]
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
         handler = _PHANDLER_ROUTINE(_console_ctrl_handler)
-        if ctypes_mod.windll.kernel32.SetConsoleCtrlHandler(handler, True):
+        if kernel32.SetConsoleCtrlHandler(handler, True):
             _CONSOLE_CTRL_HANDLER_REF = handler
     except Exception:
         pass
@@ -164,26 +170,36 @@ def register_console_ctrl_handler() -> None:
 def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -> list[str]:
     """Выгрузить модели из памяти и при необходимости вывести результат пользователю."""
     global _CURRENT_PRELOAD
-    cancelled_task: PreloadTask | None = None
+    cancelled_tasks: list[PreloadTask] = []
     with _PRELOAD_LOCK:
         if _CURRENT_PRELOAD is not None:
             _CURRENT_PRELOAD.cancelled = True
-            cancelled_task = _CURRENT_PRELOAD
+            if _CURRENT_PRELOAD not in _ACTIVE_PRELOADS:
+                _ACTIVE_PRELOADS.append(_CURRENT_PRELOAD)
             _CURRENT_PRELOAD = None
-    if wait_timeout > 0 and cancelled_task is not None:
-        cancelled_task.event.wait(timeout=wait_timeout)
+        for pending in list(_ACTIVE_PRELOADS):
+            pending.cancelled = True
+            cancelled_tasks.append(pending)
+    if wait_timeout > 0 and cancelled_tasks:
+        deadline = time.monotonic() + wait_timeout
+        for pending in cancelled_tasks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pending.event.wait(timeout=remaining)
     if unload_all_models is _DEFAULT_UNLOAD_ALL_MODELS:
         unloaded, error = unload_all_models_with_status()
     else:
         unloaded, error = unload_all_models(), None
     if show_message:
         if unloaded:
-            console.print(f"[green]✓ Модели выгружены из VRAM:[/green] {', '.join(unloaded)}")
-        elif error is not None:
+            safe_names = ", ".join(escape_markup(name) for name in unloaded)
+            console.print(f"[green]✓ Модели выгружены из VRAM:[/green] {safe_names}")
+        if error is not None:
             console.print(f"[yellow]Не удалось связаться с Ollama для выгрузки VRAM: {escape_markup(str(error))}[/yellow]")
-        elif cancelled_task is not None and not cancelled_task.event.is_set():
+        elif not unloaded and any(not t.event.is_set() for t in cancelled_tasks):
             console.print("[dim]Отменяю фоновый прогрев модели — выгрузка завершится автоматически.[/dim]")
-        else:
+        elif not unloaded:
             console.print("[dim]Активных моделей в VRAM не найдено.[/dim]")
     return unloaded
 
@@ -201,6 +217,7 @@ class PreloadTask:
 
 
 _CURRENT_PRELOAD: PreloadTask | None = None
+_ACTIVE_PRELOADS: list[PreloadTask] = []
 _PRELOAD_LOCK = threading.Lock()
 _MODEL_PRELOAD_LOCKS: dict[str, Any] = {}
 
@@ -260,6 +277,9 @@ def _background_preload_worker(task: PreloadTask) -> None:
             logging.getLogger("w1x").warning("Cancelled preload cleanup failed for %s: %s", task.name, e)
     finally:
         task.event.set()
+        with _PRELOAD_LOCK:
+            if task in _ACTIVE_PRELOADS:
+                _ACTIVE_PRELOADS.remove(task)
 
 
 def start_background_preload(name: str) -> None:
@@ -284,6 +304,7 @@ def start_background_preload(name: str) -> None:
         )
         task.thread = worker
         _CURRENT_PRELOAD = task
+        _ACTIVE_PRELOADS.append(task)
         worker.start()
 
 
@@ -359,6 +380,10 @@ def get_last_model(models: Sequence[str]) -> str | None:
 
 def save_last_model(name: str) -> bool:
     """Сохранить выбранную модель в пользовательский конфиг."""
-    cfg = dict(load_user_config())
+    loaded, ok = load_user_config_with_status()
+    if not ok:
+        logging.getLogger("w1x").warning("Skipping save_last_model because existing config.json could not be read")
+        return False
+    cfg = dict(loaded)
     cfg["default_model"] = name
     return save_user_config(cfg)

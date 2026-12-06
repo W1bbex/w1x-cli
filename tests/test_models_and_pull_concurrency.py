@@ -1,8 +1,11 @@
 """Регрессионные тесты многопоточности моделей, предзагрузки и очереди загрузок."""
+import io
 import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+from rich.console import Console
 
 from w1x import catalog_ui, models, models_ui, pull_manager
 from w1x.pull_manager import AsyncPullManager, DownloadTask
@@ -446,3 +449,124 @@ def test_refresh_installed_force_prunes_stale_completed_tasks_before_building_ca
     assert installed == {"kept-model:4b"}
     assert mgr.get_installed() == {"kept-model:4b"}
     assert "removed-model:7b" not in mgr.tasks
+
+
+def test_refresh_installed_force_preserves_task_completed_concurrently_during_fetch(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    fetch_entered = threading.Event()
+    allow_fetch_return = threading.Event()
+
+    def slow_fetch():
+        fetch_entered.set()
+        assert allow_fetch_return.wait(5)
+        return set()
+
+    monkeypatch.setattr(mgr, "_fetch_installed_set", slow_fetch)
+    monkeypatch.setattr(mgr, "get_installed", lambda: set())
+    monkeypatch.setattr(
+        pull_manager,
+        "pull",
+        lambda name, stream=True: iter([{"status": "success", "completed": 100, "total": 100}]),
+    )
+
+    result_box: list[tuple[set[str], bool]] = []
+    t = threading.Thread(target=lambda: result_box.append(mgr.refresh_installed_with_status(force=True)), daemon=True)
+    t.start()
+    try:
+        assert fetch_entered.wait(5)
+        assert mgr.enqueue("fresh:4b") == "enqueued"
+        if mgr._worker_thread:
+            mgr._worker_thread.join(5)
+        allow_fetch_return.set()
+        t.join(5)
+    finally:
+        allow_fetch_return.set()
+
+    snap = mgr.get_task_snapshot("fresh:4b")
+    assert snap is not None and snap["status"] == "completed"
+    assert result_box and "fresh:4b" in result_box[0][0]
+
+
+def test_run_cli_pull_prints_error_when_ollama_offline(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    monkeypatch.setattr(mgr, "refresh_installed_with_status", lambda force=False: (set(), True))
+    monkeypatch.setattr(models, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
+    buf = io.StringIO()
+    monkeypatch.setattr(pull_manager, "console", Console(file=buf, force_terminal=False, color_system=None))
+
+    assert mgr.run_cli_pull(["qwen3.5:4b"]) is False
+    assert "Не удалось подключиться к Ollama" in buf.getvalue()
+
+
+def test_pull_manager_abort_preserves_cancel_message_on_stream_exception(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    monkeypatch.setattr(mgr, "get_installed", lambda: set())
+    started = threading.Event()
+
+    class ClosingErrorStream:
+        def __init__(self):
+            self._closed = threading.Event()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            started.set()
+            self._closed.wait(5)
+            raise RuntimeError("stream closed on abort")
+
+        def close(self):
+            self._closed.set()
+
+    monkeypatch.setattr(pull_manager, "pull", lambda model, stream=True: ClosingErrorStream())
+    assert mgr.enqueue("demo:4b") == "enqueued"
+    assert started.wait(5)
+    mgr.abort()
+    if mgr._worker_thread:
+        mgr._worker_thread.join(5)
+
+    snap = mgr.get_task_snapshot("demo:4b")
+    assert snap is not None
+    assert snap["status"] == "error"
+    assert snap["error_msg"] == "Загрузка отменена пользователем"
+
+
+def test_save_last_model_skips_overwrite_when_config_unreadable(tmp_path, monkeypatch):
+    from w1x import config
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text("{corrupt json", encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+
+    assert models.save_last_model("qwen3.5:4b") is False
+    assert cfg_file.read_text(encoding="utf-8") == "{corrupt json"
+
+
+def test_reset_all_models_waits_for_superseded_preload_tasks(monkeypatch):
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    unloaded_models: list[str] = []
+
+    def fake_generate(**kwargs):
+        if kwargs.get("keep_alive") == 0:
+            unloaded_models.append(kwargs["model"])
+            return
+        if kwargs["model"] == "first:4b":
+            first_entered.set()
+            assert release_first.wait(5)
+
+    monkeypatch.setattr(models, "generate", fake_generate)
+    monkeypatch.setattr(models, "ps", lambda: SimpleNamespace(models=[]))
+
+    models.start_background_preload("first:4b")
+    assert first_entered.wait(5)
+    models.start_background_preload("second:4b")
+    release_first.set()
+
+    models.reset_all_models(wait_timeout=3.0)
+    assert "first:4b" in unloaded_models
+
+
+def test_model_name_accepts_dict_with_model_key():
+    assert models.model_name({"model": "qwen3.5:4b"}) == "qwen3.5:4b"
+    assert models.model_name({"name": "llama3.2:3b"}) == "llama3.2:3b"

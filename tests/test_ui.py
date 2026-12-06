@@ -1,8 +1,11 @@
 """Тесты для компонентов пользовательского интерфейса, пагинации и разрешения CLI-команд."""
+import io
 import json
 import shutil
 from collections import namedtuple
 from unittest.mock import MagicMock, patch
+
+from rich.console import Console
 
 from w1x import app as w1x_app
 from w1x import catalog_ui, cli, commands, config, models_ui
@@ -174,10 +177,14 @@ def test_run_cli_oneshot_negative_number_expressions():
 
 
 
-def test_render_models_panel_and_search_tree_escape_markup(monkeypatch):
+def test_render_models_panel_escapes_markup_when_rendered():
     panel = models_ui.render_models_panel(["model[custom_tag]:4b"], 0, set())
-    assert panel is not None
+    buf = io.StringIO()
+    Console(file=buf, force_terminal=False, color_system=None, width=120).print(panel)
+    assert "model[custom_tag]:4b" in buf.getvalue()
 
+
+def test_search_web_escapes_markup_when_rendering_tree(monkeypatch):
     class FakeDDGS:
         def __init__(self, *args, **kwargs):
             pass
@@ -197,9 +204,12 @@ def test_render_models_panel_and_search_tree_escape_markup(monkeypatch):
                 }
             ]
 
+    buf = io.StringIO()
     monkeypatch.setattr(search, "DDGS", FakeDDGS)
+    monkeypatch.setattr(search, "console", Console(file=buf, force_terminal=False, color_system=None, width=120))
     result = search.search_web("query [with] brackets")
     assert "Title with [bold] unclosed [tag]" in result
+    assert "Title with [bold] unclosed [tag]" in buf.getvalue()
 
 
 def test_print_status_displays_session_totals():
@@ -305,3 +315,47 @@ def test_render_catalog_responsive_width_and_apple_silicon(monkeypatch):
     for line in plain.splitlines():
         # Header divider and content should fit narrow width
         assert len(line) <= 85
+
+
+def test_render_catalog_displays_error_status_from_pull_manager(monkeypatch):
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_installed", lambda: set())
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda name: (
+            {"status": "error", "percentage": 0.0, "speed": "", "status_msg": "Отменено", "error_msg": "timeout", "completed_bytes": 0, "total_bytes": 0}
+            if name == "qwen3.5:4b"
+            else None
+        ),
+    )
+    hw = {"gpu_name": "RTX", "vram_gb": 8.0, "ram_gb": 16.0}
+    sample_items = [{"category": "light", "name": "qwen3.5:4b", "size_gb": 3.2, "vram_min": 3.5, "note": "note"}]
+    rendered = str(catalog_ui._render_catalog(sample_items, 0, 0, 10, hw))
+    assert "Ошибка: timeout" in rendered
+
+
+def test_interactive_config_menu_reports_model_changed_on_transient_list_error(monkeypatch):
+    from w1x import models as models_mod
+
+    prompts = iter(["1", "0"])
+    monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts))
+    monkeypatch.setattr(models_ui, "load_user_config", lambda: {"default_model": "old:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False})
+    monkeypatch.setattr(models_ui, "save_user_config", lambda _cfg: True)
+    monkeypatch.setattr(models_ui, "choose_model", lambda current=None: "new:7b")
+    monkeypatch.setattr(models_mod, "installed_models", lambda: [])
+    monkeypatch.setattr(models_mod, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
+
+    assert models_ui.interactive_config_menu() is True
+
+
+def test_choose_model_prints_non_interactive_final_panel(monkeypatch):
+    printed = []
+    monkeypatch.setattr(models_ui, "installed_models", lambda: ["qwen3.5:4b"])
+    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: "ENTER")
+    monkeypatch.setattr(models_ui, "save_last_model", lambda _: True)
+    monkeypatch.setattr(models_ui.console, "print", lambda *a, **kw: printed.extend(a))
+
+    assert models_ui.choose_model() == "qwen3.5:4b"
+    panels = [p for p in printed if hasattr(p, "subtitle")]
+    assert panels and panels[-1].subtitle is None

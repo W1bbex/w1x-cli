@@ -1,4 +1,5 @@
 """Интерактивный каталог моделей Ollama и мастер первичной настройки."""
+import os
 import shutil
 import time
 from collections.abc import Sequence
@@ -356,6 +357,10 @@ def _render_catalog(
             pos = GLOBAL_PULL_MANAGER.get_queue_position(name)
             status_text = f"В очереди #{pos}" if pos > 0 else "В очереди"
             status_style = "bold yellow"
+        elif snap is not None and snap["status"] == "error":
+            err_hint = (snap["error_msg"] or "сбой").splitlines()[0][:18]
+            status_text = f"Ошибка: {err_hint}"
+            status_style = "bold red"
         elif is_installed:
             status_text = "Установлена"
             status_style = "bold green"
@@ -551,7 +556,8 @@ def interactive_model_catalog() -> str | None:
                         )
                         last_render = now
 
-                    time.sleep(0.04)
+                    if os.name == "nt":
+                        time.sleep(0.04)
     except KeyboardInterrupt:
         pass
 
@@ -651,6 +657,8 @@ def first_time_setup_wizard() -> str | None:
                 )
             )
             return None
+    else:
+        wait_for_download_queue()
 
     cfg = load_user_config()
     cfg["default_model"] = selected
