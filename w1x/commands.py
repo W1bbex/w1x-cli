@@ -11,7 +11,7 @@ from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import save_chat, save_current_chat
 from .clipboard import copy_to_clipboard
-from .config import load_user_config
+from .config import is_stats_enabled, load_user_config
 from .memory import (
     forget_facts,
     load_facts,
@@ -241,7 +241,7 @@ def dispatch_slash_command(
         model_explicitly_changed = cfg_menu()
         load_cfg = _app_attr("load_user_config", load_user_config)
         updated_cfg = load_cfg()
-        state.stats_enabled = bool(updated_cfg.get("stats_enabled", False))
+        state.stats_enabled = is_stats_enabled(updated_cfg)
         configured_model = updated_cfg.get("default_model")
         if (
             configured_model

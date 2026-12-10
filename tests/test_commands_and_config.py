@@ -522,3 +522,14 @@ def test_first_time_setup_wizard_refuses_overwrite_on_read_failure(tmp_path, mon
     assert json.loads(cfg_file.read_text(encoding="utf-8")) == original_payload
     assert any("не удалось сохранить" in line for line in printed)
 
+
+def test_dispatch_slash_command_config_parses_stats_enabled_strictly(monkeypatch):
+    from w1x import commands, session
+
+    state = session.SessionState(model="m", system_prompt="sys", messages=[], stats_enabled=True)
+    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: False)
+    monkeypatch.setattr(w1x_app, "load_user_config", lambda: {"default_model": "m", "stats_enabled": "false"})
+
+    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert state.stats_enabled is False
+

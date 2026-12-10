@@ -24,7 +24,7 @@ from .commands import (
     looks_like_launch_command,
     print_tools_panel,
 )
-from .config import ACTIVE_SESSION_DATA, EXIT_COMMANDS, load_user_config
+from .config import ACTIVE_SESSION_DATA, EXIT_COMMANDS, is_stats_enabled, load_user_config
 from .engine import generate_answer
 from .logging_setup import setup_logging
 from .memory import (
@@ -280,7 +280,7 @@ def _run_interactive_chat(model: str) -> int:
         system_prompt=system_prompt,
         messages=messages,
         think_mode=False,
-        stats_enabled=(load_user_config().get("stats_enabled", False) is True),
+        stats_enabled=is_stats_enabled(load_user_config()),
         last_response=last_response,
         chat_loaded_ok=chat_loaded_ok,
     )
