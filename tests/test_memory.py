@@ -1,4 +1,5 @@
 """Тесты постоянной памяти фактов, карантина повреждённых файлов и миграции."""
+import logging
 from pathlib import Path
 
 from w1x import config, memory
@@ -158,3 +159,34 @@ def test_is_memory_migrated_fails_closed_on_unreadable_config(tmp_path, monkeypa
     migrated = memory.migrate_explicit_memory([{"role": "user", "content": "запомни секрет"}])
     assert migrated == 0
     assert memory.load_facts() == []
+
+
+def test_save_facts_logs_warning_on_os_error(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    monkeypatch.setattr(config, "atomic_write_text", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+
+    with caplog.at_level(logging.WARNING, logger="w1x"):
+        ok = memory.save_facts([{"fact": "x", "created_at": "2026-12-10"}])
+
+    assert ok is False
+    assert any("Failed to save memory facts" in rec.message for rec in caplog.records)
+
+
+def test_memory_creates_and_releases_lock_file_around_remember_fact(tmp_path, monkeypatch):
+    facts_path = tmp_path / "facts.json"
+    monkeypatch.setattr(config, "FACTS_PATH", facts_path)
+
+    res1 = memory.remember_fact("Люблю чёрный чай")
+    res2 = memory.remember_fact("Работаю на Windows")
+
+    assert res1 == "Запомнил: Люблю чёрный чай."
+    assert res2 == "Запомнил: Работаю на Windows."
+    assert (tmp_path / "facts.json.lock").exists()
+    assert len(memory.load_facts()) == 2
+
+    def held_lock(*_a, **_kw):
+        raise TimeoutError("busy")
+
+    monkeypatch.setattr(memory, "_acquire_with_deadline", held_lock)
+    res_locked = memory.remember_fact("Новый факт")
+    assert res_locked == "Ошибка: файл памяти временно занят другим процессом."
