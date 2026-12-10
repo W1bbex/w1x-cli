@@ -360,3 +360,12 @@ def test_choose_model_prints_non_interactive_final_panel(monkeypatch):
     panels = [p for p in printed if hasattr(p, "subtitle")]
     assert panels and panels[-1].subtitle is None
 
+
+def test_render_models_panel_paginates_against_small_page_size():
+    models = [f"model_{i}:latest" for i in range(9)]
+    panel = models_ui.render_models_panel(models, selected_idx=0, active_in_vram=set(), page_size=5, interactive=True)
+    rendered = str(panel.renderable)
+
+    assert "▼" in rendered
+    assert "model_0" in rendered
+    assert "model_8" not in rendered

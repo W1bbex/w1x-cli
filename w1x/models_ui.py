@@ -58,13 +58,14 @@ def render_models_panel(
     active_exact = set(active_in_vram)
     active_norm = {_normalize_model_tag(act) for act in active_in_vram}
 
+    effective_page_size = max(1, page_size)
     if total_items == 0:
         lines.append("   [dim]Нет установленных моделей.[/dim]")
         scroll_offset = 0
         visible_end = 0
-    elif total_items > 12:
-        scroll_offset = max(0, min(selected_idx - page_size // 2, total_items - page_size))
-        visible_end = min(total_items, scroll_offset + page_size)
+    elif total_items > effective_page_size:
+        scroll_offset = max(0, min(selected_idx - effective_page_size // 2, total_items - effective_page_size))
+        visible_end = min(total_items, scroll_offset + effective_page_size)
     else:
         scroll_offset = 0
         visible_end = total_items
