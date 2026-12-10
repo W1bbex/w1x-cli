@@ -533,3 +533,21 @@ def test_dispatch_slash_command_config_parses_stats_enabled_strictly(monkeypatch
     assert commands.dispatch_slash_command("/config", "", state) is True
     assert state.stats_enabled is False
 
+
+def test_run_cli_oneshot_config_and_unload_accept_extra_flags(monkeypatch):
+    from w1x import cli
+
+    opened_config: list[bool] = []
+    unloaded_calls: list[bool] = []
+    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: opened_config.append(True) or False)
+    monkeypatch.setattr(cli, "unload_all_models", lambda: unloaded_calls.append(True) or ["qwen:4b"])
+
+    assert cli.run_cli_oneshot(["--config", "--debug"]) == 0
+    assert cli.run_cli_oneshot(["--debug", "-c"]) == 0
+    assert cli.run_cli_oneshot(["--unload", "--debug"]) == 0
+    assert cli.run_cli_oneshot(["--debug", "-q"]) == 0
+    assert len(opened_config) == 2
+    assert len(unloaded_calls) == 2
+
+    assert cli.run_cli_oneshot(["--config", "--unload"]) == 2
+    assert cli.run_cli_oneshot(["--config", "hello"]) == 2

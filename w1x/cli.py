@@ -72,20 +72,7 @@ def run_cli_oneshot(
         res = _inst_fn()
         return res, (None if res else models_mod.LAST_LIST_ERROR)
 
-    if not cli_args:
-        print_cli_help()
-        return 0
-
-    first_arg = cli_args[0].lower()
-    if len(cli_args) == 1 and first_arg in ("-h", "--help"):
-        print_cli_help()
-        return 0
-
-    if len(cli_args) == 1 and first_arg in ("-v", "--version"):
-        console.print(f"w1x {APP_VERSION}")
-        return 0
-
-    if len(cli_args) == 1 and first_arg in ("-q", "--unload", "/unload", "unload"):
+    def _run_unload() -> int:
         if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
             unloaded, err = unload_all_models_with_status()
         else:
@@ -97,6 +84,11 @@ def run_cli_oneshot(
         console.print(f"[green]✓ Все модели выгружены из VRAM ({msg}).[/green]")
         return 0
 
+    if not cli_args:
+        print_cli_help()
+        return 0
+
+    first_arg = cli_args[0].lower()
     is_pull_cmd = first_arg in ("pull", "download", "--pull", "скачать")
     tail_args_text = " ".join(cli_args[1:]).lower()
     is_question_pull = is_pull_cmd and bool(
@@ -121,15 +113,14 @@ def run_cli_oneshot(
         success = _pull_mgr.run_cli_pull(models_to_pull)
         return 0 if success else 1
 
-    if len(cli_args) == 1 and first_arg in ("--config", "-c", "config", "/config", "/settings"):
-        _config_menu_fn()
-        return 0
-
     requested_model: str | None = None
     question_parts: list[str] = []
+    want_unload = False
+    want_config = False
     i = 0
     while i < len(cli_args):
         arg = cli_args[i]
+        arg_lower = arg.lower()
         if arg == "--" and not question_parts:
             question_parts.extend(cli_args[i + 1 :])
             break
@@ -142,7 +133,7 @@ def run_cli_oneshot(
                 console.print("[red]Ошибка: для флага -m/--model не указано имя модели.[/red]")
                 return 2
             i += 2
-        elif arg.lower().startswith("--model=") and not question_parts:
+        elif arg_lower.startswith("--model=") and not question_parts:
             requested_model = arg.split("=", 1)[1].strip()
             if not requested_model:
                 console.print("[red]Ошибка: для флага --model не указано имя модели.[/red]")
@@ -156,6 +147,28 @@ def run_cli_oneshot(
             return 0
         elif arg == "--debug" and not question_parts:
             i += 1
+        elif arg_lower in ("-q", "--unload") and not question_parts:
+            want_unload = True
+            i += 1
+        elif arg_lower in ("-c", "--config") and not question_parts:
+            want_config = True
+            i += 1
+        elif (
+            arg_lower in ("unload", "/unload")
+            and not question_parts
+            and requested_model is None
+            and i == len(cli_args) - 1
+        ):
+            want_unload = True
+            i += 1
+        elif (
+            arg_lower in ("config", "/config", "/settings")
+            and not question_parts
+            and requested_model is None
+            and i == len(cli_args) - 1
+        ):
+            want_config = True
+            i += 1
         elif arg.startswith("-") and not question_parts:
             if re.match(r"^-\d", arg):
                 question_parts.append(arg)
@@ -166,6 +179,18 @@ def run_cli_oneshot(
         else:
             question_parts.append(arg)
             i += 1
+
+    if want_unload and want_config:
+        console.print("[red]Ошибка: флаги --unload и --config нельзя использовать одновременно.[/red]")
+        return 2
+    if (want_unload or want_config) and (question_parts or requested_model is not None):
+        console.print("[red]Ошибка: флаги --config и --unload нельзя сочетать с запросом или --model.[/red]")
+        return 2
+    if want_unload:
+        return _run_unload()
+    if want_config:
+        _config_menu_fn()
+        return 0
 
     models, list_err = _fetch_models()
     if not models:
