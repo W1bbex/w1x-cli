@@ -39,7 +39,7 @@ def test_interactive_config_context_tokens_invalid_warning(monkeypatch):
     """Проверка валидации и уведомления при вводе некорректного размера контекста."""
     prompts = iter(["3", "256", "0"])
     monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts))
-    monkeypatch.setattr(models_ui, "load_user_config", lambda: {"context_tokens": 8192})
+    monkeypatch.setattr(models_ui, "load_user_config_with_status", lambda: ({"context_tokens": 8192}, True))
 
     saved_cfgs = []
     monkeypatch.setattr(models_ui, "save_user_config", lambda cfg: saved_cfgs.append(cfg) or True)
@@ -339,7 +339,7 @@ def test_interactive_config_menu_reports_model_changed_on_transient_list_error(m
 
     prompts = iter(["1", "0"])
     monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts))
-    monkeypatch.setattr(models_ui, "load_user_config", lambda: {"default_model": "old:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False})
+    monkeypatch.setattr(models_ui, "load_user_config_with_status", lambda: ({"default_model": "old:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False}, True))
     monkeypatch.setattr(models_ui, "save_user_config", lambda _cfg: True)
     monkeypatch.setattr(models_ui, "choose_model", lambda current=None: "new:7b")
     monkeypatch.setattr(models_mod, "installed_models", lambda: [])
@@ -359,3 +359,4 @@ def test_choose_model_prints_non_interactive_final_panel(monkeypatch):
     assert models_ui.choose_model() == "qwen3.5:4b"
     panels = [p for p in printed if hasattr(p, "subtitle")]
     assert panels and panels[-1].subtitle is None
+

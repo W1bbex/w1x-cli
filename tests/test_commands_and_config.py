@@ -78,7 +78,7 @@ def test_interactive_config_menu_handles_ctrl_c_in_subprompts(monkeypatch):
             raise nxt
         return nxt
 
-    monkeypatch.setattr(w1x_models_ui, "load_user_config", lambda: {"default_model": "m", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False})
+    monkeypatch.setattr(w1x_models_ui, "load_user_config_with_status", lambda: ({"default_model": "m", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False}, True))
     monkeypatch.setattr(w1x_models_ui.secondary_session, "prompt", fake_prompt)
 
     w1x_models_ui.interactive_config_menu()
@@ -154,7 +154,7 @@ def test_interactive_config_menu_handles_malformed_types(monkeypatch):
         "context_tokens": "not-a-number",
         "stats_enabled": "maybe",
     }
-    monkeypatch.setattr(w1x_models_ui, "load_user_config", lambda: malformed_cfg)
+    monkeypatch.setattr(w1x_models_ui, "load_user_config_with_status", lambda: (malformed_cfg, True))
     printed = []
     monkeypatch.setattr(w1x_models_ui.console, "print", lambda *args, **kwargs: printed.extend(args))
     monkeypatch.setattr(w1x_models_ui.secondary_session, "prompt", lambda *args, **kwargs: "0")
@@ -468,3 +468,57 @@ def test_interactive_chat_runs_shutdown_on_unexpected_exception(monkeypatch):
     with pytest.raises(RuntimeError, match="boom"):
         w1x_app._run_interactive_chat("qwen3.5:4b")
     assert shutdown_calls == [True]
+
+
+def test_interactive_config_menu_refuses_overwrite_on_read_failure(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    original_payload = {
+        "default_model": "keep:7b",
+        "keep_alive_minutes": 45,
+        "context_tokens": 16384,
+        "stats_enabled": True,
+    }
+    cfg_file.write_text(json.dumps(original_payload), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+    monkeypatch.setattr(w1x_models_ui, "load_user_config_with_status", lambda: (dict(config.DEFAULT_CONFIG), False))
+
+    prompts = iter(["4", "0"])
+    monkeypatch.setattr(w1x_models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts))
+    printed: list[str] = []
+    monkeypatch.setattr(w1x_models_ui.console, "print", lambda *a, **kw: printed.append(" ".join(str(x) for x in a)))
+
+    w1x_models_ui.interactive_config_menu()
+
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == original_payload
+    assert any("не перезаписан" in line for line in printed)
+
+
+def test_first_time_setup_wizard_refuses_overwrite_on_read_failure(tmp_path, monkeypatch):
+    from w1x import catalog_ui
+
+    cfg_file = tmp_path / "config.json"
+    original_payload = {
+        "default_model": "keep:7b",
+        "keep_alive_minutes": 60,
+        "context_tokens": 16384,
+        "stats_enabled": True,
+    }
+    cfg_file.write_text(json.dumps(original_payload), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+    monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda: "new:4b")
+    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: None)
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda _name: {"status": "done", "error_msg": "", "percentage": 100.0, "speed": "", "status_msg": "", "completed_bytes": 1, "total_bytes": 1},
+    )
+    monkeypatch.setattr(catalog_ui, "load_user_config_with_status", lambda: (dict(config.DEFAULT_CONFIG), False))
+    printed: list[str] = []
+    monkeypatch.setattr(catalog_ui.console, "print", lambda *a, **kw: printed.append(" ".join(str(x) for x in a)))
+
+    selected = catalog_ui.first_time_setup_wizard()
+
+    assert selected == "new:4b"
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == original_payload
+    assert any("не удалось сохранить" in line for line in printed)
+

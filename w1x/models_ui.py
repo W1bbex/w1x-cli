@@ -17,7 +17,12 @@ from .catalog_ui import (
     interactive_model_catalog,
     wait_for_download_queue,
 )
-from .config import load_user_config, save_user_config
+from .config import (
+    is_stats_enabled,
+    load_user_config_with_status,
+    save_user_config,
+    update_user_config,
+)
 from .key_input import poll_key_crossplatform, raw_terminal_mode
 from .models import (
     _normalize_model_tag,
@@ -228,9 +233,20 @@ def _safe_config_int(raw: Any, default: int) -> int:
 
 def interactive_config_menu() -> bool:
     """Интерактивное меню настройки W1x CLI. Возвращает True, если модель по умолчанию менялась."""
+    def _persist_setting(updates: dict[str, Any]) -> bool:
+        if update_user_config(
+            updates,
+            load_fn=load_user_config_with_status,
+            save_fn=save_user_config,
+        ):
+            return True
+        console.print("[red]Ошибка: не удалось сохранить настройки на диск (config.json не перезаписан).[/red]")
+        return False
+
     model_changed = False
     while True:
-        cfg: dict[str, Any] = dict(load_user_config())
+        loaded_cfg, cfg_ok = load_user_config_with_status()
+        cfg: dict[str, Any] = dict(loaded_cfg)
         raw_default = cfg.get("default_model")
         current_m = (
             str(raw_default)
@@ -239,8 +255,9 @@ def interactive_config_menu() -> bool:
         )
         keep_mins = _safe_config_int(cfg.get("keep_alive_minutes", 30), 30)
         ctx_tokens = _safe_config_int(cfg.get("context_tokens", 8192), 8192)
-        raw_stats = cfg.get("stats_enabled", False)
-        stats = raw_stats is True
+        stats = is_stats_enabled(cfg)
+        if not cfg_ok:
+            console.print("[yellow]Предупреждение: не удалось прочитать config.json — показаны значения по умолчанию, сохранение заблокировано.[/yellow]")
 
         console.print()
         console.print(
@@ -278,13 +295,9 @@ def interactive_config_menu() -> bool:
                     inst_list = models_mod.installed_models()
                     inst_err = None if inst_list else models_mod.LAST_LIST_ERROR
                 if new_m in inst_list or (inst_err is not None and new_m != current_m):
-                    cfg = dict(load_user_config())
-                    cfg["default_model"] = new_m
-                    if save_user_config(cfg):
+                    if _persist_setting({"default_model": new_m}):
                         model_changed = True
                         console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
-                    else:
-                        console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
 
         elif choice == "2":
             console.print()
@@ -295,11 +308,8 @@ def interactive_config_menu() -> bool:
             except (KeyboardInterrupt, EOFError):
                 continue
             if val.isascii() and val.isdigit():
-                cfg["keep_alive_minutes"] = int(val)
-                if save_user_config(cfg):
+                if _persist_setting({"keep_alive_minutes": int(val)}):
                     console.print(f"[green]✓ Удержание в VRAM установлено: {val} мин.[/green]")
-                else:
-                    console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
             elif val:
                 console.print("[yellow]Введите целое неотрицательное число минут.[/yellow]")
 
@@ -313,21 +323,15 @@ def interactive_config_menu() -> bool:
             except (KeyboardInterrupt, EOFError):
                 continue
             if val.isascii() and val.isdigit() and int(val) >= 512:
-                cfg["context_tokens"] = int(val)
-                if save_user_config(cfg):
+                if _persist_setting({"context_tokens": int(val)}):
                     console.print(f"[green]✓ Размер контекста установлен: {val} токенов (~{int(int(val)*3.5)} симв.)[/green]")
-                else:
-                    console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
             elif val:
                 console.print("[yellow]Размер контекста должен быть числом не менее 512 токенов.[/yellow]")
 
         elif choice == "4":
-            cfg["stats_enabled"] = not stats
-            if save_user_config(cfg):
+            if _persist_setting({"stats_enabled": not stats}):
                 state = "включена" if not stats else "выключена"
                 console.print(f"[green]✓ Статистика {state}.[/green]")
-            else:
-                console.print("[red]Ошибка: не удалось сохранить настройки на диск.[/red]")
 
         elif choice == "5":
             if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:

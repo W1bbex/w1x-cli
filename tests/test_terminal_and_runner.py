@@ -95,7 +95,7 @@ def test_models_ui_handles_unicode_digits_pgdn_and_non_interactive_empty(monkeyp
 
     prompts_iter = iter(["2", "²", "0"])
     monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts_iter))
-    monkeypatch.setattr(models_ui, "load_user_config", lambda: {"keep_alive_minutes": True, "context_tokens": 8192})
+    monkeypatch.setattr(models_ui, "load_user_config_with_status", lambda: ({"keep_alive_minutes": True, "context_tokens": 8192}, True))
     printed = []
     monkeypatch.setattr(models_ui.console, "print", lambda *a, **kw: printed.append(" ".join(str(x) for x in a)))
 
@@ -122,7 +122,7 @@ def test_first_time_setup_wizard_recovers_other_downloaded_model(monkeypatch):
     )
     monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: None)
     monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_installed", lambda: {"good:4b"})
-    monkeypatch.setattr(catalog_ui, "load_user_config", lambda: {})
+    monkeypatch.setattr(catalog_ui, "load_user_config_with_status", lambda: ({}, True))
     saved = []
     monkeypatch.setattr(catalog_ui, "save_user_config", lambda cfg: saved.append(dict(cfg)) or True)
 

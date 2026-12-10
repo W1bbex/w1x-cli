@@ -11,7 +11,7 @@ from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.text import Text
 
-from .config import load_user_config, save_user_config
+from .config import load_user_config_with_status, save_user_config, update_user_config
 from .hardware import classify_model_fit, detect_hardware
 from .key_input import (
     cooked_terminal_mode,
@@ -660,9 +660,11 @@ def first_time_setup_wizard() -> str | None:
     else:
         wait_for_download_queue()
 
-    cfg = load_user_config()
-    cfg["default_model"] = selected
-    if not save_user_config(cfg):
+    if not update_user_config(
+        {"default_model": selected},
+        load_fn=load_user_config_with_status,
+        save_fn=save_user_config,
+    ):
         console.print("[yellow]Предупреждение: модель скачана, но не удалось сохранить её как модель по умолчанию.[/yellow]")
     console.print(f"[bold green]✓ Стартовая модель {escape_markup(selected)} готова к работе![/bold green]")
     return selected

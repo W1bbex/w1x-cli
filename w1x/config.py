@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,29 @@ def save_user_config(cfg: UserConfig | dict[str, Any]) -> bool:
     except Exception as exc:
         logger.warning("Failed to save config file %s: %s", CONFIG_FILE_PATH, exc)
         return False
+
+
+def update_user_config(
+    updates: Mapping[str, Any],
+    *,
+    load_fn: Callable[[], tuple[UserConfig, bool]] | None = None,
+    save_fn: Callable[[UserConfig | dict[str, Any]], bool] | None = None,
+) -> bool:
+    """Безопасно обновить отдельные ключи config.json, не затирая файл при ошибке чтения."""
+    loader = load_fn or load_user_config_with_status
+    saver = save_fn or save_user_config
+    loaded, ok = loader()
+    if not ok:
+        logger.warning("Skipping config update because existing config.json could not be read")
+        return False
+    cfg: dict[str, Any] = dict(loaded)
+    cfg.update(updates)
+    return saver(cfg)
+
+
+def is_stats_enabled(cfg: Mapping[str, Any] | UserConfig) -> bool:
+    """Проверить флаг статистики строго по булевому True."""
+    return cfg.get("stats_enabled", False) is True
 
 
 def get_keep_alive() -> str:
