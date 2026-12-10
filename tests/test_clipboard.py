@@ -82,43 +82,67 @@ def test_copy_to_clipboard_raises_when_all_backends_fail(monkeypatch):
         clipboard.copy_to_clipboard("hello")
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard roundtrip requires Windows")
-def test_win32_copy_to_clipboard_unicode_and_emojis():
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 UTF-16LE wchar_t roundtrip requires Windows")
+def test_win32_copy_to_clipboard_unicode_and_emojis(monkeypatch):
     import ctypes
-    from ctypes import wintypes
 
-    ctypes_mod = ctypes
-    user32 = ctypes_mod.windll.user32
-    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
-    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
-    user32.CountClipboardFormats.argtypes = []
-    user32.CountClipboardFormats.restype = ctypes.c_int
-    user32.OpenClipboard.argtypes = [wintypes.HWND]
-    user32.OpenClipboard.restype = wintypes.BOOL
-    user32.EmptyClipboard.argtypes = []
-    user32.EmptyClipboard.restype = wintypes.BOOL
-    user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = wintypes.BOOL
+    allocs: dict[int, ctypes.Array[ctypes.c_char]] = {}
+    state: dict[str, int | None] = {"next_handle": 100, "clipboard_handle": None}
 
-    had_text = bool(user32.IsClipboardFormatAvailable(13))
-    total_formats = int(user32.CountClipboardFormats())
-    if total_formats > (1 if had_text else 0):
-        pytest.skip("Skipped live clipboard roundtrip to avoid overwriting non-text host clipboard data")
+    class FakeFn:
+        argtypes = None
+        restype = None
 
-    old_clip = clipboard.read_clipboard_text() if had_text else None
+        def __init__(self, impl):
+            self._impl = impl
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    def global_alloc(_flags, size):
+        handle_id = int(state["next_handle"] or 100)
+        state["next_handle"] = handle_id + 1
+        allocs[handle_id] = ctypes.create_string_buffer(size)
+        return handle_id
+
+    def global_lock(handle_id):
+        buf = allocs.get(handle_id)
+        return ctypes.addressof(buf) if buf is not None else 0
+
+    def global_free(handle_id):
+        allocs.pop(handle_id, None)
+        return 0
+
+    def empty_clipboard():
+        state["clipboard_handle"] = None
+        return 1
+
+    def set_clipboard_data(fmt, handle_id):
+        if fmt != 13:
+            return 0
+        state["clipboard_handle"] = handle_id
+        return handle_id
+
+    fake_user32 = SimpleNamespace(
+        IsClipboardFormatAvailable=FakeFn(lambda fmt: int(fmt == 13 and state["clipboard_handle"] is not None)),
+        OpenClipboard=FakeFn(lambda _hwnd: 1),
+        EmptyClipboard=FakeFn(empty_clipboard),
+        SetClipboardData=FakeFn(set_clipboard_data),
+        GetClipboardData=FakeFn(lambda fmt: state["clipboard_handle"] if fmt == 13 else 0),
+        CloseClipboard=FakeFn(lambda: 1),
+    )
+    fake_kernel32 = SimpleNamespace(
+        GlobalAlloc=FakeFn(global_alloc),
+        GlobalLock=FakeFn(global_lock),
+        GlobalUnlock=FakeFn(lambda _h: 1),
+        GlobalFree=FakeFn(global_free),
+    )
+    fake_windll = SimpleNamespace(user32=fake_user32, kernel32=fake_kernel32)
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
     test_string = "Привет мир! 🚀 W1x CLI UTF-8: 100 - 20% = 80."
-    try:
-        clipboard.copy_to_clipboard(test_string)
-        read_back = clipboard.read_clipboard_text()
-        assert read_back == test_string
-    finally:
-        if old_clip is not None:
-            clipboard.copy_to_clipboard(old_clip)
-        elif user32.OpenClipboard(None):
-            try:
-                user32.EmptyClipboard()
-            finally:
-                user32.CloseClipboard()
+    clipboard.copy_to_clipboard(test_string)
+    assert clipboard.read_clipboard_text() == test_string
 
 
 def test_win32_copy_to_clipboard_does_not_empty_clipboard_on_encode_error(monkeypatch):

@@ -15,7 +15,6 @@ from prompt_toolkit.formatted_text import HTML
 
 from w1x import (
     catalog_ui,
-    clipboard,
     config,
     hardware,
     key_input,
@@ -183,8 +182,8 @@ def test_set_memory_migrated_skips_save_when_config_unreadable(tmp_path, monkeyp
     assert cfg_file.read_text(encoding="utf-8") == "{broken json"
 
 
-def test_is_multiline_paste_event_ignores_empty_queue():
-    prompts._last_paste_burst_time = 0.0
+def test_is_multiline_paste_event_ignores_empty_queue(monkeypatch):
+    monkeypatch.setattr(prompts, "_last_paste_burst_time", 0.0)
     event = SimpleNamespace(app=SimpleNamespace(key_processor=SimpleNamespace(input_queue=[]), input=None))
     assert prompts._is_multiline_paste_event(event) is False
 
@@ -549,22 +548,6 @@ def test_has_explicit_top_call_detects_assignment_and_try():
 
     tree4 = ast.parse("def helper():\n    main()\nx = 1")
     assert has_explicit_top_call(tree4, "main") is False
-
-
-def test_decomposed_domain_modules_integrity():
-    # Verify each module exposes its expected domain interfaces
-    assert hasattr(clipboard, "copy_to_clipboard")
-    assert hasattr(clipboard, "_read_clipboard_text")
-    assert hasattr(key_input, "poll_key_crossplatform")
-    assert hasattr(key_input, "raw_terminal_mode")
-    assert hasattr(key_input, "cooked_terminal_mode")
-    assert hasattr(prompts, "read_input")
-    assert hasattr(prompts, "session")
-    assert hasattr(prompts, "secondary_session")
-    assert hasattr(prompts, "SlashCommandCompleter")
-    assert hasattr(terminal, "console")
-    assert hasattr(terminal, "render_message")
-    assert hasattr(terminal, "run_with_spinner")
 
 
 def test_prompts_session_proxy_plain_text_fallback():

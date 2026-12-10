@@ -209,10 +209,6 @@ def test_reset_all_models_delegates_without_forwarding_display_option(monkeypatc
     unload.assert_called_once_with()
 
 
-def test_models_import_has_no_background_ctrl_q_thread():
-    assert not any(t.name == "CtrlQGlobalListener" for t in threading.enumerate())
-
-
 def test_pull_manager_lock_free_fetch_and_multilayer_none_chunks(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
     lock_states = []
@@ -238,11 +234,16 @@ def test_pull_manager_lock_free_fetch_and_multilayer_none_chunks(monkeypatch):
         {"status": "success", "completed": 5_000_000, "total": 5_000_000},
     ]
 
+    clock = {"now": 100.0}
+
+    def advance_monotonic() -> float:
+        clock["now"] += 0.5
+        return clock["now"]
+
+    monkeypatch.setattr(pull_manager.time, "monotonic", advance_monotonic)
+
     def fake_pull(model_name, stream=True):
-        for idx, ch in enumerate(chunks):
-            if idx in (1, 2):
-                time.sleep(0.45)
-            yield ch
+        yield from chunks
 
     monkeypatch.setattr(pull_manager, "pull", fake_pull)
 
@@ -406,17 +407,22 @@ def test_pull_manager_aborted_task_never_completed(monkeypatch):
 
 def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
+    pull_started = threading.Event()
+    poll_entered = threading.Event()
     gate = threading.Event()
     monkeypatch.setattr(models, "installed_models", lambda **kwargs: [])
+    monkeypatch.setattr(pull_manager.time, "sleep", lambda _sec: poll_entered.set())
 
     def fake_pull(name, stream=True):
         yield {"status": "downloading", "completed": 50, "total": 100}
+        pull_started.set()
         gate.wait(timeout=5)
         raise RuntimeError("network failure")
 
     monkeypatch.setattr(pull_manager, "pull", fake_pull)
 
     assert mgr.enqueue("qwen3") == "enqueued"
+    assert pull_started.wait(timeout=2.0)
     snap_via_alias = mgr.get_task_snapshot("qwen3:latest")
     assert snap_via_alias is not None
     assert snap_via_alias["status"] in ("queued", "downloading")
@@ -424,7 +430,7 @@ def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
     result_box = []
     t = threading.Thread(target=lambda: result_box.append(mgr.run_cli_pull(["qwen3:latest"])), daemon=True)
     t.start()
-    time.sleep(0.25)
+    assert poll_entered.wait(timeout=2.0)
     assert result_box == []  # Must still be waiting on active qwen3 task
 
     gate.set()

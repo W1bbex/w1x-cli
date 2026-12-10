@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from w1x import config, models, prompts
+from w1x import config, key_input, models, prompt_prep, prompts
 
 
 @pytest.fixture(autouse=True)
@@ -29,4 +29,12 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     config.ACTIVE_FILE_ROOT = None
     models.LAST_LIST_ERROR = None
     models._CURRENT_PRELOAD = None
+    models._ACTIVE_PRELOADS.clear()
+    models._MODEL_PRELOAD_LOCKS.clear()
+    key_input._UNIX_RAW_DEPTH = 0
+    key_input._UNIX_SAVED_ATTRS = None
+    prompts._session = None
+    prompts._secondary_session = None
+    prompts._last_paste_burst_time = 0.0
     prompts.set_undo_persist_callback(None)
+    prompt_prep._TOOL_SCHEMA_TOKENS_CACHE.clear()
