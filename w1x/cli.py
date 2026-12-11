@@ -230,10 +230,13 @@ def run_cli_oneshot(
     ]
     try:
         _wait_fn(target_model)
-        _, _, interrupted = _gen_fn(target_model, messages, think_mode=False)
+        response, _, interrupted = _gen_fn(target_model, messages, think_mode=False)
         if interrupted:
             console.print("\n[yellow]Прервано пользователем.[/yellow]")
             return 130
+        if not str(response or "").strip():
+            console.print("[red]Ошибка: модель не вернула ответ.[/red]")
+            return 1
         return 0
     except KeyboardInterrupt:
         console.print("\n[yellow]Прервано пользователем.[/yellow]")

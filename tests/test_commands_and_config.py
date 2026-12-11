@@ -669,3 +669,20 @@ def test_execute_chat_turn_retry_replaces_pair_only_after_success(tmp_path, monk
         {"role": "user", "content": "вопрос 1"},
         {"role": "assistant", "content": "ответ 2"},
     ]
+
+
+def test_run_cli_oneshot_returns_nonzero_on_empty_generation(monkeypatch):
+    from w1x import cli
+
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
+
+    rc = cli.run_cli_oneshot(
+        ["привет"],
+        installed_models_fn=lambda: ["qwen3.5:4b"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda *_a, **_kw: ("", None, False),
+    )
+
+    assert rc == 1
+    assert "модель не вернула ответ" in buf.getvalue()
