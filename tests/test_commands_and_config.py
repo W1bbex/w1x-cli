@@ -332,19 +332,32 @@ def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
     )
 
     w1x_app._execute_chat_turn("", retrying=True, state=state)
-    assert state.pop_cancelled_prompt() == "первый вопрос"
-    assert [m["role"] for m in state.messages] == ["system"]
-    assert state.last_response == ""
+    assert [m["role"] for m in state.messages] == ["system", "user", "assistant"]
+    assert state.messages[1]["content"] == "первый вопрос"
+    assert state.messages[2]["content"] == "первый ответ"
+    assert state.last_response == "первый ответ"
+
+    state_unanswered = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "отменённый вопрос"},
+        ],
+    )
+    w1x_app._execute_chat_turn("", retrying=True, state=state_unanswered)
+    assert state_unanswered.pop_cancelled_prompt() == "отменённый вопрос"
+    assert [m["role"] for m in state_unanswered.messages] == ["system"]
 
     monkeypatch.setattr(
         w1x_app,
         "generate_answer",
         lambda *a, **kw: ("новый ответ", None, False),
     )
-    w1x_app._execute_chat_turn("новый вопрос", retrying=False, state=state)
-    assert [m["role"] for m in state.messages] == ["system", "user", "assistant"]
-    assert state.messages[1]["content"] == "новый вопрос"
-    assert state.messages[2]["content"] == "новый ответ"
+    w1x_app._execute_chat_turn("новый вопрос", retrying=False, state=state_unanswered)
+    assert [m["role"] for m in state_unanswered.messages] == ["system", "user", "assistant"]
+    assert state_unanswered.messages[1]["content"] == "новый вопрос"
+    assert state_unanswered.messages[2]["content"] == "новый ответ"
 
 
 def test_session_state_pop_cancelled_prompt_syncs():
@@ -551,3 +564,108 @@ def test_run_cli_oneshot_config_and_unload_accept_extra_flags(monkeypatch):
 
     assert cli.run_cli_oneshot(["--config", "--unload"]) == 2
     assert cli.run_cli_oneshot(["--config", "hello"]) == 2
+
+
+def test_execute_chat_turn_retry_preserves_saved_pair_on_exception(tmp_path, monkeypatch):
+    from w1x import chat_store
+
+    chat_file = tmp_path / "current-chat.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+    initial_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "вопрос 1"},
+        {"role": "assistant", "content": "ответ 1"},
+    ]
+    assert chat_store.save_current_chat("sys", initial_messages) is True
+    saved_before = chat_file.read_text(encoding="utf-8")
+
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=list(initial_messages),
+        last_response="ответ 1",
+    )
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ollama down")),
+    )
+
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+
+    assert state.messages == initial_messages
+    assert state.last_response == "ответ 1"
+    assert chat_file.read_text(encoding="utf-8") == saved_before
+
+
+def test_execute_chat_turn_retry_preserves_saved_pair_on_empty_response(tmp_path, monkeypatch):
+    from w1x import chat_store
+
+    chat_file = tmp_path / "current-chat.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+    initial_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "вопрос 1"},
+        {"role": "assistant", "content": "ответ 1"},
+    ]
+    assert chat_store.save_current_chat("sys", initial_messages) is True
+
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=list(initial_messages),
+        last_response="ответ 1",
+    )
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(w1x_app, "generate_answer", lambda *_a, **_kw: ("", None, False))
+
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+
+    assert state.messages == initial_messages
+    assert state.last_response == "ответ 1"
+    loaded_msgs = json.loads(chat_file.read_text(encoding="utf-8"))["messages"]
+    assert loaded_msgs == initial_messages[1:]
+
+
+def test_execute_chat_turn_retry_replaces_pair_only_after_success(tmp_path, monkeypatch):
+    from w1x import chat_store
+
+    chat_file = tmp_path / "current-chat.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+    initial_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "вопрос 1"},
+        {"role": "assistant", "content": "ответ 1"},
+    ]
+    assert chat_store.save_current_chat("sys", initial_messages) is True
+
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=list(initial_messages),
+        last_response="ответ 1",
+    )
+    seen_prompt_msgs: list[list[dict]] = []
+
+    def fake_gen(_model, msgs, _think, **_kw):
+        seen_prompt_msgs.append([dict(m) for m in msgs])
+        return "ответ 2", None, False
+
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(w1x_app, "generate_answer", fake_gen)
+
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+
+    assert seen_prompt_msgs == [[{"role": "system", "content": "sys"}, {"role": "user", "content": "вопрос 1"}]]
+    assert state.messages == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "вопрос 1"},
+        {"role": "assistant", "content": "ответ 2"},
+    ]
+    assert state.last_response == "ответ 2"
+    loaded_msgs = json.loads(chat_file.read_text(encoding="utf-8"))["messages"]
+    assert loaded_msgs == [
+        {"role": "user", "content": "вопрос 1"},
+        {"role": "assistant", "content": "ответ 2"},
+    ]

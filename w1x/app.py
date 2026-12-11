@@ -70,6 +70,7 @@ from .tools.antigravity import (
     run_agy_for_user,
     should_auto_escalate,
 )
+from .types import ChatMessage
 
 __all__ = [
     "GLOBAL_PULL_MANAGER",
@@ -199,29 +200,50 @@ def _execute_chat_turn(
 ) -> None:
     """Выполнить ход диалога с Ollama и сохранить результат."""
     messages = state.messages
+    had_saved_reply = False
+    used_cancelled_prompt = False
+    request_messages: list[ChatMessage]
     if retrying:
         effective_allow_antigravity = state.allow_antigravity_for_last_turn
-        if messages and messages[-1]["role"] == "assistant":
-            messages.pop()
-        if not messages or messages[-1]["role"] != "user":
+        if len(messages) >= 2 and messages[-1]["role"] == "assistant" and messages[-2]["role"] == "user":
+            request_messages = list(messages[:-1])
+            retry_user_prompt = request_messages[-1]["content"]
+            had_saved_reply = True
+        elif messages and messages[-1]["role"] == "user":
+            request_messages = list(messages)
+            retry_user_prompt = request_messages[-1]["content"]
+        else:
             saved_cancelled = state.pop_cancelled_prompt()
-            if saved_cancelled:
-                state.append_user_message(saved_cancelled)
-            else:
+            if not saved_cancelled:
                 console.print("[dim]Нет вопроса для повторного ответа.[/dim]")
                 return
-        retry_user_prompt = messages[-1]["content"]
+            request_messages = [*messages, {"role": "user", "content": saved_cancelled}]
+            retry_user_prompt = saved_cancelled
+            used_cancelled_prompt = True
     else:
         effective_allow_antigravity = allow_antigravity
         state.allow_antigravity_for_last_turn = allow_antigravity
         retry_user_prompt = prompt
         state.append_user_message(prompt)
+        request_messages = messages
+
+    def _preserve_or_rollback(*, save_cancelled: bool) -> None:
+        if retrying and had_saved_reply:
+            return
+        if retrying and used_cancelled_prompt:
+            if save_cancelled:
+                state.set_cancelled_prompt(retry_user_prompt)
+            return
+        if save_cancelled:
+            state.set_cancelled_prompt(retry_user_prompt)
+        state.rollback_last_turn()
+        _persist_session_chat(state)
 
     try:
         wait_for_model_ready(state.model)
         response, response_stats, interrupted = generate_answer(
             state.model,
-            messages,
+            request_messages,
             state.think_mode,
             allow_antigravity=effective_allow_antigravity,
         )
@@ -229,19 +251,20 @@ def _execute_chat_turn(
         interrupted = True
         response, response_stats = "", None
     except Exception as error:
-        state.rollback_last_turn()
-        _persist_session_chat(state)
+        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
         console.print(
             f"\n[bold red]Ошибка Ollama:[/bold red] "
             f"{type(error).__name__}: {escape_markup(str(error))}"
         )
+        if retrying and had_saved_reply:
+            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
         return
 
     if interrupted:
-        state.set_cancelled_prompt(retry_user_prompt)
-        state.rollback_last_turn()
-        _persist_session_chat(state)
-        if retrying:
+        _preserve_or_rollback(save_cancelled=True)
+        if retrying and had_saved_reply:
+            console.print("[yellow]Генерация остановлена. Предыдущие вопрос и ответ сохранены.[/yellow]")
+        elif retrying:
             console.print("[yellow]Генерация остановлена. Исходный вопрос сохранён — можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]")
         else:
             console.print("[yellow]Генерация остановлена. Запрос удалён из памяти модели (будто не писали).[/yellow]")
@@ -249,10 +272,17 @@ def _execute_chat_turn(
         return
 
     if not response:
-        state.rollback_last_turn()
-        _persist_session_chat(state)
+        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
         console.print("[yellow]Модель не вернула текст.[/yellow]")
+        if retrying and had_saved_reply:
+            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
         return
+
+    if retrying:
+        if used_cancelled_prompt:
+            state.append_user_message(retry_user_prompt)
+        elif had_saved_reply and state.messages and state.messages[-1]["role"] == "assistant":
+            state.messages.pop()
 
     state.append_assistant_reply(response, response_stats)
     _persist_session_chat(state)
