@@ -1,85 +1,27 @@
 """Долговременная память фактов W1x."""
 import json
 import logging
-import os
 import re
 import secrets
 import threading
-import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from . import config
 from .types import ChatMessage, MemoryFact
 
 _MEMORY_LOCK = threading.Lock()
 logger = logging.getLogger("w1x")
-
-
-def _acquire_with_deadline(
-    try_lock: Callable[[], None],
-    lock_path: Path,
-    timeout_seconds: float,
-) -> None:
-    deadline = time.monotonic() + timeout_seconds
-    while True:
-        try:
-            try_lock()
-            return
-        except OSError as exc:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out locking {lock_path}") from exc
-            time.sleep(0.02)
+_acquire_with_deadline = config._acquire_with_deadline
 
 
 @contextmanager
 def _facts_file_lock(facts_path: Path | None, timeout_seconds: float = 5.0) -> Iterator[None]:
     """Взять межпроцессную блокировку на lock-файле рядом с memory-facts.json."""
-    if not isinstance(facts_path, Path):
+    with config.file_lock(facts_path, timeout_seconds, acquire_fn=_acquire_with_deadline):
         yield
-        return
-    lock_path = facts_path.with_name(f"{facts_path.name}.lock")
-    if lock_path.parent:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+b") as handle:
-        fd = handle.fileno()
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt_mod: Any = msvcrt
-
-            def _try_lock_nt() -> None:
-                handle.seek(0)
-                msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
-
-            _acquire_with_deadline(_try_lock_nt, lock_path, timeout_seconds)
-            try:
-                yield
-            finally:
-                try:
-                    handle.seek(0)
-                    msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
-
-            fcntl_mod: Any = fcntl
-            _acquire_with_deadline(
-                lambda: fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB),
-                lock_path,
-                timeout_seconds,
-            )
-            try:
-                yield
-            finally:
-                try:
-                    fcntl_mod.flock(fd, fcntl_mod.LOCK_UN)
-                except OSError:
-                    pass
 
 
 def _get_facts_path() -> Path | None:

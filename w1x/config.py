@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +165,75 @@ def update_user_config(
 def is_stats_enabled(cfg: Mapping[str, Any] | UserConfig) -> bool:
     """Проверить флаг статистики строго по булевому True."""
     return cfg.get("stats_enabled", False) is True
+
+
+def _acquire_with_deadline(
+    try_lock: Callable[[], None],
+    lock_path: Path,
+    timeout_seconds: float,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            try_lock()
+            return
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out locking {lock_path}") from exc
+            time.sleep(0.02)
+
+
+@contextmanager
+def file_lock(
+    target_path: Path | None,
+    timeout_seconds: float = 5.0,
+    *,
+    acquire_fn: Callable[[Callable[[], None], Path, float], None] | None = None,
+) -> Iterator[None]:
+    """Взять межпроцессную блокировку на lock-файле рядом с целевым файлом."""
+    if not isinstance(target_path, Path):
+        yield
+        return
+    lock_path = target_path.with_name(f"{target_path.name}.lock")
+    if lock_path.parent:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    acquirer = acquire_fn or _acquire_with_deadline
+    with open(lock_path, "a+b") as handle:
+        fd = handle.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt_mod: Any = msvcrt
+
+            def _try_lock_nt() -> None:
+                handle.seek(0)
+                msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
+
+            acquirer(_try_lock_nt, lock_path, timeout_seconds)
+            try:
+                yield
+            finally:
+                try:
+                    handle.seek(0)
+                    msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl_mod: Any = fcntl
+            acquirer(
+                lambda: fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB),
+                lock_path,
+                timeout_seconds,
+            )
+            try:
+                yield
+            finally:
+                try:
+                    fcntl_mod.flock(fd, fcntl_mod.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def get_keep_alive() -> str:
