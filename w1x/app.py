@@ -9,6 +9,7 @@ from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
+    consume_conflict_notice,
     load_current_chat_with_status,
     save_current_chat,
 )
@@ -115,7 +116,14 @@ def _persist_session_chat(state: SessionState) -> bool:
     """Сохранить текущий диалог на диск только если загрузка сессии прошла без ошибок."""
     if not state.chat_loaded_ok:
         return False
-    return save_current_chat(state.system_prompt, state.messages)
+    saved = save_current_chat(state.system_prompt, state.messages)
+    conflict_path = consume_conflict_notice()
+    if conflict_path is not None:
+        console.print(
+            "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
+            f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
+        )
+    return saved
 
 
 def _record_direct_reply(
@@ -264,8 +272,6 @@ def _run_interactive_chat(model: str) -> int:
     ACTIVE_SESSION_DATA["messages"] = messages
     ACTIVE_SESSION_DATA["system_prompt"] = system_prompt
     migrated_facts = migrate_explicit_memory(messages)
-    if chat_loaded_ok:
-        save_current_chat(system_prompt, messages)
 
     last_response = next(
         (

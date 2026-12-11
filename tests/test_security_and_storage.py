@@ -371,3 +371,55 @@ def test_chat_store_quarantines_corrupted_json(tmp_path, monkeypatch):
 
     corrupted_backups = list(tmp_path.glob("current-chat.corrupted.*.json"))
     assert len(corrupted_backups) == 1
+
+
+def test_save_current_chat_forks_to_session_file_on_concurrent_revision_conflict(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    chat_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "revision": "rev-initial",
+                "system_prompt": config.DEFAULT_SYSTEM_PROMPT,
+                "custom_system_prompt": False,
+                "messages": [{"role": "user", "content": "общая база"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    _, msgs_a, ok = chat_store.load_current_chat_with_status()
+    assert ok is True
+
+    # Simulate another running session updating current-chat.json with a newer revision
+    session_b_payload = {
+        "version": 1,
+        "revision": "rev-session-b",
+        "system_prompt": config.DEFAULT_SYSTEM_PROMPT,
+        "custom_system_prompt": False,
+        "messages": [
+            {"role": "user", "content": "общая база"},
+            {"role": "user", "content": "ход сессии B"},
+        ],
+    }
+    chat_file.write_text(json.dumps(session_b_payload, ensure_ascii=False), encoding="utf-8")
+
+    msgs_a.append({"role": "user", "content": "ход сессии A"})
+    assert chat_store.save_current_chat(config.DEFAULT_SYSTEM_PROMPT, msgs_a) is True
+
+    # Primary current-chat.json must still hold session B intact
+    primary_data = json.loads(chat_file.read_text(encoding="utf-8"))
+    assert primary_data["revision"] == "rev-session-b"
+    assert [m["content"] for m in primary_data["messages"]] == ["общая база", "ход сессии B"]
+
+    # Session A must have forked into a separate chat-session-*.json file and notified once
+    conflict_path = chat_store.consume_conflict_notice()
+    assert conflict_path is not None
+    assert conflict_path.exists()
+    assert conflict_path.parent == tmp_path
+    assert conflict_path.name.startswith("chat-session-")
+    assert chat_store.consume_conflict_notice() is None
+
+    forked_data = json.loads(conflict_path.read_text(encoding="utf-8"))
+    assert [m["content"] for m in forked_data["messages"]] == ["общая база", "ход сессии A"]

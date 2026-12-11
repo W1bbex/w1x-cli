@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from w1x import config, key_input, models, prompt_prep, prompts
+from w1x import chat_store, config, key_input, models, prompt_prep, prompts
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +27,7 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     config.ACTIVE_SESSION_DATA["messages"] = []
     config.ACTIVE_SESSION_DATA["system_prompt"] = ""
     config.ACTIVE_FILE_ROOT = None
+    chat_store.reset_session_tracking()
     models.LAST_LIST_ERROR = None
     models._CURRENT_PRELOAD = None
     models._ACTIVE_PRELOADS.clear()
