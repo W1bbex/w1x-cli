@@ -671,6 +671,29 @@ def test_execute_chat_turn_retry_replaces_pair_only_after_success(tmp_path, monk
     ]
 
 
+def test_main_enables_debug_logging_after_model_flag(monkeypatch):
+    import sys
+
+    debug_flags: list[bool] = []
+    seen_prompts: list[str] = []
+    monkeypatch.setattr(sys, "argv", ["w1x", "-m", "qwen3.5:4b", "--debug", "привет"])
+    monkeypatch.setattr(w1x_app, "setup_logging", lambda *, debug=False: debug_flags.append(debug))
+    monkeypatch.setattr(w1x_app, "configure_utf8_console", lambda: None)
+    monkeypatch.setattr(w1x_app, "register_console_ctrl_handler", lambda: None)
+    monkeypatch.setattr(w1x_app, "installed_models", lambda: ["qwen3.5:4b"])
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda _m, msgs, **_kw: (seen_prompts.append(msgs[-1]["content"]) or "ok", None, False),
+    )
+
+    w1x_app.main()
+
+    assert debug_flags == [True]
+    assert seen_prompts == ["привет"]
+
+
 def test_run_cli_oneshot_returns_nonzero_on_empty_generation(monkeypatch):
     from w1x import cli
 

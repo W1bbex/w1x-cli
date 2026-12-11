@@ -13,7 +13,7 @@ from .chat_store import (
     load_current_chat_with_status,
     save_current_chat,
 )
-from .cli import run_cli_oneshot
+from .cli import parse_cli_args, run_cli_oneshot
 from .clipboard import copy_to_clipboard
 from .commands import (
     dispatch_slash_command,
@@ -407,24 +407,19 @@ def main() -> None:
     """Точка входа CLI-приложения W1x."""
     config.ensure_data_dirs()
     raw_args = sys.argv[1:]
-    is_debug = False
-    cli_args: list[str] = []
-    seen_positional = False
-    for arg in raw_args:
-        if arg == "--debug" and not seen_positional:
-            is_debug = True
-            continue
-        if not arg.startswith("-") or arg == "--":
-            seen_positional = True
-        cli_args.append(arg)
-    setup_logging(debug=is_debug)
+    parsed = parse_cli_args(raw_args)
+    setup_logging(debug=parsed.debug)
 
     configure_utf8_console()
     register_console_ctrl_handler()
     set_undo_persist_callback(lambda sp, msgs: save_current_chat(sp, msgs))
 
-    if cli_args:
-        exit_code = run_cli_oneshot(cli_args, run_interactive_fn=_run_interactive_chat)
+    if parsed.action != "interactive":
+        exit_code = run_cli_oneshot(
+            raw_args,
+            run_interactive_fn=_run_interactive_chat,
+            parsed_args=parsed,
+        )
         if exit_code:
             raise SystemExit(exit_code)
         return
