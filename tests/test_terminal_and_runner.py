@@ -188,6 +188,7 @@ def test_is_multiline_paste_event_ignores_empty_queue(monkeypatch):
     assert prompts._is_multiline_paste_event(event) is False
 
 
+
 @pytest.mark.parametrize("exit_value, expected_code", [(None, 0), (7, 7), ("failure", 1)])
 def test_python_runner_forwards_stream_attributes_and_exit_codes(tmp_path, monkeypatch, exit_value, expected_code):
     """Execute the generated runner through pipes, without opening a terminal window."""
@@ -602,6 +603,191 @@ def test_key_input_handles_none_stdin(monkeypatch):
         pass
 
 
+def test_testpy_runner_does_not_reinvoke_run_after_main_or_indirect_call(tmp_path, monkeypatch):
+    real_run = subprocess.run
+
+    def run_without_window(arguments, **kwargs):
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        return real_run(
+            arguments,
+            input="q\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=10,
+        )
+
+    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+
+    count_file_1 = tmp_path / "run_calls.txt"
+    code_with_run_helper = f"""
+def run():
+    with open(r"{count_file_1}", "a") as f:
+        f.write("run\\n")
+
+def main():
+    run()
+
+main()
+"""
+    testpy.run_interactive_python_test(code_with_run_helper)
+    assert count_file_1.read_text(encoding="utf-8").strip().splitlines() == ["run"]
+
+    count_file_2 = tmp_path / "indirect_main.txt"
+    code_indirect = f"""
+def main():
+    with open(r"{count_file_2}", "a") as f:
+        f.write("main\\n")
+
+def boot():
+    main()
+
+boot()
+"""
+    testpy.run_interactive_python_test(code_indirect)
+    assert count_file_2.read_text(encoding="utf-8").strip().splitlines() == ["main"]
+
+
+def test_testpy_keeps_latest_run_in_snippet_and_updates_log_on_restart(tmp_path, monkeypatch):
+    from w1x import commands
+
+    long_old_run = "--- Запуск #1 (код 1) ---\n" + ("старая ошибка\n" * 600)
+    latest_run = "--- Запуск #2 (код 0) ---\nИТОГ_ВТОРОГО_ЗАПУСКА"
+    full_log = f"{long_old_run}\n\n{latest_run}"
+
+    monkeypatch.setattr("w1x.app.run_interactive_python_test", lambda _code: (0, full_log))
+    msgs = [{"role": "assistant", "content": "```python\nprint(1)\n```"}]
+    commands.handle_testpy_cmd("", msgs, "sys", "", can_persist=False)
+    report_content = msgs[-2]["content"]
+    assert "ИТОГ_ВТОРОГО_ЗАПУСКА" in report_content
+
+    # Subprocess check: restarting Run #2 records Run #2 marker in session_log.txt immediately
+    session_dir = tmp_path / "restart_session"
+    session_dir.mkdir()
+    runner_file = session_dir / "_runner.py"
+    runner_file.write_text(
+        testpy.Path(testpy.__file__).with_name("_testpy_runner.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (session_dir / "user_script.py").write_text(
+        "print('hello')\n", encoding="utf-8"
+    )
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    # Enter triggers Run #2, then Ctrl+C/EOF triggers exit on Run #2 prompt or during run
+    subprocess.run(
+        [sys.executable, str(runner_file)],
+        input="\nq\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    final_log = (session_dir / "session_log.txt").read_text(encoding="utf-8")
+    assert "Запуск #1" in final_log and "Запуск #2" in final_log
+    assert (session_dir / "exit_code.txt").read_text(encoding="utf-8").strip() == "0"
+
+
+def test_extract_latest_python_code_stops_on_broken_latest_block(monkeypatch):
+    from w1x import commands
+
+    messages = [
+        {"role": "assistant", "content": "Старый код:\n```python\nprint('old working code')\n```"},
+        {"role": "assistant", "content": "Сломанный блок:\n```python\ndef broken(:\n    pass\n```"},
+    ]
+
+    code, syntax_err = testpy.inspect_latest_python_code(messages)
+    assert code == ""
+    assert syntax_err is not None
+    assert testpy.extract_latest_python_code(messages) == ""
+
+    called = False
+    monkeypatch.setattr(
+        "w1x.app.run_interactive_python_test",
+        lambda _c: (_ for _ in ()).throw(AssertionError("Must not execute stale code")),
+    )
+    res = commands.handle_testpy_cmd("", list(messages), "sys", "prev", can_persist=False)
+    assert res == "prev"
+    assert called is False
+
+
+def test_ctrl_x_cuts_real_prompt_toolkit_selection_and_preserves_on_error(monkeypatch):
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.selection import SelectionType
+
+    buf = Buffer(document=Document("ABCDEF", cursor_position=1))
+    buf.start_selection(SelectionType.CHARACTERS)
+    buf.cursor_position = 4  # selects "BCD"
+
+    bells: list[bool] = []
+    copied: list[str] = []
+    event = SimpleNamespace(
+        app=SimpleNamespace(
+            current_buffer=buf,
+            output=SimpleNamespace(bell=lambda: bells.append(True)),
+        )
+    )
+
+    # 1. Clipboard failure must preserve both text and selection
+    monkeypatch.setattr(
+        prompts,
+        "copy_to_clipboard",
+        lambda _text: (_ for _ in ()).throw(RuntimeError("clipboard unavailable")),
+    )
+    prompts.cut_selection_to_clipboard(event)
+    assert buf.text == "ABCDEF"
+    assert buf.selection_state is not None
+    assert bells == [True]
+
+    # 2. Clipboard success must actually cut "BCD" leaving "AEF"
+    monkeypatch.setattr(prompts, "copy_to_clipboard", lambda text: copied.append(text))
+    prompts.cut_selection_to_clipboard(event)
+    assert copied == ["BCD"]
+    assert buf.text == "AEF"
+    assert buf.selection_state is None
+
+
+def test_testpy_prefers_python_fence_supports_unfenced_assign_and_masks_input(tmp_path, monkeypatch):
+    msg_multi_fences = [
+        {
+            "role": "assistant",
+            "content": "Код:\n```python\nprint(42)\n```\nОжидаемый вывод:\n```\n42\n```",
+        }
+    ]
+    assert testpy.extract_latest_python_code(msg_multi_fences) == "print(42)"
+
+    unfenced_assign = [{"role": "assistant", "content": "x = 2\nprint(x)"}]
+    assert testpy.extract_latest_python_code(unfenced_assign) == "x = 2\nprint(x)"
+
+    session_dir = tmp_path / "secret_input_session"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    real_run = subprocess.run
+
+    def run_secret(arguments, **_):
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        return real_run(
+            arguments,
+            input="SUPER_SECRET_INPUT_123\nq\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=10,
+        )
+
+    monkeypatch.setattr(testpy.subprocess, "run", run_secret)
+    rc, log = testpy.run_interactive_python_test("val = input('Token: ')\nprint('Done')")
+    assert rc == 0
+    assert "SUPER_SECRET_INPUT_123" not in log
+    assert "<ввод пользователя>" in log
+
+
 def test_enter_cbreak_clears_ixon_flow_control():
     from w1x import key_input
 
@@ -662,39 +848,3 @@ def test_poll_key_unix_handles_slow_arrow_escape_sequence(monkeypatch):
     assert key_input._poll_key_unix() == "DOWN"
     assert len(seen_timeouts) >= 2
     assert all(t >= 0.09 for t in seen_timeouts[1:])
-
-
-def test_ctrl_x_cuts_real_prompt_toolkit_selection_and_preserves_on_error(monkeypatch):
-    from prompt_toolkit.buffer import Buffer
-    from prompt_toolkit.selection import SelectionType
-
-    buf = Buffer(document=Document("ABCDEF", cursor_position=1))
-    buf.start_selection(SelectionType.CHARACTERS)
-    buf.cursor_position = 4  # selects "BCD"
-
-    bells: list[bool] = []
-    copied: list[str] = []
-    event = SimpleNamespace(
-        app=SimpleNamespace(
-            current_buffer=buf,
-            output=SimpleNamespace(bell=lambda: bells.append(True)),
-        )
-    )
-
-    # 1. Clipboard failure must preserve both text and selection
-    monkeypatch.setattr(
-        prompts,
-        "copy_to_clipboard",
-        lambda _text: (_ for _ in ()).throw(RuntimeError("clipboard unavailable")),
-    )
-    prompts.cut_selection_to_clipboard(event)
-    assert buf.text == "ABCDEF"
-    assert buf.selection_state is not None
-    assert bells == [True]
-
-    # 2. Clipboard success must actually cut "BCD" leaving "AEF"
-    monkeypatch.setattr(prompts, "copy_to_clipboard", lambda text: copied.append(text))
-    prompts.cut_selection_to_clipboard(event)
-    assert copied == ["BCD"]
-    assert buf.text == "AEF"
-    assert buf.selection_state is None

@@ -9,17 +9,42 @@ from typing import Any
 
 
 def has_explicit_top_call(tree: Any, target_name: str) -> bool:
-    """Проверить наличие явного вызова функции на уровне модуля."""
+    """Проверить наличие прямого или косвенного вызова функции на уровне модуля."""
     if tree is None:
         return False
+    top_calls: set[str] = set()
+    func_callees: dict[str, set[str]] = {}
     for node in getattr(tree, "body", []):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            callees = {
+                sub.func.id
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+            }
+            func_callees.setdefault(node.name, set()).update(callees)
+            continue
+        if isinstance(node, ast.ClassDef):
             continue
         for subnode in ast.walk(node):
             if isinstance(subnode, ast.Call):
                 fn = subnode.func
-                if isinstance(fn, ast.Name) and fn.id == target_name:
-                    return True
+                if isinstance(fn, ast.Name):
+                    top_calls.add(fn.id)
+
+    if target_name in top_calls:
+        return True
+
+    visited: set[str] = set()
+    stack = list(top_calls)
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        callees = func_callees.get(current, set())
+        if target_name in callees:
+            return True
+        stack.extend(callees - visited)
     return False
 
 
@@ -99,6 +124,15 @@ def main() -> None:
         try:
             if os.path.exists(exit_code_path):
                 os.remove(exit_code_path)
+            if all_sessions_log:
+                pending_log = "\n\n".join(
+                    [
+                        *all_sessions_log,
+                        f"--- Запуск #{run_count} (выполняется / прерван) ---",
+                    ]
+                )
+                with open(log_file_path, "w", encoding="utf-8", errors="replace") as f:
+                    f.write(pending_log)
         except Exception:
             pass
         if run_count == 1 and os.name == "nt":
@@ -127,7 +161,7 @@ def main() -> None:
                 val = orig_input("")
             else:
                 val = orig_input()
-            _log.append(str(val) + "\n")
+            _log.append("<ввод пользователя>\n")
             return val
 
         builtins.input = logged_input
@@ -163,7 +197,7 @@ def main() -> None:
                 ]
                 for ep in entry_points:
                     if has_explicit_top_call(parsed_tree, ep):
-                        continue
+                        break
                     fn = global_scope.get(ep)
                     if callable(fn) and not inspect.iscoroutinefunction(fn):
                         try:

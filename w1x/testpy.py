@@ -50,22 +50,42 @@ def is_valid_python(code_str: str) -> bool:
         return False
 
 
-def extract_latest_python_code(messages: Sequence[ChatMessage]) -> str:
-    """Извлечь последний реальный блок Python-кода из ответов ассистента."""
+def inspect_latest_python_code(messages: Sequence[ChatMessage]) -> tuple[str, str | None]:
+    """Найти последний Python-блок из ответов ассистента или вернуть причину SyntaxError."""
     for message in reversed(messages):
         if message.get("role") != "assistant":
             continue
         content = str(message.get("content") or "")
 
-        # 1. Ищем блоки в тройных кавычках ``` ... ``` (только Python или без тега)
+        # 1. Ищем блоки в тройных кавычках ``` ... ``` (приоритет явным Python-блокам перед безымянными)
         blocks = list(re.finditer(r"```([a-zA-Z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```", content))
+        explicit_py_blocks: list[str] = []
+        plain_blocks: list[str] = []
         for match in reversed(blocks):
             lang = match.group(1).strip().lower()
             if lang and lang not in {"python", "py", "python3"}:
                 continue
             candidate = match.group(2).strip()
+            if lang in {"python", "py", "python3"}:
+                explicit_py_blocks.append(candidate)
+            else:
+                plain_blocks.append(candidate)
+
+        for candidate in explicit_py_blocks:
             if is_valid_python(candidate):
-                return candidate
+                return candidate, None
+            if candidate:
+                try:
+                    ast.parse(candidate)
+                except (SyntaxError, ValueError) as err:
+                    lineno = getattr(err, "lineno", None)
+                    msg = getattr(err, "msg", None) or str(err)
+                    detail = f"строка {lineno}: {msg}" if lineno else msg
+                    return "", detail
+
+        for candidate in plain_blocks:
+            if is_valid_python(candidate):
+                return candidate, None
 
         # 2. Если тройных кавычек нет, ищем непрерывный блок кода по ключевым словам вне fenced-блоков
         unfenced_content = re.sub(r"```[\s\S]*?```", "", content)
@@ -74,7 +94,7 @@ def extract_latest_python_code(messages: Sequence[ChatMessage]) -> str:
         current_chunk: list[str] = []
         for line in lines:
             if re.match(
-                r"^\s*(?:def\s|import\s|from\s|class\s|if\s|for\s|while\s|try:|#|print\(|input\()",
+                r"^\s*(?:def\s|import\s|from\s|class\s|if\s|for\s|while\s|try:|#|print\(|input\(|[a-zA-Z_]\w*\s*=\s*\S)",
                 line,
             ) or (
                 current_chunk
@@ -99,9 +119,15 @@ def extract_latest_python_code(messages: Sequence[ChatMessage]) -> str:
                 code_candidates.append(chunk_text)
 
         if code_candidates:
-            return max(code_candidates, key=len)
+            return max(code_candidates, key=len), None
 
-    return ""
+    return "", None
+
+
+def extract_latest_python_code(messages: Sequence[ChatMessage]) -> str:
+    """Извлечь последний реальный блок Python-кода из ответов ассистента."""
+    code, _ = inspect_latest_python_code(messages)
+    return code
 
 
 def run_interactive_python_test(code: str) -> tuple[int, str]:
