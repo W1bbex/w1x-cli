@@ -189,7 +189,6 @@ def test_wait_for_download_queue_uses_locked_snapshots(monkeypatch):
     assert called is True
 
 
-
 def test_worker_exits_and_clears_reference_on_empty_queue():
     """Verify worker terminates safely when queue is empty."""
     mgr = AsyncPullManager()
@@ -576,3 +575,120 @@ def test_reset_all_models_waits_for_superseded_preload_tasks(monkeypatch):
 def test_model_name_accepts_dict_with_model_key():
     assert models.model_name({"model": "qwen3.5:4b"}) == "qwen3.5:4b"
     assert models.model_name({"name": "llama3.2:3b"}) == "llama3.2:3b"
+
+
+def test_refresh_installed_non_force_prunes_externally_removed_model(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    removed = pull_manager.DownloadTask("stale-model:latest")
+    removed.status = "completed"
+    mgr.tasks["stale-model:latest"] = removed
+    mgr._installed_cache = {"stale-model:latest"}
+
+    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **kwargs: ([], None))
+    monkeypatch.setattr(models, "installed_models", lambda **kwargs: [])
+    monkeypatch.setattr(models, "LAST_LIST_ERROR", None)
+
+    installed = mgr.refresh_installed(force=False)
+    assert installed == set()
+    assert mgr.get_installed() == set()
+    assert "stale-model:latest" not in mgr.tasks
+
+
+def test_model_tag_resolution_matches_latest_alias_across_cli_and_models(monkeypatch):
+    from w1x import cli
+
+    assert models.resolve_installed_model("llama3", ["llama3:latest"]) == "llama3:latest"
+    monkeypatch.setattr(models, "running_models", lambda: [])
+    monkeypatch.setattr(models, "load_user_config", lambda: {"default_model": "llama3"})
+    assert models.get_last_model(["qwen:4b", "llama3:latest"]) == "llama3:latest"
+
+    used_models: list[str] = []
+    rc = cli.run_cli_oneshot(
+        ["-m", "llama3", "привет"],
+        installed_models_fn=lambda: ["llama3:latest"],
+        wait_for_model_ready_fn=lambda m: used_models.append(m),
+        generate_answer_fn=lambda m, _msgs, **_kw: (used_models.append(m) or "ok", None, False),
+    )
+    assert rc == 0
+    assert used_models == ["llama3:latest", "llama3:latest"]
+
+
+def test_cancel_own_preload_marks_cancelled_and_prunes_completed(monkeypatch):
+    import threading
+
+    from w1x import models
+
+    gate = threading.Event()
+    unload_calls: list[str] = []
+    monkeypatch.setattr(models, "unload_all_models", lambda: unload_calls.append("called") or [])
+    monkeypatch.setattr(models, "_CURRENT_PRELOAD", None)
+    monkeypatch.setattr(models, "_ACTIVE_PRELOADS", [])
+
+    def fake_preload_generate(**_kwargs):
+        gate.wait(timeout=2.0)
+
+    monkeypatch.setattr(models, "generate", fake_preload_generate)
+    models.start_background_preload("demo:4b")
+    task = models._CURRENT_PRELOAD
+    assert task is not None
+
+    def release_later():
+        time.sleep(0.05)
+        gate.set()
+
+    releaser = threading.Thread(target=release_later, daemon=True)
+    releaser.start()
+    models.cancel_own_preload(wait_timeout=1.5)
+    assert task.cancelled is True
+    assert task.event.is_set() is True
+    assert unload_calls == []
+
+    # После завершения и повторного вызова завершённая задача очищается из _ACTIVE_PRELOADS.
+    models.cancel_own_preload()
+    assert models._ACTIVE_PRELOADS == []
+
+
+def test_reset_all_models_respects_wait_timeout_on_hung_ps(monkeypatch):
+    import threading
+
+    from w1x import models
+
+    hung = threading.Event()
+    monkeypatch.setattr(models, "_CURRENT_PRELOAD", None)
+    monkeypatch.setattr(models, "_ACTIVE_PRELOADS", [])
+    monkeypatch.setattr(models, "unload_all_models", lambda: hung.wait(timeout=2.0) or [])
+    monkeypatch.setattr(models, "unload_all_models_with_status", lambda: hung.wait(timeout=2.0) or ([], None))
+    try:
+        t0 = time.monotonic()
+        res = models.reset_all_models(wait_timeout=0.15)
+        elapsed = time.monotonic() - t0
+        assert res == []
+        assert elapsed < 0.8
+    finally:
+        hung.set()
+
+
+def test_vram_models_ignores_cpu_only_offload(monkeypatch):
+    from types import SimpleNamespace
+
+    from w1x import models
+
+    monkeypatch.setattr(
+        models,
+        "ps",
+        lambda: SimpleNamespace(
+            models=[
+                {"model": "gpu:4b", "size_vram": 4096},
+                {"model": "cpu:4b", "size_vram": 0},
+            ]
+        ),
+    )
+    assert models.vram_models() == {"gpu:4b"}
+
+
+def test_get_last_model_does_not_substitute_other_size_in_same_family(monkeypatch):
+    from w1x import models
+
+    monkeypatch.setattr(models, "running_models", lambda: ["toy:1b"])
+    monkeypatch.setattr(models, "load_user_config", lambda: {})
+    assert models.get_last_model(["other:4b", "toy:70b"]) == "other:4b"

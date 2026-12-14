@@ -6,8 +6,6 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from ollama import generate, ps
-from ollama import list as ollama_list
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
@@ -17,12 +15,34 @@ from .config import (
     load_user_config,
     load_user_config_with_status,
     save_user_config,
+    update_user_config,
 )
 from .terminal import console, run_with_spinner
 
 LAST_LIST_ERROR: Exception | None = None
 _LIST_LOCK = threading.Lock()
 _CONSOLE_CTRL_HANDLER_REF: Any = None
+
+
+def generate(*args: Any, **kwargs: Any) -> Any:
+    """Ленивый вызов ollama.generate без сетевой инициализации при импорте модуля."""
+    from ollama import generate as _ollama_generate
+
+    return _ollama_generate(*args, **kwargs)
+
+
+def ps(*args: Any, **kwargs: Any) -> Any:
+    """Ленивый вызов ollama.ps без сетевой инициализации при импорте модуля."""
+    from ollama import ps as _ollama_ps
+
+    return _ollama_ps(*args, **kwargs)
+
+
+def ollama_list(*args: Any, **kwargs: Any) -> Any:
+    """Ленивый вызов ollama.list без сетевой инициализации при импорте модуля."""
+    from ollama import list as _ollama_list
+
+    return _ollama_list(*args, **kwargs)
 
 
 def model_name(item: Any) -> str | None:
@@ -92,21 +112,37 @@ def get_installed_models_with_status(
     return names, err
 
 
-def running_models_with_status() -> tuple[list[str], Exception | None]:
-    """Вернуть список моделей в VRAM и ошибку запроса, если Ollama недоступна."""
+def running_models_with_status(*, gpu_only: bool = False) -> tuple[list[str], Exception | None]:
+    """Вернуть список моделей в памяти (или только в VRAM при gpu_only=True) и ошибку."""
     try:
-        return [
-            name
-            for item in ps().models
-            if (name := model_name(item))
-        ], None
+        names: list[str] = []
+        for item in ps().models:
+            name = model_name(item)
+            if not name:
+                continue
+            if gpu_only:
+                size_vram = (
+                    item.get("size_vram")
+                    if isinstance(item, dict)
+                    else getattr(item, "size_vram", None)
+                )
+                if size_vram is not None and int(size_vram) <= 0:
+                    continue
+            names.append(name)
+        return names, None
     except Exception as error:
         logging.getLogger("w1x").warning("Failed to query running models: %s", error)
         return [], error
 
 
+def vram_models() -> set[str]:
+    """Вернуть множество моделей, фактически занимающих VRAM (size_vram > 0)."""
+    names, _ = running_models_with_status(gpu_only=True)
+    return set(names)
+
+
 def running_models() -> list[str]:
-    """Вернуть список моделей, загруженных сейчас в память VRAM."""
+    """Вернуть список моделей, загруженных сейчас в память Ollama."""
     names, _ = running_models_with_status()
     return names
 
@@ -167,19 +203,21 @@ def register_console_ctrl_handler() -> None:
         pass
 
 
-def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -> list[str]:
-    """Выгрузить модели из памяти и при необходимости вывести результат пользователю."""
+def cancel_own_preload(*, wait_timeout: float = 0.0) -> None:
+    """Отменить только собственный фоновый прогрев без выгрузки чужих моделей."""
     global _CURRENT_PRELOAD
     cancelled_tasks: list[PreloadTask] = []
     with _PRELOAD_LOCK:
         if _CURRENT_PRELOAD is not None:
             _CURRENT_PRELOAD.cancelled = True
-            if _CURRENT_PRELOAD not in _ACTIVE_PRELOADS:
+            if not _CURRENT_PRELOAD.event.is_set() and _CURRENT_PRELOAD not in _ACTIVE_PRELOADS:
                 _ACTIVE_PRELOADS.append(_CURRENT_PRELOAD)
             _CURRENT_PRELOAD = None
         for pending in list(_ACTIVE_PRELOADS):
-            pending.cancelled = True
-            cancelled_tasks.append(pending)
+            if not pending.event.is_set():
+                pending.cancelled = True
+                cancelled_tasks.append(pending)
+        _ACTIVE_PRELOADS[:] = [t for t in _ACTIVE_PRELOADS if not t.event.is_set()]
     if wait_timeout > 0 and cancelled_tasks:
         deadline = time.monotonic() + wait_timeout
         for pending in cancelled_tasks:
@@ -187,10 +225,62 @@ def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -
             if remaining <= 0:
                 break
             pending.event.wait(timeout=remaining)
-    if unload_all_models is _DEFAULT_UNLOAD_ALL_MODELS:
-        unloaded, error = unload_all_models_with_status()
+
+
+def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -> list[str]:
+    """Выгрузить модели из памяти с общим дедлайном и отменить собственный прогрев."""
+    global _CURRENT_PRELOAD
+    deadline = time.monotonic() + wait_timeout if wait_timeout > 0 else None
+    cancelled_tasks: list[PreloadTask] = []
+    with _PRELOAD_LOCK:
+        if _CURRENT_PRELOAD is not None:
+            _CURRENT_PRELOAD.cancelled = True
+            if not _CURRENT_PRELOAD.event.is_set() and _CURRENT_PRELOAD not in _ACTIVE_PRELOADS:
+                _ACTIVE_PRELOADS.append(_CURRENT_PRELOAD)
+            _CURRENT_PRELOAD = None
+        for pending in list(_ACTIVE_PRELOADS):
+            if not pending.event.is_set():
+                pending.cancelled = True
+                cancelled_tasks.append(pending)
+        _ACTIVE_PRELOADS[:] = [t for t in _ACTIVE_PRELOADS if not t.event.is_set()]
+    if deadline is not None and cancelled_tasks:
+        for pending in cancelled_tasks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pending.event.wait(timeout=remaining)
+
+    def _run_unload() -> tuple[list[str], Exception | None]:
+        if unload_all_models is _DEFAULT_UNLOAD_ALL_MODELS:
+            return unload_all_models_with_status()
+        return unload_all_models(), None
+
+    unloaded: list[str]
+    error: Exception | None
+    if deadline is not None:
+        remaining_io = max(0.05, deadline - time.monotonic())
+        result_box: list[tuple[list[str], Exception | None]] = []
+        done_ev = threading.Event()
+
+        def _unload_worker() -> None:
+            try:
+                result_box.append(_run_unload())
+            except Exception as exc:
+                result_box.append(([], exc))
+            finally:
+                done_ev.set()
+
+        t = threading.Thread(target=_unload_worker, daemon=True)
+        t.start()
+        if done_ev.wait(timeout=remaining_io) and result_box:
+            unloaded, error = result_box[0]
+        else:
+            unloaded, error = [], TimeoutError(
+                f"Выгрузка моделей превысила общий лимит времени ({wait_timeout:.1f} с)"
+            )
     else:
-        unloaded, error = unload_all_models(), None
+        unloaded, error = _run_unload()
+
     if show_message:
         if unloaded:
             safe_names = ", ".join(escape_markup(name) for name in unloaded)
@@ -341,6 +431,22 @@ def _normalize_model_tag(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 
 
+def resolve_installed_model(target: str | None, models: Sequence[str]) -> str | None:
+    """Найти модель в списке установленных с учётом тега `:latest`."""
+    if not isinstance(target, str):
+        return None
+    clean = target.strip()
+    if not clean:
+        return None
+    if clean in models:
+        return clean
+    norm_target = _normalize_model_tag(clean)
+    for model in models:
+        if _normalize_model_tag(model) == norm_target:
+            return model
+    return None
+
+
 def get_last_model(models: Sequence[str]) -> str | None:
     """Получить уже загруженную в VRAM модель, либо модель из настроек."""
     if not models:
@@ -358,18 +464,14 @@ def get_last_model(models: Sequence[str]) -> str | None:
                 for m in models:
                     if _normalize_model_tag(m) == act_norm:
                         return m
-            for act in active:
-                base = act.split(":")[0]
-                for m in models:
-                    if m.split(":")[0] == base:
-                        return m
     except Exception:
         pass
 
     cfg = load_user_config()
     saved = cfg.get("default_model")
-    if isinstance(saved, str) and saved in models:
-        return saved
+    resolved_saved = resolve_installed_model(saved if isinstance(saved, str) else None, models)
+    if resolved_saved is not None:
+        return resolved_saved
 
     for pref in ("qwen3.5:4b", "qwen2.5:7b", "qwen2.5:3b", "llama3.2:3b"):
         for m in models:
@@ -380,10 +482,8 @@ def get_last_model(models: Sequence[str]) -> str | None:
 
 def save_last_model(name: str) -> bool:
     """Сохранить выбранную модель в пользовательский конфиг."""
-    loaded, ok = load_user_config_with_status()
-    if not ok:
-        logging.getLogger("w1x").warning("Skipping save_last_model because existing config.json could not be read")
-        return False
-    cfg = dict(loaded)
-    cfg["default_model"] = name
-    return save_user_config(cfg)
+    return update_user_config(
+        {"default_model": name},
+        load_fn=load_user_config_with_status,
+        save_fn=save_user_config,
+    )

@@ -111,6 +111,7 @@ def test_trim_messages_for_model_enforces_combined_budget_on_last_pair(monkeypat
 
 
 def test_cli_pull_and_unload_respect_offline_ollama(monkeypatch):
+    monkeypatch.setattr(models, "ollama_list", lambda: (_ for _ in ()).throw(ConnectionRefusedError("offline")))
     monkeypatch.setattr(models, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
     wizard_called = False
 
