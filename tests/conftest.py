@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from w1x import chat_store, config, key_input, models, prompt_prep, prompts
@@ -10,6 +11,10 @@ from w1x import chat_store, config, key_input, models, prompt_prep, prompts
 @pytest.fixture(autouse=True)
 def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Гарантирует, что тесты никогда не читают и не модифицируют файлы в ~/.w1x."""
+    def _block_real_http(self, request, *args, **kwargs):
+        raise ConnectionRefusedError(f"Blocked real HTTP request in tests: {request.url}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _block_real_http)
     test_data_dir = tmp_path / "w1x_test_data"
     test_chat_dir = test_data_dir / "chats"
     test_data_dir.mkdir(parents=True, exist_ok=True)
