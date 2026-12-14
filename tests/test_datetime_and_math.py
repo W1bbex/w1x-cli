@@ -44,6 +44,7 @@ def test_calculate_expression_integer_and_power():
     assert calculate_expression("10 % 3") == "1"
 
 
+
 def test_datetime_normalizes_string_and_none_offsets():
     """Fractional strings follow the integer offset contract; None becomes zero."""
     res_str = calculate_datetime(
@@ -157,3 +158,27 @@ def test_math_tool_leading_dot_fraction_precision_and_partial_rejection():
     assert w1x_math.parse_math_request("√(4)+2") is None
     assert w1x_math.parse_math_request("2^3+1") is None
     assert w1x_math.parse_math_request("2+2; 3+3") is None
+
+
+def test_datetime_fractional_hours_mixed_sign_weeks_and_dst(monkeypatch):
+    req_frac = parse_datetime_request("через 1,5 часа")
+    assert req_frac == {"days": 0, "hours": 1, "minutes": 30, "seconds": 0}
+
+    req_sign = parse_datetime_request("Добавь 1 час 30 минут и вычти 15 минут")
+    assert req_sign is not None
+    assert req_sign["hours"] == 1
+    assert req_sign["minutes"] == 15
+
+    req_weeks = parse_datetime_request("через 2 недели 1 день")
+    assert req_weeks is not None and req_weeks["days"] == 15
+    assert parse_datetime_request("через 1 месяц и 2 дня") is None
+    assert parse_datetime_request("через 1 день? а через 2 дня?") is None
+
+    invalid_time = parse_datetime_request("1 января 2025 25:00 +1ч", require_pure=False)
+    assert isinstance(invalid_time, dict) and "error" in invalid_time
+
+    monkeypatch.setenv("TZ", "Europe/Helsinki")
+    summer_res = json.loads(calculate_datetime(base_datetime="2026-07-01T12:00:00", hours=1))
+    assert "+03:00" in summer_res["result"]
+    dst_res = json.loads(calculate_datetime(base_datetime="2026-03-29T02:30:00", hours=1))
+    assert dst_res["result"].startswith("2026-03-29T04:30:00+03:00")

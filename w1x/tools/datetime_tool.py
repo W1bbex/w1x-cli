@@ -1,8 +1,10 @@
 """Инструмент и парсер запросов даты и времени."""
 import json
+import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 WEEKDAYS_RU = [
     "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
@@ -58,6 +60,17 @@ def _format_offset(
     return " ".join(parts) or "0 секунд"
 
 
+def _resolve_target_tz(naive_dt: datetime) -> tzinfo | None:
+    """Определить часовой пояс с учётом DST для целевой даты (ZoneInfo из TZ или локальная ОС)."""
+    tz_name = os.environ.get("TZ", "").strip()
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            pass
+    return naive_dt.astimezone().tzinfo
+
+
 def calculate_datetime(
     days: int = 0,
     hours: int = 0,
@@ -98,7 +111,20 @@ def calculate_datetime(
             ensure_ascii=False,
         )
 
-    system_now = datetime.now().astimezone().replace(microsecond=0)
+    tz_name = os.environ.get("TZ", "").strip()
+    env_zone: tzinfo | None = None
+    if tz_name:
+        try:
+            env_zone = ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            env_zone = None
+
+    system_now = (
+        datetime.now(env_zone).replace(microsecond=0)
+        if env_zone is not None
+        else datetime.now().astimezone().replace(microsecond=0)
+    )
+    use_dynamic_local_tz = False
     if base_datetime:
         try:
             raw_iso = str(base_datetime).strip()
@@ -106,11 +132,17 @@ def calculate_datetime(
                 raw_iso = raw_iso[:-1] + "+00:00"
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_iso):
                 parsed_date = date.fromisoformat(raw_iso)
-                now = datetime(parsed_date.year, parsed_date.month, parsed_date.day)
+                naive_base = datetime(parsed_date.year, parsed_date.month, parsed_date.day)
+                use_dynamic_local_tz = True
+                now = naive_base.replace(tzinfo=_resolve_target_tz(naive_base))
             else:
-                now = datetime.fromisoformat(raw_iso)
-            if now.tzinfo is None:
-                now = now.replace(tzinfo=system_now.tzinfo)
+                parsed_dt = datetime.fromisoformat(raw_iso)
+                if parsed_dt.tzinfo is None:
+                    use_dynamic_local_tz = True
+                    now = parsed_dt.replace(tzinfo=_resolve_target_tz(parsed_dt))
+                else:
+                    now = parsed_dt
+                    use_dynamic_local_tz = env_zone is not None and parsed_dt.tzinfo == env_zone
             now = now.replace(microsecond=0)
         except ValueError:
             return json.dumps(
@@ -119,6 +151,7 @@ def calculate_datetime(
             )
     else:
         now = system_now
+        use_dynamic_local_tz = True
     delta = timedelta(
         days=days,
         hours=hours,
@@ -126,10 +159,17 @@ def calculate_datetime(
         seconds=seconds,
     )
     try:
-        result = now + delta
+        if use_dynamic_local_tz and now.tzinfo is not None:
+            result_utc = now.astimezone(timezone.utc) + delta
+            if env_zone is not None:
+                result = result_utc.astimezone(env_zone)
+            else:
+                result = result_utc.astimezone()
+        else:
+            result = now + delta
     except OverflowError:
         return json.dumps({"error": "Смещение даты слишком велико."}, ensure_ascii=False)
-    offset = now.strftime("%z")
+    offset = result.strftime("%z") if delta != timedelta(0) else now.strftime("%z")
     offset = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
 
     current_text = _format_datetime_ru(now)
@@ -165,13 +205,18 @@ def calculate_datetime(
 
 
 _TIME_VALUE_RE = re.compile(
-    r"(?<![\d:\w])(?P<value>[+-]?\d+)\s*"
+    r"(?<![\d:\w.,])(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*"
     r"(?P<unit>"
+    r"недел(?:я|и|ю|ь)|нед|"
     r"д(?:ень|ня|ней)|дн(?:я|ей)?|"
     r"час(?:а|ов)?|ч|"
     r"минут(?:а|ы|у)?|мин|м|"
     r"секунд(?:а|ы|у)?|сек"
     r")(?=\s|$|[,.!?])",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_DURATION_UNIT_RE = re.compile(
+    r"(?<![\d:\w.,])[+-]?\d+(?:[.,]\d+)?\s*(?:месяц\w*|мес|год\w*|лет)\b",
     re.IGNORECASE,
 )
 _MONTH_NUMBER_RU = {name: index + 1 for index, name in enumerate(MONTHS_RU)}
@@ -180,6 +225,13 @@ _INVALID_BASE_DATETIME = "__INVALID_BASE_DATETIME__"
 
 def _extract_base_datetime(text: str) -> str:
     normalized = text.lower().replace("ё", "е")
+    any_time_match = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", normalized)
+    if any_time_match:
+        h_val = int(any_time_match.group(1))
+        m_val = int(any_time_match.group(2))
+        s_val = int(any_time_match.group(3) or 0)
+        if h_val > 23 or m_val > 59 or s_val > 59:
+            return _INVALID_BASE_DATETIME
     time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", normalized)
     month_pattern = "|".join(_MONTH_NUMBER_RU)
     date_match = re.search(
@@ -197,7 +249,13 @@ def _extract_base_datetime(text: str) -> str:
     has_any_date = bool(date_match or numeric_date_match or iso_date_match)
     if not time_match and not has_any_date:
         return ""
+    tz_name = os.environ.get("TZ", "").strip()
     current = datetime.now().astimezone().replace(microsecond=0)
+    if tz_name:
+        try:
+            current = datetime.now(ZoneInfo(tz_name)).replace(microsecond=0)
+        except ZoneInfoNotFoundError:
+            pass
     if date_match:
         day = int(date_match.group(1))
         month = _MONTH_NUMBER_RU[date_match.group(2)]
@@ -219,7 +277,9 @@ def _extract_base_datetime(text: str) -> str:
     minute = int(time_match.group(2)) if time_match else 0
     second = int(time_match.group(3) or 0) if time_match else 0
     try:
-        base = datetime(year, month, day, hour, minute, second, tzinfo=current.tzinfo)
+        naive_base = datetime(year, month, day, hour, minute, second)
+        target_tz = _resolve_target_tz(naive_base)
+        base = naive_base.replace(tzinfo=target_tz)
     except ValueError:
         return _INVALID_BASE_DATETIME
     return base.isoformat()
@@ -245,6 +305,43 @@ def _is_pure_datetime_request(normalized: str) -> bool:
     return bool(words) and all(word in _DIRECT_TIME_WORDS for word in words)
 
 
+def _add_scaled_unit(
+    values: dict[str, Any],
+    unit: str,
+    signed_amount: float,
+) -> None:
+    """Преобразовать целочисленную или дробную длительность в целые (days, hours, minutes, seconds)."""
+    if unit.startswith("нед"):
+        days_float = signed_amount * 7.0
+        whole_days = int(days_float)
+        rem_secs = round((days_float - whole_days) * 86400)
+        values["days"] += whole_days
+        values["seconds"] += rem_secs
+        return
+    if unit.startswith("д"):
+        whole_days = int(signed_amount)
+        rem_secs = round((signed_amount - whole_days) * 86400)
+        values["days"] += whole_days
+        values["seconds"] += rem_secs
+        return
+    if unit.startswith("ч") or unit.startswith("час"):
+        whole_hours = int(signed_amount)
+        rem_secs = round((signed_amount - whole_hours) * 3600)
+        rem_mins = int(rem_secs // 60) if rem_secs >= 0 else -int((-rem_secs) // 60)
+        rem_secs_left = rem_secs - rem_mins * 60
+        values["hours"] += whole_hours
+        values["minutes"] += rem_mins
+        values["seconds"] += rem_secs_left
+        return
+    if unit.startswith("м"):
+        whole_mins = int(signed_amount)
+        rem_secs = round((signed_amount - whole_mins) * 60)
+        values["minutes"] += whole_mins
+        values["seconds"] += rem_secs
+        return
+    values["seconds"] += int(round(signed_amount))
+
+
 def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, Any] | None:
     """Распознать запрос даты/времени или смещения из текста пользователя."""
     normalized = " ".join(text.lower().replace("ё", "е").split())
@@ -252,10 +349,17 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
         return None
     if require_pure and not _is_pure_datetime_request(normalized):
         return None
+    if require_pure and (
+        ";" in normalized
+        or len([p for p in normalized.split("?") if p.strip()]) > 1
+    ):
+        return None
+    if _UNSUPPORTED_DURATION_UNIT_RE.search(normalized):
+        return None
 
     matches = list(_TIME_VALUE_RE.finditer(normalized))
-    forward_re = re.compile(r"\b(вперед|через|прибав|добав|плюс)\w*")
-    backward_re = re.compile(r"\b(назад|отмот|вычт|минус)\w*")
+    forward_re = re.compile(r"\b(вперед|через|прибав\w*|добав\w*|плюс)\b")
+    backward_re = re.compile(r"\b(назад|отмот\w*|вычт\w*|минус)\b")
     forward = bool(forward_re.search(normalized))
     backward = bool(backward_re.search(normalized))
 
@@ -264,59 +368,58 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
     )):
         default_direction = 1 if forward else -1 if backward else 1
         values: dict[str, Any] = {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}
+        clause_sep_re = re.compile(r"(?:[,;]|\b(?:и|а)\b)")
         for match in matches:
             raw_str = match.group("value")
-            raw_value = int(raw_str)
+            raw_value = float(raw_str.replace(",", "."))
             if raw_str.startswith(("+", "-")):
                 value = raw_value
             else:
                 prefix = normalized[:match.start()]
-                fwd_before = list(forward_re.finditer(prefix))
-                bwd_before = list(backward_re.finditer(prefix))
-                closest_before: tuple[int, int] | None = None
+                last_sep_before = None
+                for sep in clause_sep_re.finditer(prefix):
+                    last_sep_before = sep.end()
+                clause_prefix = prefix[last_sep_before:] if last_sep_before is not None else prefix
+                fwd_before = list(forward_re.finditer(clause_prefix))
+                bwd_before = list(backward_re.finditer(clause_prefix))
+                dir_before: int | None = None
                 if fwd_before or bwd_before:
                     last_fwd_end = fwd_before[-1].end() if fwd_before else -1
                     last_bwd_end = bwd_before[-1].end() if bwd_before else -1
-                    if last_fwd_end > last_bwd_end:
-                        closest_before = (match.start() - last_fwd_end, 1)
-                    else:
-                        closest_before = (match.start() - last_bwd_end, -1)
+                    dir_before = 1 if last_fwd_end > last_bwd_end else -1
 
                 suffix = normalized[match.end():]
-                fwd_after = forward_re.search(suffix)
-                bwd_after = backward_re.search(suffix)
-                closest_after: tuple[int, int] | None = None
+                sep_after = clause_sep_re.search(suffix)
+                clause_suffix = suffix[:sep_after.start()] if sep_after is not None else suffix
+                fwd_after = forward_re.search(clause_suffix)
+                bwd_after = backward_re.search(clause_suffix)
+                dir_after: int | None = None
                 if fwd_after and bwd_after:
-                    if fwd_after.start() < bwd_after.start():
-                        closest_after = (fwd_after.start(), 1)
-                    else:
-                        closest_after = (bwd_after.start(), -1)
+                    dir_after = 1 if fwd_after.start() < bwd_after.start() else -1
                 elif fwd_after:
-                    closest_after = (fwd_after.start(), 1)
+                    dir_after = 1
                 elif bwd_after:
-                    closest_after = (bwd_after.start(), -1)
+                    dir_after = -1
 
-                if closest_before is not None and closest_after is not None:
-                    comp_dir = closest_after[1] if closest_after[0] < closest_before[0] else closest_before[1]
-                elif closest_after is not None:
-                    comp_dir = closest_after[1]
-                elif closest_before is not None:
-                    comp_dir = closest_before[1]
+                if dir_before is not None:
+                    comp_dir = dir_before
+                elif dir_after is not None:
+                    comp_dir = dir_after
                 else:
-                    comp_dir = default_direction
+                    all_fwd_before = list(forward_re.finditer(prefix))
+                    all_bwd_before = list(backward_re.finditer(prefix))
+                    if all_fwd_before or all_bwd_before:
+                        lf = all_fwd_before[-1].end() if all_fwd_before else -1
+                        lb = all_bwd_before[-1].end() if all_bwd_before else -1
+                        comp_dir = 1 if lf > lb else -1
+                    else:
+                        comp_dir = default_direction
                 value = abs(raw_value) * comp_dir
             unit = match.group("unit")
-            if unit.startswith("д"):
-                values["days"] += value
-            elif unit.startswith("ч") or unit.startswith("час"):
-                values["hours"] += value
-            elif unit.startswith("м"):
-                values["minutes"] += value
-            else:
-                values["seconds"] += value
+            _add_scaled_unit(values, unit, value)
         base_datetime = _extract_base_datetime(text)
         if base_datetime == _INVALID_BASE_DATETIME:
-            return {"error": "Ошибка: указана несуществующая календарная дата."}
+            return {"error": "Ошибка: указана несуществующая календарная дата или время."}
         if base_datetime:
             values["base_datetime"] = base_datetime
         return values
