@@ -44,7 +44,6 @@ def test_calculate_expression_integer_and_power():
     assert calculate_expression("10 % 3") == "1"
 
 
-
 def test_datetime_normalizes_string_and_none_offsets():
     """Fractional strings follow the integer offset contract; None becomes zero."""
     res_str = calculate_datetime(
@@ -148,3 +147,13 @@ def test_split_datetime_request_handles_kakoe_seychas_vremya():
     args, remaining = w1x_datetime.split_datetime_request("Какое сейчас время? И напиши стих")
     assert args == {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}
     assert remaining == "И напиши стих"
+
+
+def test_math_tool_leading_dot_fraction_precision_and_partial_rejection():
+    assert w1x_math.parse_math_request(".5+1") == ".5+1"
+    assert calculate_expression(".5 + .5") == "1"
+    assert calculate_expression("(10**100 + 1) - 10**100") == "1"
+    assert calculate_expression("(1/3 * 3) // 1") == "1"
+    assert w1x_math.parse_math_request("√(4)+2") is None
+    assert w1x_math.parse_math_request("2^3+1") is None
+    assert w1x_math.parse_math_request("2+2; 3+3") is None
