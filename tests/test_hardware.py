@@ -102,3 +102,23 @@ def test_detect_hardware_passes_utf8_encoding_to_subprocess(monkeypatch):
     assert info["gpu_name"] == "NVIDIA RTX 4070"
     assert seen_kwargs and seen_kwargs[0].get("encoding") == "utf-8"
     assert seen_kwargs[0].get("errors") == "replace"
+
+
+def test_detect_hardware_heterogeneous_multigpu_is_order_invariant(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    outputs = iter(
+        [
+            "NVIDIA RTX 3060, 12288\nNVIDIA RTX 4090, 24576\n",
+            "NVIDIA RTX 4090, 24576\nNVIDIA RTX 3060, 12288\n",
+        ]
+    )
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(outputs))
+
+    hw1 = hardware.detect_hardware()
+    hw2 = hardware.detect_hardware()
+    assert hw1["gpu_name"] == hw2["gpu_name"]
+    assert "NVIDIA RTX 4090 (24GB)" in hw1["gpu_name"]
+    assert "NVIDIA RTX 3060 (12GB)" in hw1["gpu_name"]
+    assert hw1["vram_gb"] == 24.0
+    assert hw2["vram_gb"] == 24.0

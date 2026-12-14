@@ -106,9 +106,18 @@ def detect_hardware() -> HardwareInfo:
                 if len(gpu_names) == 1:
                     hw["gpu_name"] = gpu_names[0]
                     hw["vram_gb"] = round(gpu_vrams[0] / 1024, 1)
-                else:
+                elif len(set(gpu_names)) == 1 and len(set(gpu_vrams)) == 1:
                     hw["gpu_name"] = f"{len(gpu_names)}x {gpu_names[0]}"
                     hw["vram_gb"] = round(gpu_vrams[0] / 1024, 1)
+                else:
+                    paired = sorted(
+                        zip(gpu_names, gpu_vrams, strict=True),
+                        key=lambda item: (-item[1], item[0]),
+                    )
+                    hw["gpu_name"] = " + ".join(
+                        f"{name} ({vram / 1024:.0f}GB)" for name, vram in paired
+                    )
+                    hw["vram_gb"] = round(max(gpu_vrams) / 1024, 1)
     except Exception:
         pass
 
