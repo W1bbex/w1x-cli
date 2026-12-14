@@ -53,6 +53,19 @@ def _read_unix_byte(fd: int, select_mod: Any, timeout: float = 0.02) -> bytes:
     return os.read(fd, 1)
 
 
+def _enter_cbreak_without_flow_control(fd: int, termios_mod: Any, tty_mod: Any) -> None:
+    (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
+    ixon = getattr(termios_mod, "IXON", 0)
+    if ixon:
+        try:
+            attrs = termios_mod.tcgetattr(fd)
+            if isinstance(attrs, list) and len(attrs) > 0 and isinstance(attrs[0], int):
+                attrs[0] &= ~ixon
+                termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, attrs)
+        except Exception:
+            pass
+
+
 @contextmanager
 def raw_terminal_mode() -> Any:
     """Контекстный менеджер для удержания raw-режима терминала на Unix без переключения на каждом тике."""
@@ -78,7 +91,7 @@ def raw_terminal_mode() -> Any:
             saved_attrs = termios_mod.tcgetattr(fd)
             _UNIX_SAVED_ATTRS = saved_attrs
             should_restore = True
-            (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
+            _enter_cbreak_without_flow_control(fd, termios_mod, tty_mod)
         _UNIX_RAW_DEPTH += 1
         yield
     finally:
@@ -124,7 +137,7 @@ def cooked_terminal_mode() -> Any:
             termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, current_raw_attrs)
         except Exception:
             try:
-                (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
+                _enter_cbreak_without_flow_control(fd, termios_mod, tty_mod)
             except Exception:
                 pass
 
@@ -135,7 +148,7 @@ def _read_csi_sequence(fd: int, select_mod: Any, first_char: str) -> str:
     if 0x40 <= ord(first_char) <= 0x7E:
         return first_char
     for _ in range(16):
-        nxt = _read_unix_byte(fd, select_mod, 0.02)
+        nxt = _read_unix_byte(fd, select_mod, 0.10)
         if not nxt:
             break
         ch = nxt.decode("latin1")
@@ -165,7 +178,7 @@ def _poll_key_unix() -> str | None:
     if not in_managed_raw:
         try:
             old_settings = termios_mod.tcgetattr(fd)
-            (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
+            _enter_cbreak_without_flow_control(fd, termios_mod, tty_mod)
         except Exception:
             return None
 
@@ -175,12 +188,12 @@ def _poll_key_unix() -> str | None:
             return None
         ch = raw.decode("latin1")
         if ch == "\x1b":
-            b2 = _read_unix_byte(fd, select, 0.02)
+            b2 = _read_unix_byte(fd, select, 0.10)
             if not b2:
                 return "EXIT"
             ch2 = b2.decode("latin1")
             if ch2 == "[":
-                b3 = _read_unix_byte(fd, select, 0.02)
+                b3 = _read_unix_byte(fd, select, 0.10)
                 if not b3:
                     return None
                 csi = _read_csi_sequence(fd, select, b3.decode("latin1"))
@@ -201,7 +214,7 @@ def _poll_key_unix() -> str | None:
                 if csi in ("4~", "8~"):
                     return "END"
             elif ch2 == "O":
-                b3 = _read_unix_byte(fd, select, 0.02)
+                b3 = _read_unix_byte(fd, select, 0.10)
                 if not b3:
                     return None
                 ch3 = b3.decode("latin1")

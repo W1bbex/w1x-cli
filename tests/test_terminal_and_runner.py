@@ -188,7 +188,6 @@ def test_is_multiline_paste_event_ignores_empty_queue(monkeypatch):
     assert prompts._is_multiline_paste_event(event) is False
 
 
-
 @pytest.mark.parametrize("exit_value, expected_code", [(None, 0), (7, 7), ("failure", 1)])
 def test_python_runner_forwards_stream_attributes_and_exit_codes(tmp_path, monkeypatch, exit_value, expected_code):
     """Execute the generated runner through pipes, without opening a terminal window."""
@@ -601,3 +600,65 @@ def test_key_input_handles_none_stdin(monkeypatch):
         pass
     with key_input.cooked_terminal_mode():
         pass
+
+
+def test_enter_cbreak_clears_ixon_flow_control():
+    from w1x import key_input
+
+    class _FakeTty:
+        def __init__(self) -> None:
+            self.cbreak_fds: list[int] = []
+
+        def setcbreak(self, fd: int) -> None:
+            self.cbreak_fds.append(fd)
+
+    class _FakeTermios:
+        IXON = 0x0400
+        TCSADRAIN = 1
+
+        def __init__(self) -> None:
+            self.attrs = [self.IXON | 0x0001, 0]
+            self.set_calls: list[tuple[int, int, list[int]]] = []
+
+        def tcgetattr(self, _fd: int) -> list[int]:
+            return list(self.attrs)
+
+        def tcsetattr(self, fd: int, when: int, attrs: list[int]) -> None:
+            self.set_calls.append((fd, when, list(attrs)))
+
+    tty_mod = _FakeTty()
+    termios_mod = _FakeTermios()
+    key_input._enter_cbreak_without_flow_control(0, termios_mod, tty_mod)
+    assert tty_mod.cbreak_fds == [0]
+    assert termios_mod.set_calls
+    assert (termios_mod.set_calls[0][2][0] & _FakeTermios.IXON) == 0
+
+
+def test_poll_key_unix_handles_slow_arrow_escape_sequence(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from w1x import key_input
+
+    seen_timeouts: list[float] = []
+    chunks = iter([b"\x1b", b"[", b"B"])
+
+    def fake_select(rlist, _w, _e, timeout=None):
+        seen_timeouts.append(float(timeout or 0.0))
+        return (rlist, [], [])
+
+    monkeypatch.setattr(key_input, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(key_input, "_UNIX_RAW_DEPTH", 1)
+    monkeypatch.setitem(sys.modules, "select", SimpleNamespace(select=fake_select))
+    monkeypatch.setitem(
+        sys.modules,
+        "termios",
+        SimpleNamespace(tcgetattr=lambda _fd: [0], tcsetattr=lambda *_a: None, TCSADRAIN=1, IXON=0x0400),
+    )
+    monkeypatch.setitem(sys.modules, "tty", SimpleNamespace(setcbreak=lambda _fd: None))
+    monkeypatch.setattr(sys.stdin, "fileno", lambda: 0)
+    monkeypatch.setattr(key_input.os, "read", lambda _fd, _n: next(chunks))
+
+    assert key_input._poll_key_unix() == "DOWN"
+    assert len(seen_timeouts) >= 2
+    assert all(t >= 0.09 for t in seen_timeouts[1:])
