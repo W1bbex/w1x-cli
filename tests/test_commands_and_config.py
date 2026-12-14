@@ -709,3 +709,21 @@ def test_run_cli_oneshot_returns_nonzero_on_empty_generation(monkeypatch):
 
     assert rc == 1
     assert "модель не вернула ответ" in buf.getvalue()
+
+
+def test_update_user_config_uses_config_file_lock(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"stats_enabled": false}', encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+
+    locked_targets: list[Path | None] = []
+    orig_file_lock = config.file_lock
+
+    def spy_file_lock(target_path, *args, **kwargs):
+        locked_targets.append(target_path)
+        return orig_file_lock(target_path, *args, **kwargs)
+
+    monkeypatch.setattr(config, "file_lock", spy_file_lock)
+    assert config.update_user_config({"stats_enabled": True}) is True
+    assert locked_targets == [cfg_file]
+    assert json.loads(cfg_file.read_text(encoding="utf-8"))["stats_enabled"] is True

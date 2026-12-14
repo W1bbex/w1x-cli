@@ -150,16 +150,21 @@ def update_user_config(
     load_fn: Callable[[], tuple[UserConfig, bool]] | None = None,
     save_fn: Callable[[UserConfig | dict[str, Any]], bool] | None = None,
 ) -> bool:
-    """Безопасно обновить отдельные ключи config.json, не затирая файл при ошибке чтения."""
+    """Безопасно обновить отдельные ключи config.json под межпроцессной блокировкой."""
     loader = load_fn or load_user_config_with_status
     saver = save_fn or save_user_config
-    loaded, ok = loader()
-    if not ok:
-        logger.warning("Skipping config update because existing config.json could not be read")
+    try:
+        with file_lock(CONFIG_FILE_PATH):
+            loaded, ok = loader()
+            if not ok:
+                logger.warning("Skipping config update because existing config.json could not be read")
+                return False
+            cfg: dict[str, Any] = dict(loaded)
+            cfg.update(updates)
+            return saver(cfg)
+    except (OSError, TimeoutError) as exc:
+        logger.warning("Failed to lock config file %s: %s", CONFIG_FILE_PATH, exc)
         return False
-    cfg: dict[str, Any] = dict(loaded)
-    cfg.update(updates)
-    return saver(cfg)
 
 
 def is_stats_enabled(cfg: Mapping[str, Any] | UserConfig) -> bool:
