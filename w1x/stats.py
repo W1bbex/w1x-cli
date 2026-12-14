@@ -31,7 +31,7 @@ def collect_stats(response: Any) -> StatsRecord | None:
         if output_tokens and eval_duration
         else 0.0
     )
-    return {
+    record: StatsRecord = {
         "source": "model",
         "prompt_tokens": prompt_tokens,
         "output_tokens": output_tokens,
@@ -42,6 +42,12 @@ def collect_stats(response: Any) -> StatsRecord | None:
         "eval_duration": eval_duration,
         "speed": speed,
     }
+    done_reason = getattr(response, "done_reason", None)
+    if isinstance(done_reason, str) and done_reason:
+        record["done_reason"] = done_reason
+        if done_reason.lower() == "length":
+            record["truncated"] = True
+    return record
 
 
 def direct_tool_stats(tool_name: str, started_ns: int) -> StatsRecord:
@@ -72,9 +78,9 @@ def merge_stats(
         return dict(step_stats)  # type: ignore[return-value]
 
     merged: StatsRecord = dict(aggregate)  # type: ignore[assignment]
-    merged["prompt_tokens"] = max(
-        merged.get("prompt_tokens") or 0,
-        step_stats.get("prompt_tokens") or 0,
+    merged["prompt_tokens"] = (
+        (merged.get("prompt_tokens") or 0)
+        + (step_stats.get("prompt_tokens") or 0)
     )
     merged["output_tokens"] = (
         (merged.get("output_tokens") or 0)
@@ -98,6 +104,15 @@ def merge_stats(
             (merged.get("prompt_duration") or 0)
             + (step_stats.get("prompt_duration") or 0)
         )
+    done_reason = step_stats.get("done_reason")
+    if done_reason:
+        merged["done_reason"] = done_reason
+    else:
+        merged.pop("done_reason", None)
+    if step_stats.get("truncated"):
+        merged["truncated"] = True
+    else:
+        merged.pop("truncated", None)
     return merged
 
 

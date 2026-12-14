@@ -31,15 +31,26 @@ class SessionState:
     messages: list[ChatMessage]
     think_mode: bool | str = False
     stats_enabled: bool = False
+    stats_session_override: bool = False
     last_stats: StatsRecord | None = None
     totals: SessionTotals = field(default_factory=empty_totals)
+    stats_history: list[StatsRecord | None] = field(default_factory=list)
     last_response: str = ""
     cancelled_prompt: str = ""
+    cancelled_allow_antigravity: bool = False
     chat_loaded_ok: bool = True
-    allow_antigravity_for_last_turn: bool = True
 
     def __post_init__(self) -> None:
         self.sync_active_data()
+
+    @property
+    def allow_antigravity_for_last_turn(self) -> bool:
+        if self.cancelled_prompt:
+            return self.cancelled_allow_antigravity
+        for msg in reversed(self.messages):
+            if msg.get("role") == "user":
+                return msg.get("allow_antigravity") is True
+        return False
 
     def sync_active_data(self) -> None:
         """Синхронизировать состояние с глобальным фасадом для обратной совместимости."""
@@ -49,24 +60,44 @@ class SessionState:
         config.ACTIVE_SESSION_DATA["chat_loaded_ok"] = self.chat_loaded_ok
         if self.cancelled_prompt:
             config.ACTIVE_SESSION_DATA["cancelled_prompt"] = self.cancelled_prompt
+            config.ACTIVE_SESSION_DATA["cancelled_allow_antigravity"] = self.cancelled_allow_antigravity
         else:
             config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
+            config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", None)
 
-    def set_cancelled_prompt(self, prompt: str) -> None:
+    def set_cancelled_prompt(self, prompt: str, *, allow_antigravity: bool = False) -> None:
         self.cancelled_prompt = prompt
+        self.cancelled_allow_antigravity = allow_antigravity
         config.ACTIVE_SESSION_DATA["cancelled_prompt"] = prompt
+        config.ACTIVE_SESSION_DATA["cancelled_allow_antigravity"] = allow_antigravity
+
+    def pop_cancelled_turn(self) -> tuple[str, bool]:
+        if self.cancelled_prompt:
+            res = self.cancelled_prompt
+            allow_agy = self.cancelled_allow_antigravity
+            config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
+            config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", None)
+        else:
+            res = str(config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", "") or "")
+            raw_allow = config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", False)
+            allow_agy = raw_allow is True
+        self.cancelled_prompt = ""
+        self.cancelled_allow_antigravity = False
+        return res, allow_agy
 
     def pop_cancelled_prompt(self) -> str:
-        res = self.cancelled_prompt or str(config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", "") or "")
-        self.cancelled_prompt = ""
-        config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
-        return res
+        return self.pop_cancelled_turn()[0]
 
-    def append_user_message(self, prompt: str) -> None:
+    def append_user_message(self, prompt: str, *, allow_antigravity: bool = False) -> None:
         self.pop_cancelled_prompt()
         if self.messages and self.messages[-1].get("role") == "user":
             self.messages.pop()
-        self.messages.append({"role": "user", "content": prompt})
+        msg: ChatMessage = {"role": "user", "content": prompt}
+        if allow_antigravity is False:
+            msg["allow_antigravity"] = False
+        elif allow_antigravity is True:
+            msg["allow_antigravity"] = True
+        self.messages.append(msg)
         self.sync_active_data()
 
     def append_assistant_reply(self, reply: str, stats: StatsRecord | None) -> None:
@@ -74,6 +105,7 @@ class SessionState:
         self.messages.append({"role": "assistant", "content": reply})
         self.last_response = reply
         self.last_stats = stats
+        self.stats_history.append(stats)
         if stats:
             add_to_totals(self.totals, stats)
         self.sync_active_data()
@@ -84,19 +116,25 @@ class SessionState:
         self.last_stats = None
         self.last_response = ""
         self.totals = empty_totals()
-        self.allow_antigravity_for_last_turn = True
+        self.stats_history.clear()
         self.sync_active_data()
 
     def undo_turn(self) -> bool:
         self.pop_cancelled_prompt()
         removed = False
+        removed_assistant = False
         if self.messages and self.messages[-1].get("role") == "assistant":
             self.messages.pop()
             removed = True
+            removed_assistant = True
         if self.messages and self.messages[-1].get("role") == "user":
             self.messages.pop()
             removed = True
         if removed:
+            if removed_assistant:
+                if self.stats_history:
+                    self.stats_history.pop()
+                self.last_stats = self.stats_history[-1] if self.stats_history else None
             self.last_response = next(
                 (item["content"] for item in reversed(self.messages) if item["role"] == "assistant"),
                 "",

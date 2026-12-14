@@ -511,7 +511,6 @@ def test_memory_command_preview_hint_and_show_all(tmp_path, monkeypatch):
     assert "Используй: /memory или /memory all" in output_buf.getvalue()
 
 
-
 def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatch):
     """Exercise arithmetic precomputation inside the real model prompt path."""
     text = "События 2026-11-08 и звонок на номер +7-999-123-45-67, но посчитай 25 * 4"
@@ -782,3 +781,31 @@ def test_stats_format_duration_edge_cases_and_merge_immutability():
     merged = stats.merge_stats(base, {"prompt_tokens": 20, "output_tokens": 3, "eval_duration": 50})
     assert base["output_tokens"] == 5
     assert merged is not None and merged["output_tokens"] == 8
+
+
+def test_undo_restores_previous_turn_stats_or_clears_when_empty():
+    st = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    stats_a = {"prompt_tokens": 10, "output_tokens": 5}
+    stats_b = {"prompt_tokens": 99, "output_tokens": 88}
+
+    st.append_user_message("A")
+    st.append_assistant_reply("resp A", stats_a)  # type: ignore[arg-type]
+    st.append_user_message("B")
+    st.append_assistant_reply("resp B", stats_b)  # type: ignore[arg-type]
+    assert st.last_stats == stats_b
+
+    assert st.undo_turn() is True
+    assert st.last_stats == stats_a
+    assert st.undo_turn() is True
+    assert st.last_stats is None
+
+
+def test_merge_stats_sums_prompt_tokens_across_rounds():
+    merged = stats.merge_stats(
+        {"prompt_tokens": 120, "output_tokens": 20, "eval_duration": 100},
+        {"prompt_tokens": 250, "output_tokens": 30, "eval_duration": 200},
+    )
+    assert merged is not None
+    assert merged["prompt_tokens"] == 370
+    assert merged["output_tokens"] == 50
+    assert merged["total_tokens"] == 420
