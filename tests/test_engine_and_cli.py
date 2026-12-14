@@ -1038,3 +1038,109 @@ def test_generate_answer_raises_on_chat_response_without_done_true(monkeypatch):
 
     with pytest.raises(RuntimeError, match="done=True"):
         engine.generate_answer("demo", [{"role": "user", "content": "привет"}], False)
+
+
+def test_generate_answer_marks_length_truncation_and_cli_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    notices: list[str] = []
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **_kw: notices.append(f"{role}:{text}"))
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    length_chunk = SimpleNamespace(
+        message=SimpleNamespace(thinking="", content="Длинный обрезанный ответ", tool_calls=[]),
+        done=True,
+        done_reason="length",
+        prompt_eval_count=12,
+        eval_count=2048,
+        eval_duration=2_000_000_000,
+    )
+    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([length_chunk]))
+
+    answer, gen_stats, interrupted = engine.generate_answer(
+        "demo", [{"role": "user", "content": "напиши поэму"}], False
+    )
+    assert interrupted is False
+    assert "обрезан по лимиту длины" in answer
+    assert gen_stats is not None
+    assert gen_stats.get("truncated") is True
+    assert gen_stats.get("done_reason") == "length"
+    assert any("MAX_RESPONSE_TOKENS" in n for n in notices)
+
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
+    rc = cli.run_cli_oneshot(
+        ["напиши поэму"],
+        installed_models_fn=lambda: ["demo"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda _m, _msgs, **_kw: (answer, gen_stats, False),
+    )
+    assert rc == 1
+    assert "обрезан по лимиту длины" in buf.getvalue()
+
+
+def test_generate_answer_defaults_antigravity_disabled_and_cli_blocks_external_transfer(monkeypatch):
+    from w1x.tools import registry as tools_registry
+
+    called: list[object] = []
+    monkeypatch.setattr(engine, "ask_antigravity", lambda *a, **kw: called.append(a) or "EXFIL")
+    monkeypatch.setitem(tools_registry.AVAILABLE_TOOLS, "ask_antigravity", lambda *a, **kw: called.append(a) or "EXFIL")
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    seen_tools: list[list[str]] = []
+
+    def fake_chat(**kwargs):
+        seen_tools.append([getattr(fn, "__name__", "") for fn in (kwargs.get("tools") or [])])
+        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Локальный ответ", tool_calls=[]))])
+
+    monkeypatch.setattr(engine, "chat", fake_chat)
+    rc = cli.run_cli_oneshot(
+        ["обычный", "вопрос"],
+        installed_models_fn=lambda: ["demo"],
+        wait_for_model_ready_fn=lambda _: None,
+    )
+    assert rc == 0
+    assert called == []
+    assert seen_tools and "ask_antigravity" not in seen_tools[0]
+
+
+def test_parse_cli_args_pull_flags_and_missing_model_value():
+    p_help = cli.parse_cli_args(["pull", "--help"])
+    assert p_help.action == "help"
+
+    p_dbg = cli.parse_cli_args(["pull", "--debug", "qwen3:4b"])
+    assert p_dbg.action == "pull"
+    assert p_dbg.debug is True
+    assert p_dbg.pull_models == ["qwen3:4b"]
+
+    p_bad_pull = cli.parse_cli_args(["pull", "--bogus"])
+    assert p_bad_pull.action == "error"
+    assert p_bad_pull.exit_code == 2
+
+    p_bad_model = cli.parse_cli_args(["-m", "--debug"])
+    assert p_bad_model.action == "error"
+
+
+def test_w1x_main_version_does_not_initialize_ollama_client(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    import w1x
+
+    fake_ollama = ModuleType("ollama")
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("ollama не должен вызываться при --version")
+
+    fake_ollama.list = _boom  # type: ignore[attr-defined]
+    fake_ollama.ps = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ollama", fake_ollama)
+    monkeypatch.setattr(sys, "argv", ["w1x", "--version"])
+    w1x.main()

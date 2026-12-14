@@ -1,4 +1,5 @@
 """Обработка аргументов командной строки и одиночных (oneshot) запросов W1x."""
+import inspect
 import re
 import sys
 from collections.abc import Callable, Sequence
@@ -14,6 +15,7 @@ from .engine import generate_answer
 from .models import (
     get_last_model,
     installed_models,
+    resolve_installed_model,
     unload_all_models,
     unload_all_models_with_status,
     wait_for_model_ready,
@@ -82,7 +84,7 @@ def parse_cli_args(raw_args: Sequence[str]) -> ParsedCliArgs:
                     exit_code=2,
                 )
             requested_model = raw_args[i + 1].strip()
-            if not requested_model:
+            if not requested_model or requested_model.startswith("-"):
                 return ParsedCliArgs(
                     action="error",
                     debug=debug,
@@ -129,7 +131,26 @@ def parse_cli_args(raw_args: Sequence[str]) -> ParsedCliArgs:
                 )
             )
             if not is_question_pull:
-                return ParsedCliArgs(action="pull", debug=debug, pull_models=tail)
+                pull_models_clean: list[str] = []
+                pull_debug = debug
+                for item in tail:
+                    if item in ("-h", "--help"):
+                        return ParsedCliArgs(action="help", debug=pull_debug)
+                    if item == "--debug":
+                        pull_debug = True
+                        continue
+                    if item.startswith("-"):
+                        return ParsedCliArgs(
+                            action="error",
+                            debug=pull_debug,
+                            error_message=(
+                                f"[red]Неизвестный флаг для pull: {escape_markup(item)}. "
+                                "Используйте --help для справки.[/red]"
+                            ),
+                            exit_code=2,
+                        )
+                    pull_models_clean.append(item)
+                return ParsedCliArgs(action="pull", debug=pull_debug, pull_models=pull_models_clean)
             question_parts.append(arg)
             i += 1
         elif (
@@ -262,11 +283,17 @@ def run_cli_oneshot(
             if not models:
                 if list_err is not None:
                     return 1
-                _wizard_fn()
-            else:
-                from .catalog_ui import interactive_model_catalog, wait_for_download_queue
-                interactive_model_catalog()
-                wait_for_download_queue()
+                downloaded = _wizard_fn()
+                return 0 if downloaded else 1
+            from .catalog_ui import interactive_model_catalog, wait_for_download_queue
+            selected = interactive_model_catalog()
+            queue_ok = wait_for_download_queue()
+            if queue_ok is False:
+                return 1
+            if selected:
+                snap = _pull_mgr.get_task_snapshot(selected)
+                if snap is not None and snap["status"] == "error":
+                    return 1
             return 0
         success = _pull_mgr.run_cli_pull(parsed.pull_models)
         return 0 if success else 1
@@ -287,13 +314,14 @@ def run_cli_oneshot(
             return 1
 
     if requested_model is not None:
-        if requested_model not in models:
+        resolved_model = resolve_installed_model(requested_model, models)
+        if resolved_model is None:
             console.print(
                 f"[red]Ошибка: модель '{escape_markup(requested_model)}' не установлена в Ollama.[/red]\n"
                 "[dim]Установите её через `w1x pull <модель>` или проверьте список в `w1x --config`.[/dim]"
             )
             return 1
-        target_model = requested_model
+        target_model = resolved_model
     else:
         chosen_last = get_last_model(models)
         target_model = chosen_last if chosen_last is not None else models[0]
@@ -312,12 +340,28 @@ def run_cli_oneshot(
     ]
     try:
         _wait_fn(target_model)
-        response, _, interrupted = _gen_fn(target_model, messages, think_mode=False)
+        gen_kwargs: dict[str, Any] = {"think_mode": False}
+        try:
+            sig = inspect.signature(_gen_fn)
+            if "allow_antigravity" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                gen_kwargs["allow_antigravity"] = False
+        except (TypeError, ValueError):
+            pass
+        response, response_stats, interrupted = _gen_fn(target_model, messages, **gen_kwargs)
         if interrupted:
             console.print("\n[yellow]Прервано пользователем.[/yellow]")
             return 130
         if not str(response or "").strip():
             console.print("[red]Ошибка: модель не вернула ответ.[/red]")
+            return 1
+        if isinstance(response_stats, dict) and response_stats.get("failed"):
+            console.print("[red]Ошибка: генерация не завершилась корректным ответом.[/red]")
+            return 1
+        if isinstance(response_stats, dict) and response_stats.get("truncated"):
+            console.print("[red]Ошибка: ответ модели обрезан по лимиту длины.[/red]")
             return 1
         return 0
     except KeyboardInterrupt:
