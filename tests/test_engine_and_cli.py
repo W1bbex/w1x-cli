@@ -62,7 +62,12 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
     ])
     monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls2))
     monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "ESCALATE_ERROR: timeout")
-    ans3, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "help"}], False)
+    ans3, _, _ = engine.generate_answer(
+        "demo",
+        [{"role": "user", "content": "help"}],
+        False,
+        allow_antigravity=True,
+    )
     assert ans3 == ""
     assert any("notice:ESCALATE_ERROR: timeout" in n for n in notices)
 
@@ -278,7 +283,7 @@ def test_oversized_user_prompt_truncates_with_marker_warning_and_consistent_payl
     assert "КОНЕЦ_ЗАПРОСА" in round_instruction
     total_step2_tokens = (
         sum(prompt_prep.estimate_message_tokens(m) for m in sent_payloads[1])
-        + prompt_prep.estimate_tools_tokens(engine.TOOL_FUNCTIONS)
+        + prompt_prep.estimate_tools_tokens(engine._available_tools_for_turn(False))
     )
     assert total_step2_tokens + config.MAX_RESPONSE_TOKENS <= 6144
 
@@ -462,6 +467,7 @@ def test_default_escalation_still_allows_antigravity_when_not_declined(monkeypat
         "qwen3.5:4b",
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "найди ответ"}],
         False,
+        allow_antigravity=True,
     )
     assert interrupted is False
     assert ans == "escalated:найди ответ"
@@ -574,6 +580,7 @@ def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatc
         "test-model",
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "find info"}],
         False,
+        allow_antigravity=True,
     )
     assert interrupted is True
     assert answer == "ESCALATE"
@@ -670,7 +677,12 @@ def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypat
         "chat",
         lambda **kw: iter([types.SimpleNamespace(message=types.SimpleNamespace(content="", thinking="", tool_calls=[fake_call]))]),
     )
-    answer, stats, interrupted = engine.generate_answer("test-model", [{"role": "user", "content": "hi"}], False)
+    answer, stats, interrupted = engine.generate_answer(
+        "test-model",
+        [{"role": "user", "content": "hi"}],
+        False,
+        allow_antigravity=True,
+    )
     assert interrupted is True
 
 
@@ -809,3 +821,219 @@ def test_merge_stats_sums_prompt_tokens_across_rounds():
     assert merged["prompt_tokens"] == 370
     assert merged["output_tokens"] == 50
     assert merged["total_tokens"] == 420
+
+
+def test_generate_answer_raises_on_premature_stream_eof_without_done(monkeypatch):
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    partial_chunk = SimpleNamespace(
+        message=SimpleNamespace(thinking="", content="Незавершённый кусок", tool_calls=[]),
+        done=False,
+        done_reason=None,
+    )
+    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([partial_chunk]))
+
+    with pytest.raises(RuntimeError, match="done=True"):
+        engine.generate_answer("demo", [{"role": "user", "content": "скажи привет"}], False)
+
+
+def test_engine_budget_and_tool_limit_failure_and_passthrough_partial(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 2048)
+    input_b, resp_b = prompt_prep.compute_context_budget(2048, engine._available_tools_for_turn(False))
+    tools_t = prompt_prep.estimate_tools_tokens(engine._available_tools_for_turn(False))
+    assert input_b + resp_b + tools_t <= 2048
+
+    assert engine.weak_tool_answer("Слово escalate переводится как обостряться.") is False
+
+    # Direct passthrough preserves calculate_expression=42 when sibling ask_antigravity fails
+    monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(engine, "render_passthrough_reply", lambda *_a, **_kw: None)
+    res_pair = engine._try_direct_passthrough(
+        1,
+        [("ask_antigravity", "ESCALATE_ERROR: timeout"), ("calculate_expression", "42")],
+        None,
+        0,
+        allow_antigravity=True,
+    )
+    assert res_pair is not None and res_pair[0] == "42"
+
+    # Tool limit exhaustion sets failed=True and causes CLI to exit 1
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+    monkeypatch.setattr(engine, "MAX_TOOL_ROUNDS", 1)
+    call_search = SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "x"}))
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "ok")
+    monkeypatch.setattr(
+        engine,
+        "_stream_model_turn",
+        lambda *_a, **_kw: ("", "", [call_search], None, False, False),
+    )
+    ans_lim, stats_lim, _ = engine.generate_answer("demo", [{"role": "user", "content": "q"}], False)
+    assert "превысила лимит" in ans_lim
+    assert stats_lim is not None and stats_lim.get("failed") is True
+    assert cli.run_cli_oneshot(
+        ["q"],
+        installed_models_fn=lambda: ["demo"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda *_a, **_kw: (ans_lim, stats_lim, False),
+    ) == 1
+
+
+def test_engine_fallback_without_tools_rebuilds_full_prompt_without_tool_instructions(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    captured_msgs: list[list[dict]] = []
+
+    def fake_chat(**kwargs):
+        captured_msgs.append([dict(m) for m in kwargs["messages"]])
+        if len(captured_msgs) == 1:
+            raise RuntimeError("model does not support tools")
+        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Готово", tool_calls=[]))])
+
+    monkeypatch.setattr(engine, "chat", fake_chat)
+    long_q = "текст " * 600
+    ans, _, _ = engine.generate_answer("demo", [{"role": "user", "content": long_q}], False)
+    assert ans == "Готово"
+    assert len(captured_msgs) == 2
+    assert config.TOOL_INSTRUCTIONS not in captured_msgs[1][0]["content"]
+    assert len(captured_msgs[1][-1]["content"]) >= len(captured_msgs[0][-1]["content"])
+
+
+def test_stream_model_turn_does_not_retry_on_status_minus_one_or_after_partial_output(monkeypatch):
+    calls: list[dict] = []
+
+    def crash_mid_run(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("model runner has unexpectedly stopped (status code: -1)")
+
+    monkeypatch.setattr(engine, "chat", crash_mid_run)
+    with pytest.raises(RuntimeError, match="status code: -1"):
+        engine._stream_model_turn("demo", [{"role": "user", "content": "hi"}], False, False, None)
+    assert len(calls) == 1
+
+    calls.clear()
+
+    def stream_then_xml_error(**kwargs):
+        calls.append(kwargs)
+        yield SimpleNamespace(message=SimpleNamespace(thinking="", content="Часть вывода", tool_calls=[]))
+        raise RuntimeError("XML syntax error while parsing tool call")
+
+    monkeypatch.setattr(engine, "chat", stream_then_xml_error)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+    with pytest.raises(RuntimeError, match="XML syntax error"):
+        engine._stream_model_turn("demo", [{"role": "user", "content": "hi"}], False, False, None)
+    assert len(calls) == 1
+
+
+def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(monkeypatch):
+    from w1x.tools import registry as tools_registry
+
+    python_runs: list[dict] = []
+    monkeypatch.setitem(
+        tools_registry.AVAILABLE_TOOLS,
+        "run_python_code",
+        lambda **kw: python_runs.append(kw) or "RAN",
+    )
+    monkeypatch.setitem(
+        tools_registry.AVAILABLE_TOOLS,
+        "search_web",
+        lambda **_kw: "Найдено: дата релиза",
+    )
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    search_call = SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "release"}))
+    forbidden_py_call = SimpleNamespace(
+        function=SimpleNamespace(name="run_python_code", arguments={"code": "print(1)", "purpose": "test"})
+    )
+
+    assert "не разрешён" in tools_registry.execute_tool_call(
+        forbidden_py_call, allowed_tools=[engine.calculate_expression]
+    )
+    assert python_runs == []
+
+    # In followup round after search_web, only calculate_datetime and calculate_expression are active
+    monkeypatch.setattr(
+        engine,
+        "_stream_model_turn",
+        lambda *a, **kw: next(rounds),
+    )
+    rounds = iter([
+        ("", "", [search_call], None, False, False),
+        ("", "", [forbidden_py_call], None, False, False),
+        ("Итог без запрещённого запуска Python.", "", [], None, False, False),
+    ])
+    ans, _, interrupted = engine.generate_answer("demo", [{"role": "user", "content": "что нового"}], False)
+    assert interrupted is False
+    assert ans == "Итог без запрещённого запуска Python."
+    assert python_runs == []
+
+
+def test_fit_messages_to_budget_compresses_system_before_evicting_fresh_tool_result(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 1024)
+    huge_system = "Системная инструкция. " * 120
+    msgs = [
+        {"role": "system", "content": huge_system},
+        {"role": "user", "content": "Посчитай итог"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "calculate_expression", "arguments": {"expression": "21*2"}}}]},
+        {"role": "tool", "tool_name": "calculate_expression", "content": "42"},
+        {"role": "user", "content": "Теперь ответь на исходный вопрос."},
+    ]
+
+    fitted, _ = prompt_prep.fit_messages_to_budget(msgs, tools=[])
+    assert any(m.get("role") == "tool" and m.get("content") == "42" for m in fitted)
+    assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in fitted)
+    assert len(fitted[0]["content"]) < len(huge_system)
+
+
+def test_fit_messages_to_budget_drops_older_tool_round_with_notice_when_multiround_overflows(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 512)
+    msgs = [
+        {"role": "system", "content": "S " * 60},
+        {"role": "user", "content": "Вопрос"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "search_web", "arguments": {"query": "x " * 180}}}]},
+        {"role": "tool", "tool_name": "search_web", "content": "старый вывод"},
+        {"role": "user", "content": "Шаг 2"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "calculate_expression", "arguments": {"expression": "2+2"}}}]},
+        {"role": "tool", "tool_name": "calculate_expression", "content": "свежий вывод 4"},
+        {"role": "user", "content": "Ответь."},
+    ]
+
+    fitted, notices = prompt_prep.fit_messages_to_budget(msgs, tools=[])
+    assert any(m.get("role") == "tool" and "свежий вывод 4" in m.get("content", "") for m in fitted)
+    assert not any("старый вывод" in m.get("content", "") for m in fitted)
+    assert any("удалена" in n for n in notices)
+
+
+def test_generate_answer_raises_on_chat_response_without_done_true(monkeypatch):
+    from ollama import ChatResponse
+
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    # ChatResponse with done=None (stream terminated before final done=True packet)
+    incomplete_resp = ChatResponse(message={"role": "assistant", "content": "обрывок"})
+    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([incomplete_resp]))
+
+    with pytest.raises(RuntimeError, match="done=True"):
+        engine.generate_answer("demo", [{"role": "user", "content": "привет"}], False)

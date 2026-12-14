@@ -181,14 +181,30 @@ def build_live_renderable(thinking: str, answer: str) -> RenderableType | None:
 
 @contextmanager
 def live_response_stream() -> Iterator[Callable[[str, str], None]]:
-    """Открыть Rich Live-сессию и вернуть callback обновления (thinking, answer)."""
-    with Live(console=console, auto_refresh=False) as live:
+    """Открыть Rich Live-сессию с троттлингом кадров и чистым откатом при обрыве."""
+    is_tty = bool(getattr(console, "is_terminal", False))
+    state: dict[str, Any] = {"renderable": None, "last_draw": 0.0}
+    with Live(console=console, auto_refresh=False, transient=True) as live:
         def _update(thinking: str, answer: str) -> None:
             renderable = build_live_renderable(thinking, answer)
-            if renderable is not None:
+            if renderable is None:
+                return
+            state["renderable"] = renderable
+            if not is_tty:
+                return
+            now = time.monotonic()
+            if (now - state["last_draw"]) >= 0.06:
                 live.update(renderable, refresh=True)
+                state["last_draw"] = now
 
-        yield _update
+        try:
+            yield _update
+        except BaseException:
+            if is_tty:
+                live.update(Text(""), refresh=True)
+            raise
+    if state["renderable"] is not None:
+        console.print(state["renderable"])
 
 
 def render_assistant_header() -> None:

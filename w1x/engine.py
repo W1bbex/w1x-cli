@@ -9,14 +9,15 @@ from typing import Any
 from ollama import chat
 
 from .config import (
-    MAX_RESPONSE_TOKENS,
     MAX_TOOL_ROUNDS,
     get_context_tokens,
     get_keep_alive,
 )
 from .prompt_prep import (
     TRUNCATION_MARKER,
+    compute_context_budget,
     fit_messages_to_budget,
+    fit_tools_to_context,
     prepare_turn_or_shortcut,
     truncate_text_to_token_budget,
 )
@@ -29,7 +30,7 @@ from .terminal import (
     render_shortcut_reply,
     run_with_spinner,
 )
-from .tools.antigravity import ask_antigravity, cancel_active_agy
+from .tools.antigravity import agy_cancellation_scope, ask_antigravity
 from .tools.datetime_tool import calculate_datetime
 from .tools.math_tool import calculate_expression
 from .tools.registry import (
@@ -39,8 +40,10 @@ from .tools.registry import (
 )
 from .types import ChatMessage, StatsRecord
 
+_DEFAULT_EXECUTE_TOOL_CALL = execute_tool_call
+
 _ALLOW_ANTIGRAVITY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "w1x_allow_antigravity", default=True
+    "w1x_allow_antigravity", default=False
 )
 
 
@@ -57,7 +60,7 @@ def _available_tools_for_turn(allow_antigravity: bool) -> list[Callable[..., Any
 def weak_tool_answer(text: str) -> bool:
     """Проверить, является ли ответ модели пустым, отказом или сигналом ESCALATE."""
     normalized = " ".join(text.lower().split())
-    if not normalized or re.search(r"(?<![a-zа-яё_-])escalate(?![a-zа-яё_-])", normalized):
+    if not normalized or re.fullmatch(r"(?:пожалуйста[,\s]+)?escalate[!.]?", normalized):
         return True
     return bool(
         re.search(
@@ -88,6 +91,19 @@ def _stream_model_turn(
     last_chunk = None
     interrupted = False
     stream = None
+    num_ctx = get_context_tokens()
+    active_chat_tools: list[Callable[..., Any]] | None = None
+    if not force_final_answer:
+        candidate_tools = _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get())
+        fitted_tools, _ = fit_tools_to_context(candidate_tools, num_ctx)
+        if fitted_tools:
+            active_chat_tools = fitted_tools
+    elif followup_tool_functions:
+        fitted_tools, _ = fit_tools_to_context(followup_tool_functions, num_ctx)
+        if fitted_tools:
+            active_chat_tools = fitted_tools
+
+    _, effective_num_predict = compute_context_budget(num_ctx, active_chat_tools)
     chat_arguments: dict[str, Any] = {
         "model": model,
         "messages": working_messages,
@@ -98,14 +114,12 @@ def _stream_model_turn(
             "temperature": 0.55 if force_final_answer else 0.72,
             "top_p": 0.9,
             "repeat_penalty": 1.1,
-            "num_ctx": get_context_tokens(),
-            "num_predict": MAX_RESPONSE_TOKENS,
+            "num_ctx": num_ctx,
+            "num_predict": effective_num_predict,
         },
     }
-    if not force_final_answer:
-        chat_arguments["tools"] = _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get())
-    elif followup_tool_functions:
-        chat_arguments["tools"] = followup_tool_functions
+    if active_chat_tools:
+        chat_arguments["tools"] = active_chat_tools
 
     stream_context = (
         nullcontext(on_chunk) if on_chunk is not None else live_response_stream()
@@ -130,12 +144,16 @@ def _stream_model_turn(
     except Exception as error:
         error_msg = str(error)
         err_lower = error_msg.lower()
-        if chat_arguments.get("tools") and (
-            "XML syntax error" in error_msg
-            or "status code: -1" in error_msg
-            or "does not support tools" in err_lower
-            or "invalid tool" in err_lower
-            or "tool_calls" in err_lower
+        if (
+            chat_arguments.get("tools")
+            and not answer
+            and not thinking
+            and (
+                "XML syntax error" in error_msg
+                or "does not support tools" in err_lower
+                or "invalid tool" in err_lower
+                or "tool_calls" in err_lower
+            )
         ):
             return "", "", [], None, False, True
         raise error
@@ -168,14 +186,19 @@ def _escalate_weak_answer(
         role="notice",
     )
     try:
-        escalated = run_with_spinner(
-            "Antigravity думает...",
-            lambda: ask_antigravity(
-                last_user_text,
-                "\n\n".join(compact_tool_results)[-1200:],
-            ),
-            on_interrupt=cancel_active_agy,
-        )
+        with agy_cancellation_scope() as (cancel_event, cancel_agy):
+            escalated = run_with_spinner(
+                "Antigravity думает...",
+                lambda: (
+                    "ESCALATE_ERROR: Antigravity отменена пользователем."
+                    if cancel_event.is_set()
+                    else ask_antigravity(
+                        last_user_text,
+                        "\n\n".join(compact_tool_results)[-1200:],
+                    )
+                ),
+                on_interrupt=cancel_agy,
+            )
     except KeyboardInterrupt:
         return answer, finalize_stats(aggregate_stats, request_started_ns), True
 
@@ -194,8 +217,14 @@ def _execute_tool_batch(
     compact_tool_results: list[str],
     *,
     allow_antigravity: bool = True,
+    allowed_tools: Sequence[Callable[..., Any]] | None = None,
 ) -> list[tuple[str, str]]:
     """Выполнить пакет вызовов инструментов и зафиксировать результаты в истории."""
+    allowed_names = (
+        {getattr(fn, "__name__", "") for fn in allowed_tools}
+        if allowed_tools is not None
+        else None
+    )
     round_tool_results: list[tuple[str, str]] = []
     for call in tool_calls:
         if not allow_antigravity and call.function.name == "ask_antigravity":
@@ -203,6 +232,17 @@ def _execute_tool_batch(
                 "Инструмент ask_antigravity отключён для этого запроса: "
                 "пользователь отказался передавать задачу Antigravity. "
                 "Ответь самостоятельно на основе доступных данных."
+            )
+        elif allowed_names is not None and call.function.name not in allowed_names:
+            result = (
+                f"Инструмент {call.function.name} не разрешён на этом шаге диалога. "
+                "Ответь на основе уже полученных данных."
+            )
+        elif execute_tool_call is _DEFAULT_EXECUTE_TOOL_CALL:
+            result = execute_tool_call(
+                call,
+                allow_antigravity=allow_antigravity,
+                allowed_tools=allowed_tools,
             )
         else:
             result = execute_tool_call(call)
@@ -233,11 +273,17 @@ def _build_round_instruction(
             if "search_web" in used_names and tool_rounds_used < MAX_TOOL_ROUNDS
             else None
         )
+        tool_rule = (
+            "При необходимости точного подсчёта допустимы только calculate_expression и calculate_datetime; "
+            "повторный поиск и прочие инструменты не вызывай."
+            if followup_tools
+            else "Не вызывай никакие инструменты."
+        )
         instruction = (
             "Теперь сформулируй итоговый, естественный и дружелюбный ответ для пользователя на основе полученных данных. "
             "Если использовалась память — ответь человеческим языком (например: 'Твоего хомяка зовут Ракета!'), без служебных маркеров. "
             "Если пользователь просил написать код — предоставь чистый код в блоке ```python ... ```. "
-            "Не вызывай другие инструменты."
+            + tool_rule
         )
         return True, followup_tools, instruction
 
@@ -252,7 +298,7 @@ def _build_round_instruction(
         True,
         None,
         "Теперь ответь на исходный вопрос, используя результаты проверок выше. "
-        "Начни с прямого вывода. Не вызывай другие инструменты.",
+        "Начни с прямого вывода. Не вызывай никакие инструменты.",
     )
 
 
@@ -274,7 +320,7 @@ def _try_direct_passthrough(
         and round_tool_results
         and all(name in DIRECT_PASSTHROUGH_TOOLS for name, _ in round_tool_results)
         and not any(
-            name == "calculate_expression" and result.startswith("Ошибка")
+            name == "calculate_expression" and result.startswith(("Ошибка", "Инструмент "))
             for name, result in round_tool_results
         )
     ):
@@ -285,10 +331,20 @@ def _try_direct_passthrough(
         for name, result in round_tool_results
         if name == "ask_antigravity" and result.startswith("ESCALATE_ERROR:")
     ]
+    successful_results = [
+        (name, result)
+        for name, result in round_tool_results
+        if not (name == "ask_antigravity" and result.startswith("ESCALATE_ERROR:"))
+        and not result.startswith(("Ошибка", "Инструмент "))
+    ]
     if escalate_errors:
         for err_msg in escalate_errors:
             render_message(err_msg, role="notice")
-        return "", finalize_stats(aggregate_stats, request_started_ns), False
+        if not successful_results:
+            return "", finalize_stats(aggregate_stats, request_started_ns), False
+        answer = "\n\n".join(result for _, result in successful_results)
+        render_passthrough_reply(answer, label="Ответ ›")
+        return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
     answer = "\n\n".join(result for _, result in round_tool_results)
     label = (
@@ -305,17 +361,31 @@ def generate_answer(
     messages: Sequence[ChatMessage],
     think_mode: bool | str,
     *,
-    allow_antigravity: bool = True,
+    allow_antigravity: bool = False,
 ) -> tuple[str, StatsRecord | None, bool]:
     """Сгенерировать ответ модели, выполнив до MAX_TOOL_ROUNDS раундов инструментов."""
     request_started_ns = time.perf_counter_ns()
-    last_user_text = next(
+    raw_last_user_text = next(
         (item["content"] for item in reversed(messages) if item.get("role") == "user"),
         "",
     )
-    shortcut_reply, working_messages = prepare_turn_or_shortcut(
-        model, messages, last_user_text, request_started_ns
+    last_user_text = raw_last_user_text
+    initial_tools, tools_dropped = fit_tools_to_context(
+        _available_tools_for_turn(allow_antigravity),
+        get_context_tokens(),
     )
+    try:
+        shortcut_reply, working_messages = prepare_turn_or_shortcut(
+            model,
+            messages,
+            last_user_text,
+            request_started_ns,
+            tools_override=initial_tools,
+        )
+    except TypeError:
+        shortcut_reply, working_messages = prepare_turn_or_shortcut(
+            model, messages, last_user_text, request_started_ns
+        )
     if shortcut_reply is not None:
         render_shortcut_reply(
             shortcut_reply.answer, tool_label=shortcut_reply.tool_label
@@ -324,6 +394,12 @@ def generate_answer(
     assert working_messages is not None
 
     emitted_notices: set[str] = set()
+    if tools_dropped:
+        tools_notice = (
+            "Контекст модели невелик — часть или все схемы инструментов отключены."
+        )
+        emitted_notices.add(tools_notice)
+        render_message(tools_notice, role="notice")
     working_user_text = next(
         (
             str(item.get("content") or "")
@@ -359,15 +435,17 @@ def generate_answer(
     agy_token = _ALLOW_ANTIGRAVITY_CTX.set(allow_antigravity)
     try:
         for _attempt in range(max_loop_attempts):
-            active_tools = (
-                None
-                if force_final_answer and not followup_tool_functions
-                else (
+            active_tools: list[Callable[..., Any]] | None = None
+            if not (force_final_answer and not followup_tool_functions):
+                candidate_active = (
                     followup_tool_functions
                     if force_final_answer
                     else _available_tools_for_turn(allow_antigravity)
                 )
-            )
+                fitted_active, _ = fit_tools_to_context(
+                    candidate_active, get_context_tokens()
+                )
+                active_tools = fitted_active or None
             working_messages, step_notices = fit_messages_to_budget(
                 working_messages,
                 tools=active_tools,
@@ -398,9 +476,73 @@ def generate_answer(
                 )
             )
             if retry_no_tools:
+                no_tools_notice = (
+                    "Модель или шаблон не поддержали вызов инструментов — повторяю ответ напрямую."
+                )
+                if no_tools_notice not in emitted_notices:
+                    emitted_notices.add(no_tools_notice)
+                    render_message(no_tools_notice, role="notice")
                 force_final_answer = True
                 followup_tool_functions = None
+                if not tools_used:
+                    try:
+                        _, rebuilt = prepare_turn_or_shortcut(
+                            model,
+                            messages,
+                            raw_last_user_text,
+                            request_started_ns,
+                            tools_override=[],
+                            include_tool_instructions=False,
+                        )
+                        if rebuilt is not None:
+                            working_messages = rebuilt
+                            last_user_text = raw_last_user_text
+                    except TypeError:
+                        pass
                 continue
+
+            aggregate_stats = merge_stats(aggregate_stats, collect_stats(last_chunk))
+            if interrupted:
+                return answer, finalize_stats(aggregate_stats, request_started_ns), True
+
+            stream_has_done_attr = last_chunk is not None and hasattr(last_chunk, "done")
+            stream_done = getattr(last_chunk, "done", None) if last_chunk is not None else None
+            done_reason = (
+                str(getattr(last_chunk, "done_reason", "") or "").lower()
+                if last_chunk is not None
+                else ""
+            )
+            if stream_has_done_attr and stream_done is not True:
+                raise RuntimeError(
+                    "Поток ответа Ollama оборвался до завершения (отсутствует done=True)."
+                )
+            if done_reason == "length":
+                if tool_calls:
+                    raise RuntimeError(
+                        "Генерация вызова инструмента была обрезана по лимиту длины (done_reason=length)."
+                    )
+                trunc_notice = "Ответ модели обрезан по лимиту длины (MAX_RESPONSE_TOKENS)."
+                if trunc_notice not in emitted_notices:
+                    emitted_notices.add(trunc_notice)
+                    render_message(trunc_notice, role="notice")
+                trunc_suffix = "\n\n> ⚠️ Ответ модели обрезан по лимиту длины генерации."
+                if answer and not answer.endswith(trunc_suffix):
+                    answer += trunc_suffix
+                if aggregate_stats is None:
+                    aggregate_stats = {"done_reason": "length", "truncated": True}
+                else:
+                    aggregate_stats["done_reason"] = "length"
+                    aggregate_stats["truncated"] = True
+                if thinking or answer:
+                    working_messages.append(
+                        {
+                            "role": "assistant",
+                            "thinking": thinking,
+                            "content": answer,
+                            "tool_calls": [],
+                        }
+                    )
+                return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
             should_recover = (
                 tools_used
@@ -415,10 +557,6 @@ def generate_answer(
                 and weak_tool_answer(answer)
                 and recovery_attempted
             )
-
-            aggregate_stats = merge_stats(aggregate_stats, collect_stats(last_chunk))
-            if interrupted:
-                return answer, finalize_stats(aggregate_stats, request_started_ns), True
 
             if thinking or answer or tool_calls:
                 working_messages.append(
@@ -477,6 +615,7 @@ def generate_answer(
                     working_messages,
                     compact_tool_results,
                     allow_antigravity=allow_antigravity,
+                    allowed_tools=[] if active_tools is None else active_tools,
                 )
             except KeyboardInterrupt:
                 return (
@@ -512,4 +651,10 @@ def generate_answer(
 
     answer = "Остановился: модель превысила лимит последовательных вызовов инструментов."
     render_message(answer, role="notice")
-    return answer, finalize_stats(aggregate_stats, request_started_ns), False
+    final_stats = finalize_stats(aggregate_stats, request_started_ns)
+    if final_stats is None:
+        final_stats = {"failed": True, "error_reason": "tool_limit"}
+    else:
+        final_stats["failed"] = True
+        final_stats["error_reason"] = "tool_limit"
+    return answer, final_stats, False

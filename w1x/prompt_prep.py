@@ -120,6 +120,50 @@ def _effective_response_reserve(num_ctx: int) -> int:
     return min(config.MAX_RESPONSE_TOKENS, max(128, num_ctx // 2))
 
 
+def compute_context_budget(
+    num_ctx: int,
+    tools: Sequence[Any] | None = None,
+) -> tuple[int, int]:
+    """Вычислить согласованные бюджеты (input_budget, response_reserve) в рамках num_ctx."""
+    tools_tokens = estimate_tools_tokens(tools)
+    if tools_tokens == 0:
+        response_reserve = _effective_response_reserve(num_ctx)
+        input_budget = max(64, num_ctx - response_reserve)
+        return input_budget, response_reserve
+
+    remaining = num_ctx - tools_tokens
+    if remaining >= 256:
+        response_reserve = min(config.MAX_RESPONSE_TOKENS, max(128, remaining // 2))
+        if remaining - response_reserve < 128:
+            response_reserve = max(64, remaining - 128)
+        input_budget = max(64, remaining - response_reserve)
+        return input_budget, response_reserve
+
+    response_reserve = max(64, min(config.MAX_RESPONSE_TOKENS, num_ctx // 4))
+    input_budget = max(64, num_ctx - response_reserve - tools_tokens)
+    return input_budget, response_reserve
+
+
+def fit_tools_to_context(
+    tools: Sequence[Any] | None,
+    num_ctx: int,
+) -> tuple[list[Any], bool]:
+    """Отфильтровать схемы инструментов, чтобы схемы + диалог + ответ уместились в num_ctx."""
+    if not tools:
+        return [], False
+    min_reserve = max(128, min(config.MAX_RESPONSE_TOKENS, num_ctx // 4))
+    min_input = max(128, num_ctx // 4)
+    max_tools_budget = max(0, num_ctx - min_reserve - min_input)
+    kept: list[Any] = []
+    used = 0
+    for fn in tools:
+        tok = _tool_schema_tokens(fn)
+        if used + tok <= max_tools_budget:
+            kept.append(fn)
+            used += tok
+    return kept, len(kept) < len(tools)
+
+
 def truncate_text_to_token_budget(
     text: str,
     max_tokens: int,
@@ -238,12 +282,15 @@ def _trim_conversation_with_notices(
     ]
 
     num_ctx = config.get_context_tokens()
-    response_reserve = _effective_response_reserve(num_ctx)
-    tools_tokens = estimate_tools_tokens(tools)
+    active_tools = TOOL_FUNCTIONS if tools is None else tools
+    input_budget, _ = compute_context_budget(num_ctx, active_tools)
     sys_tokens = estimate_message_tokens({"role": "system", "content": system_payload})
-
-    raw_conv_tokens = num_ctx - response_reserve - tools_tokens - sys_tokens
-    conv_token_budget = max(max(64, num_ctx // 4), raw_conv_tokens)
+    min_conv_reserve = max(64, input_budget // 3)
+    if sys_tokens + min_conv_reserve > input_budget:
+        max_sys = max(32, input_budget - min_conv_reserve)
+        system_payload, _ = truncate_text_to_token_budget(system_payload, max_sys)
+        sys_tokens = estimate_message_tokens({"role": "system", "content": system_payload})
+    conv_token_budget = max(64, input_budget - sys_tokens)
     char_budget = get_max_history_chars()
 
     used_tokens = 0
@@ -331,10 +378,7 @@ def fit_messages_to_budget(
         return msgs, []
 
     num_ctx = config.get_context_tokens()
-    response_reserve = _effective_response_reserve(num_ctx)
-    tools_tokens = estimate_tools_tokens(tools)
-    raw_input_budget = num_ctx - response_reserve - tools_tokens
-    input_budget = max(max(128, num_ctx // 4), raw_input_budget)
+    input_budget, _ = compute_context_budget(num_ctx, tools)
 
     def _total_tokens() -> int:
         return sum(estimate_message_tokens(m) for m in msgs)
@@ -414,19 +458,8 @@ def fit_messages_to_budget(
     if _total_tokens() <= input_budget:
         return msgs, notices
 
-    # 4. Если всё ещё превышен бюджет — удаляем старые промежуточные шаги цикла группами (assistant+tool) или сжимаем сообщения
-    start_protect = active_user_idx if active_user_idx is not None else 1
-    while _total_tokens() > input_budget and len(msgs) > start_protect + 2:
-        # Оставляем system (0), active_user (start_protect) и хвост последних шагов
-        popped = msgs.pop(start_protect + 1)
-        if popped.get("role") == "assistant" and popped.get("tool_calls"):
-            while (
-                len(msgs) > start_protect + 1
-                and msgs[start_protect + 1].get("role") == "tool"
-            ):
-                msgs.pop(start_protect + 1)
-
-    if _total_tokens() > input_budget and msgs[0].get("role") == "system":
+    # 4. Сначала сжимаем system, active_user и текстовые сообщения до удаления tool-шагов.
+    if msgs[0].get("role") == "system":
         min_conv_reserve = max(256, input_budget // 3)
         max_sys_tokens = max(128, input_budget - min_conv_reserve)
         sys_tok = estimate_message_tokens(msgs[0])
@@ -438,14 +471,13 @@ def fit_messages_to_budget(
             if changed:
                 msgs[0]["content"] = new_sys
 
-    compress_order = list(range(1, len(msgs) - 1)) + ([len(msgs) - 1] if len(msgs) > 1 else [])
-    for idx in compress_order:
+    def _compress_message_index(idx: int) -> None:
         total_now = _total_tokens()
         if total_now <= input_budget:
-            break
+            return
         content = str(msgs[idx].get("content") or "")
         if not content:
-            continue
+            return
         cur_tok = estimate_tokens(content)
         excess = total_now - input_budget
         target_tok = max(16, cur_tok - excess)
@@ -468,6 +500,75 @@ def fit_messages_to_budget(
                     "Вывод инструмента превысил лимит контекста и был сокращён."
                 )
 
+    if _total_tokens() > input_budget:
+        non_tool_indices = [
+            idx
+            for idx in range(1, len(msgs))
+            if msgs[idx].get("role") != "tool"
+        ]
+        if non_tool_indices and len(msgs) - 1 in non_tool_indices:
+            non_tool_indices = [i for i in non_tool_indices if i != len(msgs) - 1] + [len(msgs) - 1]
+        for idx in non_tool_indices:
+            if _total_tokens() <= input_budget:
+                break
+            _compress_message_index(idx)
+
+    if _total_tokens() > input_budget:
+        for idx in range(1, len(msgs)):
+            if _total_tokens() <= input_budget:
+                break
+            if msgs[idx].get("role") == "tool":
+                _compress_message_index(idx)
+
+    # 5. Если даже после сжатия текстов бюджет превышен — удаляем старые промежуточные шаги,
+    #    сохраняя самый свежий/единственный раунд tool-выводов; при необходимости дожимаем system.
+    start_protect = active_user_idx if active_user_idx is not None else 1
+    evicted_steps = False
+    while _total_tokens() > input_budget and len(msgs) > start_protect + 2:
+        last_tool_group_start = next(
+            (
+                i
+                for i in range(len(msgs) - 1, start_protect, -1)
+                if msgs[i].get("role") == "assistant" and msgs[i].get("tool_calls")
+            ),
+            None,
+        )
+        if last_tool_group_start is not None and start_protect + 1 >= last_tool_group_start:
+            break
+        popped = msgs.pop(start_protect + 1)
+        evicted_steps = True
+        if popped.get("role") == "assistant" and popped.get("tool_calls"):
+            while (
+                len(msgs) > start_protect + 1
+                and msgs[start_protect + 1].get("role") == "tool"
+            ):
+                msgs.pop(start_protect + 1)
+
+    if _total_tokens() > input_budget and msgs[0].get("role") == "system":
+        excess = _total_tokens() - input_budget
+        sys_content = str(msgs[0].get("content") or "")
+        sys_content_tok = estimate_tokens(sys_content)
+        target_sys_tok = max(32, sys_content_tok - excess)
+        if target_sys_tok < sys_content_tok:
+            new_sys, changed = truncate_text_to_token_budget(sys_content, target_sys_tok)
+            if changed:
+                msgs[0]["content"] = new_sys
+
+    while _total_tokens() > input_budget and len(msgs) > start_protect + 2:
+        popped = msgs.pop(start_protect + 1)
+        evicted_steps = True
+        if popped.get("role") == "assistant" and popped.get("tool_calls"):
+            while (
+                len(msgs) > start_protect + 1
+                and msgs[start_protect + 1].get("role") == "tool"
+            ):
+                msgs.pop(start_protect + 1)
+
+    if evicted_steps:
+        notices.append(
+            "Часть промежуточных шагов истории была удалена из-за лимита контекста."
+        )
+
     return msgs, list(dict.fromkeys(notices))
 
 
@@ -483,11 +584,13 @@ def _precompute_math_block(last_user_text: str) -> str:
     )
     normalized_text = last_user_text.replace("×", "*").replace("÷", "/")
     math_candidates = re.findall(
-        r"(?<![a-zA-Z0-9_])[\d\s().,+\-*/%]{3,}(?![a-zA-Z0-9_])",
+        r"(?<![a-zA-Z0-9_.])[\d\s().,+\-*/%]{3,}(?![a-zA-Z0-9_])",
         normalized_text,
     )
     for cand in math_candidates:
-        cand_clean = cand.strip(" ,.")
+        cand_clean = cand.rstrip(" ,.").lstrip(" ,")
+        if cand_clean.startswith(".") and not re.match(r"^\.\d", cand_clean):
+            cand_clean = cand_clean.lstrip(".")
         if not has_explicit_math_intent and re.fullmatch(r"\d{1,3}/\d{1,3}", cand_clean):
             continue
         if _is_non_math_literal(cand_clean):
@@ -525,6 +628,7 @@ def _build_runtime_system_prompt(
     precomputed_datetime: str | None = None,
     *,
     tools: Sequence[Any] | None = None,
+    include_tool_instructions: bool = True,
 ) -> str:
     """Собрать системный промпт с текущей датой, правилами и памятью в рамках бюджета."""
     now_dt = datetime.now()
@@ -543,10 +647,12 @@ def _build_runtime_system_prompt(
         else ""
     )
 
+    effective_tool_instructions = TOOL_INSTRUCTIONS if include_tool_instructions else ""
+
     def _assemble(
         sys_base: str,
         mem_text: str,
-        tool_inst: str = TOOL_INSTRUCTIONS,
+        tool_inst: str = effective_tool_instructions,
         fmt_inst: str = FORMAT_INSTRUCTIONS,
     ) -> str:
         parts = [p for p in (
@@ -562,14 +668,12 @@ def _build_runtime_system_prompt(
         return "\n\n".join(parts)
 
     num_ctx = config.get_context_tokens()
-    response_reserve = _effective_response_reserve(num_ctx)
     active_tools = TOOL_FUNCTIONS if tools is None else tools
-    tools_tokens = estimate_tools_tokens(active_tools)
-    available_input = max(max(128, num_ctx // 4), num_ctx - response_reserve - tools_tokens)
-    min_conversation_reserve = max(256, available_input // 3)
-    max_system_tokens = max(128, available_input - min_conversation_reserve)
+    available_input, _ = compute_context_budget(num_ctx, active_tools)
+    min_conversation_reserve = max(128, available_input // 3)
+    max_system_tokens = max(64, available_input - min_conversation_reserve)
 
-    cur_tool_inst = TOOL_INSTRUCTIONS
+    cur_tool_inst = effective_tool_instructions
     cur_fmt_inst = FORMAT_INSTRUCTIONS
     base_only = _assemble(base_prompt, "", cur_tool_inst, cur_fmt_inst)
     base_only_tokens = estimate_tokens(base_only) + 4
@@ -603,6 +707,9 @@ def prepare_turn_or_shortcut(
     messages: Sequence[ChatMessage],
     last_user_text: str,
     request_started_ns: int,
+    *,
+    tools_override: Sequence[Any] | None = None,
+    include_tool_instructions: bool = True,
 ) -> tuple[ShortcutReply | None, list[dict[str, Any]] | None]:
     """Проверить мгновенные shortcut-ответы (уточнение, калькулятор, время) или подготовить историю."""
     if needs_clarification(last_user_text):
@@ -661,16 +768,18 @@ def prepare_turn_or_shortcut(
                 message["content"] = remaining_request
                 break
 
+    budget_tools = TOOL_FUNCTIONS if tools_override is None else tools_override
     runtime_system_prompt = _build_runtime_system_prompt(
         model,
         base_system_prompt,
         effective_user_text,
         precomputed_datetime=precomputed_datetime,
-        tools=TOOL_FUNCTIONS,
+        tools=budget_tools,
+        include_tool_instructions=include_tool_instructions,
     )
     working_messages = trim_messages_for_model(
         effective_messages,
         system_prompt=runtime_system_prompt,
-        tools=TOOL_FUNCTIONS,
+        tools=budget_tools,
     )
     return None, working_messages
