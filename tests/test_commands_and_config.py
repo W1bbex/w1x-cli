@@ -540,8 +540,14 @@ def test_dispatch_slash_command_config_parses_stats_enabled_strictly(monkeypatch
     from w1x import commands, session
 
     state = session.SessionState(model="m", system_prompt="sys", messages=[], stats_enabled=True)
+    cfgs = iter(
+        [
+            {"default_model": "m", "stats_enabled": True},
+            {"default_model": "m", "stats_enabled": "false"},
+        ]
+    )
     monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: False)
-    monkeypatch.setattr(w1x_app, "load_user_config", lambda: {"default_model": "m", "stats_enabled": "false"})
+    monkeypatch.setattr(w1x_app, "load_user_config", lambda: next(cfgs))
 
     assert commands.dispatch_slash_command("/config", "", state) is True
     assert state.stats_enabled is False
@@ -727,3 +733,61 @@ def test_update_user_config_uses_config_file_lock(tmp_path, monkeypatch):
     assert config.update_user_config({"stats_enabled": True}) is True
     assert locked_targets == [cfg_file]
     assert json.loads(cfg_file.read_text(encoding="utf-8"))["stats_enabled"] is True
+
+
+def test_handle_memory_cmd_reports_unreadable_file_instead_of_zero_facts(monkeypatch):
+    from w1x import commands
+
+    buf = io.StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=buf, force_terminal=False, color_system=None))
+    monkeypatch.setattr(commands, "load_facts_with_status", lambda: ([], False))
+
+    commands.handle_memory_cmd([], "")
+    rendered = buf.getvalue()
+    assert "Не удалось прочитать файл постоянной памяти" in rendered
+
+
+def test_slash_commands_report_save_failure_and_conflict_notice(tmp_path, monkeypatch):
+    from w1x import commands, session
+
+    buf = io.StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=buf, force_terminal=False, color_system=None))
+
+    fork_file = tmp_path / "chat-session-99.json"
+    state = session.SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+        ],
+    )
+
+    monkeypatch.setattr(commands, "save_current_chat", lambda *_a: False)
+    monkeypatch.setattr(commands, "consume_conflict_notice", lambda: None)
+    commands.dispatch_slash_command("/undo", "", state)
+    assert "Не удалось сохранить изменения диалога" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    notices = iter([fork_file])
+    monkeypatch.setattr(commands, "save_current_chat", lambda *_a: True)
+    monkeypatch.setattr(commands, "consume_conflict_notice", lambda: next(notices, None))
+    commands.dispatch_slash_command("/new", "", state)
+    assert fork_file.name in buf.getvalue()
+
+
+def test_dispatch_slash_command_config_preserves_session_stats_if_unchanged(monkeypatch):
+    from w1x import commands, session
+
+    state = session.SessionState(model="m", system_prompt="sys", messages=[], stats_enabled=False)
+    assert commands.dispatch_slash_command("/stats", "", state) is True
+    assert state.stats_enabled is True
+    assert state.stats_session_override is True
+
+    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: False)
+    monkeypatch.setattr(w1x_app, "load_user_config", lambda: {"default_model": "m", "stats_enabled": False})
+
+    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert state.stats_enabled is True

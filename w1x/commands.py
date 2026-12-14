@@ -9,12 +9,17 @@ from rich.panel import Panel
 from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
-from .chat_store import save_chat, save_current_chat
+from .chat_store import (
+    consume_conflict_notice,
+    get_active_chat_path,
+    save_chat,
+    save_current_chat,
+)
 from .clipboard import copy_to_clipboard
 from .config import is_stats_enabled, load_user_config
 from .memory import (
     forget_facts,
-    load_facts,
+    load_facts_with_status,
 )
 from .models import (
     reset_all_models,
@@ -24,9 +29,12 @@ from .models_ui import choose_model, interactive_config_menu, print_models
 from .pull_manager import GLOBAL_PULL_MANAGER
 from .session import SessionState, print_header, print_help, print_status
 from .terminal import console, print_stats, render_message
-from .testpy import extract_latest_python_code, run_interactive_python_test
+from .testpy import inspect_latest_python_code, run_interactive_python_test
+from .tools.antigravity import _redact_secrets
 from .tools.workspace import set_file_workspace
 from .types import ChatMessage
+
+_DEFAULT_SAVE_CURRENT_CHAT = save_current_chat
 
 
 def _app_attr(name: str, fallback: Any) -> Any:
@@ -34,6 +42,26 @@ def _app_attr(name: str, fallback: Any) -> Any:
     if app_mod is not None and hasattr(app_mod, name):
         return getattr(app_mod, name)
     return fallback
+
+
+def _persist_chat_in_cmd(system_prompt: str, messages: Sequence[ChatMessage]) -> bool:
+    save_fn = (
+        save_current_chat
+        if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
+        else _app_attr("save_current_chat", save_current_chat)
+    )
+    saved = bool(save_fn(system_prompt, list(messages)))
+    conflict_path = consume_conflict_notice()
+    if conflict_path is not None:
+        console.print(
+            "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
+            f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
+        )
+    if not saved:
+        console.print(
+            "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
+        )
+    return saved
 
 
 def looks_like_launch_command(text: str) -> bool:
@@ -118,9 +146,16 @@ def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "") -> No
         return
 
     show_all = normalized_arg in {"all", "все"}
-    turns = sum(item["role"] == "user" for item in messages)
-    facts = load_facts()
-    if not facts:
+    session_turns = sum(item.get("role") == "user" for item in messages)
+    stored_candidates = [
+        item for item in messages if item.get("role") in {"user", "assistant"}
+    ][-config.MAX_SAVED_MESSAGES:]
+    saved_turns = sum(item.get("role") == "user" for item in stored_candidates)
+    active_chat_path = get_active_chat_path()
+    facts, facts_ok = load_facts_with_status()
+    if not facts_ok:
+        fact_block = "[yellow]⚠ Не удалось прочитать файл постоянной памяти (показано 0 фактов, файл не изменён).[/yellow]"
+    elif not facts:
         fact_block = "Постоянных фактов пока нет."
     elif show_all:
         fact_block = "\n".join(
@@ -141,10 +176,10 @@ def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "") -> No
 
     console.print(
         Panel(
-            f"Сохранено сообщений пользователя: [bold]{turns}[/bold]\n"
-            f"Лимит истории: [bold]{config.MAX_SAVED_MESSAGES} сообщений[/bold]\n"
+            f"Сообщений пользователя в сессии: [bold]{session_turns}[/bold] "
+            f"(сохраняется до {config.MAX_SAVED_MESSAGES} записей диалога, в снимке: [bold]{saved_turns}[/bold])\n"
             f"Постоянных фактов: [bold]{len(facts)}[/bold]\n"
-            f"Файл диалога: {escape_markup(str(config.CURRENT_CHAT_PATH))}\n"
+            f"Файл диалога: {escape_markup(str(active_chat_path))}\n"
             f"Файл фактов: {escape_markup(str(config.FACTS_PATH))}\n\n"
             f"{fact_block}\n\n"
             "[dim]/new очищает диалог, но не постоянные факты; "
@@ -163,8 +198,18 @@ def handle_testpy_cmd(
     *,
     can_persist: bool = True,
 ) -> str:
-    code_to_test = argument or extract_latest_python_code(messages)
+    if argument:
+        code_to_test = argument
+        syntax_error: str | None = None
+    else:
+        code_to_test, syntax_error = inspect_latest_python_code(messages)
     if not code_to_test:
+        if syntax_error:
+            console.print(
+                "[yellow]Последний Python-блок содержит синтаксическую ошибку "
+                f"({escape_markup(syntax_error)}) и не был запущен.[/yellow]"
+            )
+            return last_response
         console.print("[yellow]В диалоге не найдено исполняемого Python-кода для тестирования.[/yellow]")
         console.print("[dim]Подсказка: вы можете передать код напрямую: /testpy print('hello')[/dim]")
         return last_response
@@ -180,7 +225,13 @@ def handle_testpy_cmd(
     else:
         console.print(f"[yellow]⚠ Тестирование завершилось с кодом {exit_code}. Результат сохранён в диалог.[/yellow]")
 
-    session_snippet = log_content[:6000] if log_content else "Скрипт выполнился без вывода в консоль"
+    clean_log = _redact_secrets(log_content) if log_content else ""
+    if not clean_log:
+        session_snippet = "Скрипт выполнился без вывода в консоль"
+    elif len(clean_log) > 6000:
+        session_snippet = "[... ранний лог запусков сокращён ...]\n" + clean_log[-5900:]
+    else:
+        session_snippet = clean_log
     messages.append({
         "role": "user",
         "content": (
@@ -195,7 +246,7 @@ def handle_testpy_cmd(
         "content": f"Лог тестирования получен (код {exit_code}). Если нужно исправить логику или ошибки ввода — напиши!"
     })
     if can_persist:
-        _app_attr("save_current_chat", save_current_chat)(system_prompt, messages)
+        _persist_chat_in_cmd(system_prompt, messages)
     return messages[-1]["content"]
 
 
@@ -237,11 +288,16 @@ def dispatch_slash_command(
 ) -> bool:
     """Обработать встроенную слэш-команду и вернуть True, если ход завершён."""
     def _run_config_and_sync() -> None:
+        load_cfg = _app_attr("load_user_config", load_user_config)
+        before_stats = is_stats_enabled(load_cfg())
         cfg_menu = _app_attr("interactive_config_menu", interactive_config_menu)
         model_explicitly_changed = cfg_menu()
-        load_cfg = _app_attr("load_user_config", load_user_config)
         updated_cfg = load_cfg()
-        state.stats_enabled = is_stats_enabled(updated_cfg)
+        after_stats = is_stats_enabled(updated_cfg)
+        if after_stats != before_stats or not state.stats_session_override:
+            state.stats_enabled = after_stats
+            if after_stats != before_stats:
+                state.stats_session_override = False
         configured_model = updated_cfg.get("default_model")
         if (
             configured_model
@@ -297,9 +353,13 @@ def dispatch_slash_command(
 
     if command in {"/new", "/clear"}:
         state.reset_context()
+        saved = True
         if state.chat_loaded_ok:
-            _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
-        console.print("[green]Новый диалог начат.[/green]")
+            saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+        if saved:
+            console.print("[green]Новый диалог начат.[/green]")
+        else:
+            console.print("[yellow]Новый диалог начат только в памяти текущей сессии.[/yellow]")
         return True
 
     if command == "/cls":
@@ -309,6 +369,7 @@ def dispatch_slash_command(
 
     if command == "/stats":
         state.stats_enabled = not state.stats_enabled
+        state.stats_session_override = True
         label = "включена" if state.stats_enabled else "выключена"
         console.print(f"[green]Статистика {label}.[/green]")
         if state.stats_enabled:
@@ -343,9 +404,13 @@ def dispatch_slash_command(
             else:
                 state.messages.insert(0, {"role": "system", "content": state.system_prompt})
             state.sync_active_data()
+            saved = True
             if state.chat_loaded_ok:
-                _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
-            console.print("[green]Системная инструкция обновлена.[/green]")
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+            if saved:
+                console.print("[green]Системная инструкция обновлена.[/green]")
+            else:
+                console.print("[yellow]Системная инструкция обновлена только в памяти сессии.[/yellow]")
         return True
 
     if command == "/copy":
@@ -384,9 +449,13 @@ def dispatch_slash_command(
 
     if command == "/undo":
         if state.undo_turn():
+            saved = True
             if state.chat_loaded_ok:
-                _app_attr("save_current_chat", save_current_chat)(state.system_prompt, state.messages)
-            console.print("[green]Последний ход удалён.[/green]")
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+            if saved:
+                console.print("[green]Последний ход удалён.[/green]")
+            else:
+                console.print("[yellow]Последний ход удалён только в памяти сессии.[/yellow]")
         else:
             console.print("[dim]Удалять нечего.[/dim]")
         return True
