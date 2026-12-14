@@ -1,11 +1,11 @@
 """Реестр и диспетчер вызова встроенных инструментов W1x."""
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..memory import memory
 from ..terminal import console, render_message, run_with_spinner
-from .antigravity import ask_antigravity, cancel_active_agy
+from .antigravity import agy_cancellation_scope, ask_antigravity
 from .datetime_tool import calculate_datetime
 from .math_tool import calculate_expression
 from .python_runner import run_python_code
@@ -29,7 +29,18 @@ DIRECT_PASSTHROUGH_TOOLS = {
 }
 
 
-def execute_tool_call(call: Any, *, allow_antigravity: bool = True) -> str:
+def _tool_name_of(tool: Callable[..., Any] | str) -> str:
+    if isinstance(tool, str):
+        return tool
+    return str(getattr(tool, "__name__", ""))
+
+
+def execute_tool_call(
+    call: Any,
+    *,
+    allow_antigravity: bool = True,
+    allowed_tools: Sequence[Callable[..., Any] | str] | None = None,
+) -> str:
     """Выполнить один tool-call модели с единой обработкой ошибок и отмены."""
     name = call.function.name
     if name == "ask_antigravity" and not allow_antigravity:
@@ -38,6 +49,13 @@ def execute_tool_call(call: Any, *, allow_antigravity: bool = True) -> str:
             "пользователь отказался передавать задачу Antigravity. "
             "Ответь самостоятельно на основе доступных данных."
         )
+    if allowed_tools is not None:
+        allowed_names = {_tool_name_of(tool) for tool in allowed_tools}
+        if name not in allowed_names:
+            return (
+                f"Инструмент {name} не разрешён на этом шаге диалога. "
+                "Ответь на основе уже полученных данных."
+            )
     arguments = call.function.arguments or {}
     if isinstance(arguments, str):
         try:
@@ -63,13 +81,18 @@ def execute_tool_call(call: Any, *, allow_antigravity: bool = True) -> str:
     render_message(labels.get(name, name), role="tool")
     try:
         if name == "ask_antigravity":
-            return str(
-                run_with_spinner(
-                    "Antigravity думает...",
-                    lambda: function(**arguments),
-                    on_interrupt=cancel_active_agy,
+            with agy_cancellation_scope() as (cancel_event, cancel_agy):
+                return str(
+                    run_with_spinner(
+                        "Antigravity думает...",
+                        lambda: (
+                            "ESCALATE_ERROR: Antigravity отменена пользователем."
+                            if cancel_event.is_set()
+                            else function(**arguments)
+                        ),
+                        on_interrupt=cancel_agy,
+                    )
                 )
-            )
         return str(function(**arguments))
     except KeyboardInterrupt:
         raise

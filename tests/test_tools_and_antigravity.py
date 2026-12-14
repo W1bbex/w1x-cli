@@ -183,3 +183,114 @@ def test_ask_antigravity_cancel_during_communicate_returns_cancel_message(monkey
 
     res = antigravity.ask_antigravity("analyze")
     assert res == "ESCALATE_ERROR: Antigravity отменена пользователем."
+
+
+def test_is_explicit_agy_request_rejects_bare_mentions_and_questions():
+    assert antigravity.is_explicit_agy_request("Что такое agy?") is False
+    assert antigravity.is_explicit_agy_request("Как работает антигравити в этом CLI?") is False
+    assert antigravity.is_explicit_agy_request("Когда стоит использовать antigravity?") is False
+    assert antigravity.is_explicit_agy_request("agy помогает в сложных задачах") is False
+
+
+def test_is_explicit_agy_request_rejects_negation_and_marks_declined():
+    declined_samples = [
+        "Не передавай это старшей модели, ответь сам",
+        "Не передавай в agy, просто объясни",
+        "Реши без антигравити",
+        "Не спрашивай у antigravity про этот баг",
+    ]
+    for prompt in declined_samples:
+        assert antigravity.is_explicit_agy_request(prompt) is False
+        assert antigravity.is_agy_declined_in_text(prompt) is True
+        assert antigravity.should_auto_escalate(prompt) is False
+
+
+def test_is_explicit_agy_request_accepts_imperative_delegation():
+    explicit_samples = [
+        "Передай это в agy",
+        "Передай задачу старшей модели",
+        "Спроси у antigravity про архитектуру",
+        "Эскалируй в антигравити",
+        "Ask antigravity about this crash",
+    ]
+    for prompt in explicit_samples:
+        assert antigravity.is_agy_declined_in_text(prompt) is False
+        assert antigravity.is_explicit_agy_request(prompt) is True
+        assert antigravity.should_auto_escalate(prompt) is True
+
+
+def test_ask_antigravity_early_cancel_during_which_prevents_popen(monkeypatch):
+    import threading
+
+    entered_which = threading.Event()
+    cancel_issued = threading.Event()
+    popen_calls: list[object] = []
+    worker_results: list[str] = []
+
+    def slow_which(_cmd: str) -> str:
+        entered_which.set()
+        assert cancel_issued.wait(timeout=2.0)
+        return "C:/fake/agy.exe"
+
+    def fail_popen(*args, **kwargs):
+        popen_calls.append((args, kwargs))
+        raise AssertionError("Popen must not run after early cancel")
+
+    def simulated_spinner(_text, fn, on_interrupt=None):
+        def _run():
+            worker_results.append(fn())
+
+        thread = threading.Thread(target=_run)
+        thread.start()
+        assert entered_which.wait(timeout=2.0)
+        if callable(on_interrupt):
+            on_interrupt()
+        cancel_issued.set()
+        thread.join(timeout=2.0)
+        return worker_results[-1]
+
+    monkeypatch.setattr(antigravity.shutil, "which", slow_which)
+    monkeypatch.setattr(antigravity.subprocess, "Popen", fail_popen)
+    monkeypatch.setattr(antigravity, "run_with_spinner", simulated_spinner)
+
+    res = antigravity.run_agy_for_user("analyze project", [])
+    assert res == "ESCALATE_ERROR: Antigravity отменена пользователем."
+    assert popen_calls == []
+
+
+def test_workspace_list_reports_oserror_instead_of_silent_omission(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    root.mkdir()
+    ok_file = root / "app.py"
+    ok_file.write_text("print(1)\n", encoding="utf-8")
+    broken_file = root / "locked.py"
+    broken_file.write_text("print(2)\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", root)
+    orig_resolve = workspace.Path.resolve
+
+    def flaky_resolve(self, *args, **kwargs):
+        if self.name == "locked.py" and kwargs.get("strict"):
+            raise PermissionError("access denied")
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(workspace.Path, "resolve", flaky_resolve)
+    listing = workspace.list_project_files(".")
+    assert "app.py" in listing
+    assert "Пропущено недоступных объектов: 1" in listing
+
+
+def test_recent_context_for_agy_excludes_declined_turns():
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "разрешённый вопрос", "allow_antigravity": True},
+        {"role": "assistant", "content": "разрешённый ответ"},
+        {"role": "user", "content": "приватный вопрос без старшей модели", "allow_antigravity": False},
+        {"role": "assistant", "content": "приватный ответ"},
+        {"role": "user", "content": "текущая задача"},
+    ]
+    ctx = antigravity.recent_context_for_agy(messages)
+    assert "разрешённый вопрос" in ctx
+    assert "приватный вопрос" not in ctx
+    assert "приватный ответ" not in ctx
+    assert "текущая задача" in ctx

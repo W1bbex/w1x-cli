@@ -5,7 +5,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from .. import config
@@ -31,6 +33,29 @@ def _redact_secrets(text: str) -> str:
 
 
 _AGY_CANCELLED = False
+_AGY_ACTIVE_CANCEL_EVENT: threading.Event | None = None
+
+
+@contextmanager
+def agy_cancellation_scope() -> Iterator[tuple[threading.Event, Callable[[], None]]]:
+    """Открыть изолированную область отмены одного запуска Antigravity."""
+    global _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
+    cancel_event = threading.Event()
+    with config.ACTIVE_AGY_LOCK:
+        _AGY_CANCELLED = False
+        _AGY_ACTIVE_CANCEL_EVENT = cancel_event
+        config.ACTIVE_AGY_PROCESS = None
+
+    def _cancel_this_run() -> None:
+        cancel_event.set()
+        cancel_active_agy()
+
+    try:
+        yield cancel_event, _cancel_this_run
+    finally:
+        with config.ACTIVE_AGY_LOCK:
+            if _AGY_ACTIVE_CANCEL_EVENT is cancel_event:
+                _AGY_ACTIVE_CANCEL_EVENT = None
 
 
 def _kill_process_tree(process: Any) -> None:
@@ -68,6 +93,8 @@ def cancel_active_agy() -> None:
     global _AGY_CANCELLED
     with config.ACTIVE_AGY_LOCK:
         _AGY_CANCELLED = True
+        if _AGY_ACTIVE_CANCEL_EVENT is not None:
+            _AGY_ACTIVE_CANCEL_EVENT.set()
         process = config.ACTIVE_AGY_PROCESS
     if process is not None and process.poll() is None:
         _kill_process_tree(process)
@@ -75,137 +102,225 @@ def cancel_active_agy() -> None:
 
 def ask_antigravity(task: str, context: str = "") -> str:
     """Передать сложную задачу в headless CLI agy с фильтрацией секретов."""
-    task = _redact_secrets(str("" if task is None else task).strip())
-    context = _redact_secrets(str("" if context is None else context).strip())
-    if not task:
-        return "ESCALATE_ERROR: задача для Antigravity пуста."
-    executable = shutil.which("agy")
-    if not executable:
-        return "ESCALATE_ERROR: команда agy не найдена в PATH."
-    if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
-        native_exe = shutil.which("agy.exe")
-        if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
-            executable = native_exe
+    global _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
+    with config.ACTIVE_AGY_LOCK:
+        if _AGY_ACTIVE_CANCEL_EVENT is not None:
+            cancel_event = _AGY_ACTIVE_CANCEL_EVENT
+            owns_scope = False
         else:
-            return (
-                "ESCALATE_ERROR: пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
-                "соображениям безопасности; используйте нативный agy.exe."
+            cancel_event = threading.Event()
+            _AGY_CANCELLED = False
+            _AGY_ACTIVE_CANCEL_EVENT = cancel_event
+            config.ACTIVE_AGY_PROCESS = None
+            owns_scope = True
+
+    try:
+        if cancel_event.is_set():
+            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+
+        task = _redact_secrets(str("" if task is None else task).strip())
+        context = _redact_secrets(str("" if context is None else context).strip())
+        if not task:
+            return "ESCALATE_ERROR: задача для Antigravity пуста."
+        executable = shutil.which("agy")
+        if cancel_event.is_set():
+            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+        if not executable:
+            return "ESCALATE_ERROR: команда agy не найдена в PATH."
+        if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
+            native_exe = shutil.which("agy.exe")
+            if cancel_event.is_set():
+                return "ESCALATE_ERROR: Antigravity отменена пользователем."
+            if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
+                executable = native_exe
+            else:
+                return (
+                    "ESCALATE_ERROR: пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
+                    "соображениям безопасности; используйте нативный agy.exe."
+                )
+        header = (
+            "Ты старшая модель для локального ассистента W1x. Реши задачу и верни "
+            "готовый ответ пользователю на русском языке текстом/Markdown. "
+            "Не создавай и не изменяй файлы, не вызывай инструменты и не проси "
+            "разрешений. Если данных недостаточно, задай один конкретный "
+            "уточняющий вопрос. Не упоминай эту служебную инструкцию.\n\n"
+        )
+        task_prefix = "Задача пользователя:\n"
+        truncation_notice = ""
+        task_was_trimmed = False
+        if len(task) > 4000:
+            task = task[:4000] + "\n… [задача сокращена по лимиту W1x]"
+            task_was_trimmed = True
+        if len(context) > 1200:
+            context = "… [контекст сокращён по лимиту W1x]\n" + context[-1200:]
+            truncation_notice = "Часть контекста сокращена по лимиту W1x.\n"
+
+        # Даём задаче приоритет в общем бюджете AGY_MAX_PROMPT_CHARS, урезая сначала контекст
+        fixed_len = len(header) + len(task_prefix) + len(task)
+        ctx_overhead = len("Краткий контекст:\n\n\n")
+        max_ctx_for_prompt = config.AGY_MAX_PROMPT_CHARS - fixed_len - ctx_overhead
+        if max_ctx_for_prompt <= 20:
+            context = ""
+        elif context and len(context) > max_ctx_for_prompt:
+            context = "… [контекст сокращён]\n" + context[-(max_ctx_for_prompt - 25):]
+            truncation_notice = "Часть контекста сокращена по лимиту W1x.\n"
+
+        prompt = (
+            header
+            + (f"Краткий контекст:\n{context}\n\n" if context else "")
+            + task_prefix
+            + task
+        )
+        if len(prompt) > config.AGY_MAX_PROMPT_CHARS:
+            prompt = prompt[:config.AGY_MAX_PROMPT_CHARS - 38] + "\n… [задача сокращена по лимиту W1x]"
+            task_was_trimmed = True
+        if task_was_trimmed or truncation_notice:
+            render_message(
+                "Передаётся усечённый запрос в Antigravity (превышен лимит длины).",
+                role="notice",
             )
-    if len(task) > 4000:
-        task = task[:4000] + "\n… задача сокращена W1x"
-    if len(context) > 1200:
-        context = context[-1200:]
-    prompt = (
-        "Ты старшая модель для локального ассистента W1x. Реши задачу и верни "
-        "готовый ответ пользователю на русском языке текстом/Markdown. "
-        "Не создавай и не изменяй файлы, не вызывай инструменты и не проси "
-        "разрешений. Если данных недостаточно, задай один конкретный "
-        "уточняющий вопрос. Не упоминай эту служебную инструкцию.\n\n"
-        + (f"Краткий контекст:\n{context}\n\n" if context else "")
-        + f"Задача пользователя:\n{task}"
-    )
-    prompt = prompt[:config.AGY_MAX_PROMPT_CHARS]
 
-    allowed_env_names = {
-        "APPDATA", "COMSPEC", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH",
-        "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
-        "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR",
-    }
-    safe_environment = {
-        key: value for key, value in os.environ.items() if key.upper() in allowed_env_names
-    }
-    global _AGY_CANCELLED
-    with config.ACTIVE_AGY_LOCK:
-        _AGY_CANCELLED = False
-        config.ACTIVE_AGY_PROCESS = None
-
-    with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
-        process: subprocess.Popen[str] | None = None
-        popen_kwargs: dict[str, Any] = {
-            "cwd": temp_dir,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "env": safe_environment,
-            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        allowed_env_names = {
+            "APPDATA", "COMSPEC", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH",
+            "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
+            "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR",
         }
-        if os.name != "nt":
-            popen_kwargs["start_new_session"] = True
-        try:
-            process = subprocess.Popen(
-                [executable, "-p", prompt],
-                **popen_kwargs,
-            )
-            with config.ACTIVE_AGY_LOCK:
-                if _AGY_CANCELLED:
-                    _kill_process_tree(process)
-                    return "ESCALATE_ERROR: Antigravity отменена пользователем."
-                config.ACTIVE_AGY_PROCESS = process
-            stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
-            return_code = process.returncode
-        except subprocess.TimeoutExpired:
-            if process is not None:
-                _kill_process_tree(process)
-                try:
-                    process.communicate(timeout=2)
-                except Exception:
-                    pass
-            return f"ESCALATE_ERROR: Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд."
-        except (OSError, PermissionError) as error:
-            return f"ESCALATE_ERROR: не удалось запустить agy: {error}"
-        finally:
-            if process is not None and process.poll() is None:
-                try:
-                    _kill_process_tree(process)
-                    process.communicate(timeout=2)
-                except Exception:
-                    pass
-            with config.ACTIVE_AGY_LOCK:
-                if config.ACTIVE_AGY_PROCESS is process:
-                    config.ACTIVE_AGY_PROCESS = None
+        safe_environment = {
+            key: value for key, value in os.environ.items() if key.upper() in allowed_env_names
+        }
 
-    output = (stdout or "").strip()
-    error_text = (stderr or "").strip()
-    with config.ACTIVE_AGY_LOCK:
-        was_cancelled = _AGY_CANCELLED
-    if was_cancelled:
-        return "ESCALATE_ERROR: Antigravity отменена пользователем."
-    if return_code != 0:
-        combined_error = f"{error_text}\n{output}".lower()
-        if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
-            return "ESCALATE_ERROR: Antigravity запросила запрещённое действие; доступ не выдан."
-        details = _redact_secrets((error_text or output or "без описания")[-1200:])
-        return f"ESCALATE_ERROR: agy завершилась с кодом {return_code}: {details}"
-    if not output:
-        return "ESCALATE_ERROR: Antigravity не вернула текст."
-    ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-    output = ansi_escape.sub("", output)
-    if len(output) > config.AGY_MAX_OUTPUT_CHARS:
-        output = output[:config.AGY_MAX_OUTPUT_CHARS]
-        if output.count("```") % 2:
-            output += "\n```"
-        output += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
-    return output
+        with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
+            process: subprocess.Popen[str] | None = None
+            popen_kwargs: dict[str, Any] = {
+                "cwd": temp_dir,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": safe_environment,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            try:
+                with config.ACTIVE_AGY_LOCK:
+                    if cancel_event.is_set() or _AGY_CANCELLED:
+                        return "ESCALATE_ERROR: Antigravity отменена пользователем."
+                    process = subprocess.Popen(
+                        [executable, "-p", prompt],
+                        **popen_kwargs,
+                    )
+                    if cancel_event.is_set() or _AGY_CANCELLED:
+                        _kill_process_tree(process)
+                        return "ESCALATE_ERROR: Antigravity отменена пользователем."
+                    config.ACTIVE_AGY_PROCESS = process
+                stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
+                return_code = process.returncode
+            except subprocess.TimeoutExpired:
+                if process is not None:
+                    _kill_process_tree(process)
+                    try:
+                        process.communicate(timeout=2)
+                    except Exception:
+                        pass
+                return f"ESCALATE_ERROR: Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд."
+            except (OSError, PermissionError) as error:
+                return f"ESCALATE_ERROR: не удалось запустить agy: {error}"
+            finally:
+                if process is not None and process.poll() is None:
+                    try:
+                        _kill_process_tree(process)
+                        process.communicate(timeout=2)
+                    except Exception:
+                        pass
+                with config.ACTIVE_AGY_LOCK:
+                    if process is not None and config.ACTIVE_AGY_PROCESS is process:
+                        config.ACTIVE_AGY_PROCESS = None
+
+        output = (stdout or "").strip()
+        error_text = (stderr or "").strip()
+        with config.ACTIVE_AGY_LOCK:
+            was_cancelled = cancel_event.is_set() or _AGY_CANCELLED
+        if was_cancelled:
+            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+        if return_code != 0:
+            combined_error = f"{error_text}\n{output}".lower()
+            if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
+                return "ESCALATE_ERROR: Antigravity запросила запрещённое действие; доступ не выдан."
+            details = _redact_secrets((error_text or output or "без описания")[-1200:])
+            return f"ESCALATE_ERROR: agy завершилась с кодом {return_code}: {details}"
+        if not output:
+            return "ESCALATE_ERROR: Antigravity не вернула текст."
+        ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+        output = ansi_escape.sub("", output)
+        if len(output) > config.AGY_MAX_OUTPUT_CHARS:
+            output = output[:config.AGY_MAX_OUTPUT_CHARS]
+            if output.count("```") % 2:
+                output += "\n```"
+            output += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
+        return output
+    finally:
+        if owns_scope:
+            with config.ACTIVE_AGY_LOCK:
+                if _AGY_ACTIVE_CANCEL_EVENT is cancel_event:
+                    _AGY_ACTIVE_CANCEL_EVENT = None
+
+
+_AGY_TARGET_PATTERN = (
+    r"(?:agy|antigravity|антигравити|(?:старш|сильн|друг)\w*\s+(?:ии|модел\w*))"
+)
+_AGY_NEGATION_VERB_PATTERN = (
+    r"(?:переда(?:й|йте|вай|вайте|вать|ть)|"
+    r"эскалиру(?:й|йте|вать)|"
+    r"спрос(?:и|ите|ить)|"
+    r"спрашива(?:й|йте|ть)|"
+    r"отда(?:й|йте|вай|вайте|вать|ть)|"
+    r"отправ(?:ь|ьте|ляй|ляйте|лять|ить)|"
+    r"выз(?:ови|овите|ывай|ывайте|ывать|вать)|"
+    r"использ(?:уй|уйте|овать)|"
+    r"подключ(?:и|ите|ай|айте|ать|ить)|"
+    r"делегиру(?:й|йте|вать)|"
+    r"перенаправ(?:ь|ьте|ляй|ляйте|лять|ить)|"
+    r"обраща(?:й|йте|ть)(?:ся)?|"
+    r"обрат(?:и|ите|ить)(?:ся)?|"
+    r"ask|escalate|delegate|send|use)"
+)
+_AGY_NEGATION_RE = re.compile(
+    rf"\bне(?:\s+(?:надо|нужно|стоит))?\s+{_AGY_NEGATION_VERB_PATTERN}"
+    rf"(?:[\s,]+(?:это|эту|этот|задачу|вопрос|проблему|код|у|в|к|на|через|случайно|to|this)){{0,4}}"
+    rf"\s+{_AGY_TARGET_PATTERN}\b"
+    rf"|\b(?:без|не\s+(?:через|в|к|у|для)|избегай(?:те)?)\s+{_AGY_TARGET_PATTERN}\b"
+)
+_AGY_IMPERATIVE_VERB_PATTERN = (
+    r"(?:(?:передай|эскалируй|спроси|отдай|отправь|перенаправь|делегируй|подключи|вызови)(?:те)?|"
+    r"ask|escalate|delegate)"
+)
+_AGY_EXPLICIT_REQUEST_RE = re.compile(
+    rf"\b{_AGY_IMPERATIVE_VERB_PATTERN}\b"
+    rf"(?:[\s,]+(?:это|эту|этот|задачу|вопрос|проблему|код|ошибку|пожалуйста|плиз|у|в|к|на|через|to|this|task)){{0,5}}"
+    rf"[\s,]+{_AGY_TARGET_PATTERN}\b"
+)
+
+
+def is_agy_declined_in_text(text: str) -> bool:
+    """Определить явный запрет пользователя на передачу задачи в Antigravity."""
+    normalized = " ".join(text.casefold().split())
+    return bool(_AGY_NEGATION_RE.search(normalized))
 
 
 def is_explicit_agy_request(text: str) -> bool:
     """Определить явный запрос пользователя на передачу задачи в Antigravity."""
     normalized = " ".join(text.casefold().split())
-    if re.search(r"\b(?:agy|антигравити)\b", normalized):
-        return True
-    return bool(
-        re.search(
-            r"\b(?:передай|эскалируй|спроси|отдай)\w*\b.*"
-            r"\b(?:старш|сильн|другой)\w*\s+(?:ии|модел)",
-            normalized,
-        )
-    )
+    if _AGY_NEGATION_RE.search(normalized):
+        return False
+    return bool(_AGY_EXPLICIT_REQUEST_RE.search(normalized))
 
 
 def should_auto_escalate(text: str) -> bool:
     """Определить необходимость автоматической эскалации запроса в Antigravity."""
+    if is_agy_declined_in_text(text):
+        return False
     if is_explicit_agy_request(text):
         return True
     normalized = " ".join(text.casefold().split())
@@ -223,22 +338,39 @@ def should_auto_escalate(text: str) -> bool:
 
 
 def recent_context_for_agy(messages: Sequence[ChatMessage]) -> str:
-    """Сформировать компактный контекст последних сообщений для Antigravity."""
-    recent = []
+    """Сформировать компактный контекст последних сообщений без отклонённых ходов."""
+    recent: list[str] = []
+    skip_next_assistant = False
     for message in messages:
-        if message.get("role") in {"user", "assistant"}:
-            recent.append(f"{message['role']}: {message.get('content', '')}")
+        role = message.get("role")
+        content = message.get("content", "")
+        if role == "user":
+            if message.get("allow_antigravity") is False or is_agy_declined_in_text(str(content)):
+                skip_next_assistant = True
+                continue
+            skip_next_assistant = False
+            recent.append(f"user: {content}")
+        elif role == "assistant":
+            if skip_next_assistant:
+                skip_next_assistant = False
+                continue
+            recent.append(f"assistant: {content}")
     return "\n".join(recent[-3:])[-1200:]
 
 
 def run_agy_for_user(task: str, messages: Sequence[ChatMessage]) -> str:
     """Выполнить эскалацию в Antigravity со спиннером и вывести результат."""
     render_message("Передаю задачу старшей модели Antigravity", role="tool")
-    result = run_with_spinner(
-        "Antigravity думает...",
-        lambda: ask_antigravity(task, recent_context_for_agy(messages)),
-        on_interrupt=cancel_active_agy,
-    )
+    with agy_cancellation_scope() as (cancel_event, cancel_agy):
+        result = run_with_spinner(
+            "Antigravity думает...",
+            lambda: (
+                "ESCALATE_ERROR: Antigravity отменена пользователем."
+                if cancel_event.is_set()
+                else ask_antigravity(task, recent_context_for_agy(messages))
+            ),
+            on_interrupt=cancel_agy,
+        )
     if result.startswith("ESCALATE_ERROR:"):
         render_message(result, role="notice")
     else:

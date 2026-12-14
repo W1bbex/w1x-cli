@@ -11,6 +11,7 @@ class ChatMessage(_BaseChatMessage, total=False):
     thinking: str
     tool_calls: list[Any]
     tool_name: str
+    allow_antigravity: bool
 
 
 class UserConfig(TypedDict, total=False):
@@ -32,6 +33,10 @@ class StatsRecord(TypedDict, total=False):
     prompt_duration: int | None
     eval_duration: int
     speed: float
+    done_reason: str
+    truncated: bool
+    failed: bool
+    error_reason: str
 
 
 class SessionTotals(TypedDict):
