@@ -83,7 +83,16 @@ def list_project_files(relative_path: str = ".") -> str:
     if not directory.exists() or not directory.is_dir():
         return "Ошибка: папка не существует."
     files = []
-    for root_dir, dirnames, filenames in os.walk(str(directory)):
+    skipped_errors = 0
+
+    def _record_walk_error() -> None:
+        nonlocal skipped_errors
+        skipped_errors += 1
+
+    for root_dir, dirnames, filenames in os.walk(
+        str(directory),
+        onerror=lambda _err: _record_walk_error(),
+    ):
         dirnames[:] = [
             d for d in sorted(dirnames)
             if d.casefold() not in _EXCLUDED_WORKSPACE_DIRS and not d.startswith(".")
@@ -93,21 +102,36 @@ def list_project_files(relative_path: str = ".") -> str:
             file_path = dir_path / fname
             try:
                 resolved = file_path.resolve(strict=True)
+            except OSError:
+                skipped_errors += 1
+                continue
+            try:
                 resolved.relative_to(root)
-            except (OSError, ValueError):
+            except ValueError:
                 continue
             if not _is_path_allowed(resolved, root):
                 continue
-            if resolved.is_file():
-                files.append(str(resolved.relative_to(root)))
+            try:
+                if resolved.is_file():
+                    files.append(str(resolved.relative_to(root)))
+            except OSError:
+                skipped_errors += 1
+                continue
             if len(files) >= 200:
                 break
         if len(files) >= 200:
             break
+    error_note = (
+        f"\n⚠ Пропущено недоступных объектов: {skipped_errors}"
+        if skipped_errors
+        else ""
+    )
     if not files:
+        if skipped_errors:
+            return f"В выбранной папке доступных файлов не найдено.{error_note}"
         return "В выбранной папке файлов не найдено."
-    suffix = "\n… список ограничен 200 файлами" if len(files) == 200 else ""
-    return "Файлы проекта:\n" + "\n".join(f"- {item}" for item in files) + suffix
+    limit_note = "\n… список ограничен 200 файлами" if len(files) == 200 else ""
+    return "Файлы проекта:\n" + "\n".join(f"- {item}" for item in files) + limit_note + error_note
 
 
 def read_project_file(relative_path: str) -> str:
