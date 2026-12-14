@@ -5,6 +5,7 @@ import shutil
 from collections import namedtuple
 from unittest.mock import MagicMock, patch
 
+import pytest
 from rich.console import Console
 
 from w1x import app as w1x_app
@@ -174,6 +175,7 @@ def test_run_cli_oneshot_negative_number_expressions():
     )
     assert code == 0
     assert "-5 + 10" in generated_prompts
+
 
 
 def test_render_models_panel_escapes_markup_when_rendered():
@@ -487,3 +489,38 @@ def test_choose_model_prefers_catalog_selection_over_unrelated_diff(monkeypatch)
     monkeypatch.setattr(models_ui.GLOBAL_PULL_MANAGER, "get_session_enqueued", lambda: ["target:7b"])
 
     assert models_ui.choose_model(current="a:4b") == "target:7b"
+
+
+def test_wait_for_download_queue_reports_early_session_failure_and_app_exits_1(monkeypatch):
+    import sys
+
+    from w1x import app as w1x_app
+    from w1x import models as w1x_models
+    from w1x.pull_manager import AsyncPullManager, DownloadTask
+
+    mgr = AsyncPullManager()
+    mgr.begin_tracking_session()
+    with mgr._lock:
+        mgr._session_enqueued.append("missing:4b")
+        task = DownloadTask(model_name="missing:4b")
+        task.status = "error"
+        task.error_msg = "404 not found"
+        mgr.tasks["missing:4b"] = task
+
+    printed: list[str] = []
+    monkeypatch.setattr(catalog_ui, "GLOBAL_PULL_MANAGER", mgr)
+    monkeypatch.setattr(catalog_ui.console, "print", lambda msg="", *_a, **_kw: printed.append(str(msg)))
+
+    assert catalog_ui.wait_for_download_queue() is False
+    assert any("404 not found" in line for line in printed)
+    assert mgr.has_session_errors() is True
+
+    monkeypatch.setattr(w1x_app, "GLOBAL_PULL_MANAGER", mgr)
+    monkeypatch.setattr(w1x_app, "choose_model", lambda: None)
+    monkeypatch.setattr(w1x_app, "cancel_own_preload", lambda wait_timeout=0.0: None)
+    monkeypatch.setattr(w1x_models, "LAST_LIST_ERROR", None)
+    monkeypatch.setattr(sys, "argv", ["w1x"])
+
+    with pytest.raises(SystemExit) as exc:
+        w1x_app.main()
+    assert exc.value.code == 1

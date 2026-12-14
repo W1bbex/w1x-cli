@@ -38,6 +38,7 @@ from .memory import (
     remember_fact,
 )
 from .models import (
+    cancel_own_preload,
     register_console_ctrl_handler,
     reset_all_models,
     start_background_preload,
@@ -66,7 +67,7 @@ from .terminal import (
 )
 from .testpy import run_interactive_python_test
 from .tools.antigravity import (
-    is_explicit_agy_request,
+    is_agy_declined_in_text,
     run_agy_for_user,
     should_auto_escalate,
 )
@@ -124,6 +125,10 @@ def _persist_session_chat(state: SessionState) -> bool:
             "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
             f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
         )
+    if not saved:
+        console.print(
+            "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
+        )
     return saved
 
 
@@ -143,8 +148,36 @@ def _record_direct_reply(
         print_stats(state.last_stats)
 
 
-def _run_agy_turn(user_text: str, task_text: str, state: SessionState) -> None:
-    """Выполнить запрос к старшей модели Antigravity с сохранением результата."""
+def _confirm_agy_transfer(task_text: str, messages: list[ChatMessage]) -> bool:
+    """Показать назначение и объём передаваемых данных и запросить явное согласие [y/N]."""
+    from .tools.antigravity import recent_context_for_agy
+
+    ctx = recent_context_for_agy(messages)
+    ctx_note = f", контекст: {len(ctx)} симв." if ctx else ", без контекста диалога"
+    console.print(
+        f"\n[cyan]💡 Внешняя передача в старшую модель Antigravity (agy): "
+        f"задача {len(task_text)} симв.{ctx_note}.[/cyan]"
+    )
+    try:
+        confirm = secondary_session.prompt(
+            HTML("<b><ansicyan>Разрешить отправку во внешнюю модель Antigravity? [y/N] › </ansicyan></b>")
+        ).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return False
+    return confirm in {"y", "yes", "д", "да"}
+
+
+def _run_agy_turn(
+    user_text: str,
+    task_text: str,
+    state: SessionState,
+    *,
+    already_confirmed: bool = False,
+) -> None:
+    """Выполнить запрос к старшей модели Antigravity с явным подтверждением и сохранением результата."""
+    if not already_confirmed and not _confirm_agy_transfer(task_text, state.messages):
+        console.print("[dim]Передача в Antigravity отменена пользователем.[/dim]")
+        return
     started_ns = time.perf_counter_ns()
     try:
         result = run_agy_for_user(task_text, state.messages)
@@ -196,35 +229,43 @@ def _execute_chat_turn(
     retrying: bool,
     state: SessionState,
     *,
-    allow_antigravity: bool = True,
+    allow_antigravity: bool = False,
 ) -> None:
     """Выполнить ход диалога с Ollama и сохранить результат."""
     messages = state.messages
     had_saved_reply = False
     used_cancelled_prompt = False
+    added_user_in_this_turn = False
     request_messages: list[ChatMessage]
     if retrying:
-        effective_allow_antigravity = state.allow_antigravity_for_last_turn
-        if len(messages) >= 2 and messages[-1]["role"] == "assistant" and messages[-2]["role"] == "user":
+        saved_cancelled, cancelled_allow_agy = state.pop_cancelled_turn()
+        if saved_cancelled:
+            effective_allow_antigravity = cancelled_allow_agy
+            cancelled_msg: ChatMessage = {"role": "user", "content": saved_cancelled}
+            if cancelled_allow_agy:
+                cancelled_msg["allow_antigravity"] = True
+            else:
+                cancelled_msg["allow_antigravity"] = False
+            request_messages = [*messages, cancelled_msg]
+            retry_user_prompt = saved_cancelled
+            used_cancelled_prompt = True
+        elif len(messages) >= 2 and messages[-1]["role"] == "assistant" and messages[-2]["role"] == "user":
             request_messages = list(messages[:-1])
             retry_user_prompt = request_messages[-1]["content"]
+            effective_allow_antigravity = request_messages[-1].get("allow_antigravity") is True
             had_saved_reply = True
         elif messages and messages[-1]["role"] == "user":
             request_messages = list(messages)
             retry_user_prompt = request_messages[-1]["content"]
+            effective_allow_antigravity = request_messages[-1].get("allow_antigravity") is True
         else:
-            saved_cancelled = state.pop_cancelled_prompt()
-            if not saved_cancelled:
-                console.print("[dim]Нет вопроса для повторного ответа.[/dim]")
-                return
-            request_messages = [*messages, {"role": "user", "content": saved_cancelled}]
-            retry_user_prompt = saved_cancelled
-            used_cancelled_prompt = True
+            console.print("[dim]Нет вопроса для повторного ответа.[/dim]")
+            return
     else:
         effective_allow_antigravity = allow_antigravity
-        state.allow_antigravity_for_last_turn = allow_antigravity
         retry_user_prompt = prompt
-        state.append_user_message(prompt)
+        state.append_user_message(prompt, allow_antigravity=allow_antigravity)
+        added_user_in_this_turn = True
         request_messages = messages
 
     def _preserve_or_rollback(*, save_cancelled: bool) -> None:
@@ -232,10 +273,18 @@ def _execute_chat_turn(
             return
         if retrying and used_cancelled_prompt:
             if save_cancelled:
-                state.set_cancelled_prompt(retry_user_prompt)
+                state.set_cancelled_prompt(
+                    retry_user_prompt,
+                    allow_antigravity=effective_allow_antigravity,
+                )
+            return
+        if not added_user_in_this_turn and not save_cancelled:
             return
         if save_cancelled:
-            state.set_cancelled_prompt(retry_user_prompt)
+            state.set_cancelled_prompt(
+                retry_user_prompt,
+                allow_antigravity=effective_allow_antigravity,
+            )
         state.rollback_last_turn()
         _persist_session_chat(state)
 
@@ -271,7 +320,13 @@ def _execute_chat_turn(
             console.print("[dim]💡 Нажми [cyan]Ctrl+S[/cyan], чтобы вернуть отменённый запрос в строку ввода.[/dim]")
         return
 
-    if not response:
+    if isinstance(response_stats, dict) and response_stats.get("failed"):
+        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
+        if retrying and had_saved_reply:
+            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
+        return
+
+    if not str(response or "").strip():
         _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
         console.print("[yellow]Модель не вернула текст.[/yellow]")
         if retrying and had_saved_reply:
@@ -280,7 +335,10 @@ def _execute_chat_turn(
 
     if retrying:
         if used_cancelled_prompt:
-            state.append_user_message(retry_user_prompt)
+            state.append_user_message(
+                retry_user_prompt,
+                allow_antigravity=effective_allow_antigravity,
+            )
         elif had_saved_reply and state.messages and state.messages[-1]["role"] == "assistant":
             state.messages.pop()
 
@@ -301,7 +359,7 @@ def _run_interactive_chat(model: str) -> int:
     system_prompt, messages, chat_loaded_ok = load_current_chat_with_status()
     ACTIVE_SESSION_DATA["messages"] = messages
     ACTIVE_SESSION_DATA["system_prompt"] = system_prompt
-    migrated_facts = migrate_explicit_memory(messages)
+    migrated_facts = migrate_explicit_memory(messages) if chat_loaded_ok else 0
 
     last_response = next(
         (
@@ -372,27 +430,25 @@ def _run_interactive_chat(model: str) -> int:
                 if _try_memory_shortcut(prompt, state):
                     continue
 
-                if command != "/retry" and should_auto_escalate(prompt):
-                    if not is_explicit_agy_request(prompt):
-                        console.print(
-                            "\n[cyan]💡 Запрос похож на сложную задачу для старшей модели.[/cyan]"
-                        )
-                        try:
-                            confirm = secondary_session.prompt(
-                                HTML("<b><ansicyan>Передать задачу в Antigravity? [y/N] › </ansicyan></b>")
-                            ).strip().lower()
-                        except (KeyboardInterrupt, EOFError):
-                            confirm = "n"
-                        if confirm not in {"y", "yes", "д", "да"}:
-                            _execute_chat_turn(
-                                prompt,
-                                retrying=False,
-                                state=state,
-                                allow_antigravity=False,
-                            )
-                            continue
+                if command != "/retry" and is_agy_declined_in_text(prompt):
+                    _execute_chat_turn(
+                        prompt,
+                        retrying=False,
+                        state=state,
+                        allow_antigravity=False,
+                    )
+                    continue
 
-                    _run_agy_turn(prompt, prompt, state)
+                if command != "/retry" and should_auto_escalate(prompt):
+                    if _confirm_agy_transfer(prompt, state.messages):
+                        _run_agy_turn(prompt, prompt, state, already_confirmed=True)
+                    else:
+                        _execute_chat_turn(
+                            prompt,
+                            retrying=False,
+                            state=state,
+                            allow_antigravity=False,
+                        )
                     continue
 
                 _execute_chat_turn(prompt, retrying=(command == "/retry"), state=state)
@@ -427,7 +483,12 @@ def main() -> None:
     show_terminal_emoji_hint()
     model = choose_model()
     if model is None:
-        reset_all_models()
+        cancel_own_preload(wait_timeout=2.0)
+        if (
+            models_mod.LAST_LIST_ERROR is not None
+            or GLOBAL_PULL_MANAGER.has_session_errors()
+        ):
+            raise SystemExit(1)
         return
 
     _run_interactive_chat(model)

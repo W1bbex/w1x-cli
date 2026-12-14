@@ -717,22 +717,116 @@ def test_run_cli_oneshot_returns_nonzero_on_empty_generation(monkeypatch):
     assert "модель не вернула ответ" in buf.getvalue()
 
 
-def test_update_user_config_uses_config_file_lock(tmp_path, monkeypatch):
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text('{"stats_enabled": false}', encoding="utf-8")
-    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+def test_retry_prioritizes_cancelled_prompt_over_previous_completed_turn(monkeypatch):
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "первый вопрос"},
+            {"role": "assistant", "content": "первый ответ"},
+        ],
+        last_response="первый ответ",
+    )
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
 
-    locked_targets: list[Path | None] = []
-    orig_file_lock = config.file_lock
+    # Interrupt Turn 2: Turn 1 must stay untouched and Turn 2 stays in cancelled_prompt
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *_a, **_kw: ("", None, True),
+    )
+    w1x_app._execute_chat_turn("второй отменённый вопрос", retrying=False, state=state)
+    assert [m["content"] for m in state.messages] == ["sys", "первый вопрос", "первый ответ"]
+    assert state.cancelled_prompt == "второй отменённый вопрос"
 
-    def spy_file_lock(target_path, *args, **kwargs):
-        locked_targets.append(target_path)
-        return orig_file_lock(target_path, *args, **kwargs)
+    # First /retry fails: Turn 1 must remain intact and cancelled prompt must stay queued for retry
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ollama down")),
+    )
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert [m["content"] for m in state.messages] == ["sys", "первый вопрос", "первый ответ"]
+    assert state.cancelled_prompt == "второй отменённый вопрос"
 
-    monkeypatch.setattr(config, "file_lock", spy_file_lock)
-    assert config.update_user_config({"stats_enabled": True}) is True
-    assert locked_targets == [cfg_file]
-    assert json.loads(cfg_file.read_text(encoding="utf-8"))["stats_enabled"] is True
+    # Next /retry succeeds and appends Turn 2 after Turn 1 without overwriting Turn 1
+    seen_prompts: list[list[dict]] = []
+
+    def fake_gen(_model, msgs, _think, **_kw):
+        seen_prompts.append([dict(m) for m in msgs])
+        return "второй ответ", None, False
+
+    monkeypatch.setattr(w1x_app, "generate_answer", fake_gen)
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+
+    assert [m["content"] for m in seen_prompts[0]] == [
+        "sys",
+        "первый вопрос",
+        "первый ответ",
+        "второй отменённый вопрос",
+    ]
+    assert [(m["role"], m["content"]) for m in state.messages] == [
+        ("system", "sys"),
+        ("user", "первый вопрос"),
+        ("assistant", "первый ответ"),
+        ("user", "второй отменённый вопрос"),
+        ("assistant", "второй ответ"),
+    ]
+
+
+def test_retry_preserves_declined_antigravity_after_undo_and_cancelled_turn(monkeypatch):
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[{"role": "system", "content": "sys"}],
+    )
+    allow_flags: list[bool] = []
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+
+    def fake_gen(_model, _msgs, _think, *, allow_antigravity=True):
+        allow_flags.append(allow_antigravity)
+        return f"ответ #{len(allow_flags)}", None, False
+
+    monkeypatch.setattr(w1x_app, "generate_answer", fake_gen)
+
+    # Turn 1 declined Antigravity, Turn 2 allowed it, then /undo removes Turn 2
+    w1x_app._execute_chat_turn("вопрос 1 без agy", retrying=False, state=state, allow_antigravity=False)
+    w1x_app._execute_chat_turn("вопрос 2 с agy", retrying=False, state=state, allow_antigravity=True)
+    assert state.undo_turn() is True
+    assert state.allow_antigravity_for_last_turn is False
+
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert allow_flags == [False, True, False]
+
+    # Confirmed Turn 1 with allow_antigravity=True must ALSO survive /undo of Turn 2
+    state_allowed = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[{"role": "system", "content": "sys"}],
+    )
+    allow_flags.clear()
+    w1x_app._execute_chat_turn("вопрос A с согласием", retrying=False, state=state_allowed, allow_antigravity=True)
+    w1x_app._execute_chat_turn("вопрос B без agy", retrying=False, state=state_allowed, allow_antigravity=False)
+    assert state_allowed.undo_turn() is True
+    assert state_allowed.allow_antigravity_for_last_turn is True
+    w1x_app._execute_chat_turn("", retrying=True, state=state_allowed)
+    assert allow_flags == [True, False, True]
+
+    # Interrupted declined Turn 3 keeps allow_antigravity=False across /retry
+    monkeypatch.setattr(w1x_app, "generate_answer", lambda *_a, **_kw: ("", None, True))
+    w1x_app._execute_chat_turn("вопрос 3 отменён", retrying=False, state=state, allow_antigravity=False)
+    assert state.allow_antigravity_for_last_turn is False
+
+    retried_flags: list[bool] = []
+
+    def fake_gen_after_cancel(_model, _msgs, _think, *, allow_antigravity=True):
+        retried_flags.append(allow_antigravity)
+        return "ответ 3", None, False
+
+    monkeypatch.setattr(w1x_app, "generate_answer", fake_gen_after_cancel)
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert retried_flags == [False]
 
 
 def test_handle_memory_cmd_reports_unreadable_file_instead_of_zero_facts(monkeypatch):
@@ -776,6 +870,64 @@ def test_slash_commands_report_save_failure_and_conflict_notice(tmp_path, monkey
     monkeypatch.setattr(commands, "consume_conflict_notice", lambda: next(notices, None))
     commands.dispatch_slash_command("/new", "", state)
     assert fork_file.name in buf.getvalue()
+
+
+def test_update_user_config_uses_config_file_lock(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"stats_enabled": false}', encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+
+    locked_targets: list[Path | None] = []
+    orig_file_lock = config.file_lock
+
+    def spy_file_lock(target_path, *args, **kwargs):
+        locked_targets.append(target_path)
+        return orig_file_lock(target_path, *args, **kwargs)
+
+    monkeypatch.setattr(config, "file_lock", spy_file_lock)
+    assert config.update_user_config({"stats_enabled": True}) is True
+    assert locked_targets == [cfg_file]
+    assert json.loads(cfg_file.read_text(encoding="utf-8"))["stats_enabled"] is True
+
+
+def test_retry_on_unanswered_saved_user_message_preserves_question_on_failure(monkeypatch):
+    state = w1x_app._SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "сохранённый вопрос без ответа"},
+        ],
+    )
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(
+        w1x_app,
+        "generate_answer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("network error")),
+    )
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert [m["content"] for m in state.messages] == ["sys", "сохранённый вопрос без ответа"]
+
+    monkeypatch.setattr(w1x_app, "generate_answer", lambda *_a, **_kw: ("   \n", None, False))
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert [m["content"] for m in state.messages] == ["sys", "сохранённый вопрос без ответа"]
+
+
+def test_app_skips_memory_migration_when_chat_load_fails(monkeypatch):
+    migrate_calls: list[list] = []
+    monkeypatch.setattr(w1x_app, "start_background_preload", lambda _: None)
+    monkeypatch.setattr(
+        w1x_app,
+        "load_current_chat_with_status",
+        lambda: ("sys", [{"role": "system", "content": "sys"}], False),
+    )
+    monkeypatch.setattr(w1x_app, "migrate_explicit_memory", lambda msgs: migrate_calls.append(msgs) or 0)
+    monkeypatch.setattr(w1x_app, "print_header", lambda _: None)
+    monkeypatch.setattr(w1x_app, "shutdown", lambda: None)
+    monkeypatch.setattr(w1x_app, "read_input", lambda: "/exit")
+
+    assert w1x_app._run_interactive_chat("demo") == 0
+    assert migrate_calls == []
 
 
 def test_dispatch_slash_command_config_preserves_session_stats_if_unchanged(monkeypatch):

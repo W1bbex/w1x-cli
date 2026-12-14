@@ -361,7 +361,6 @@ def test_declining_antigravity_blocks_tool_and_weak_fallback_end_to_end(monkeypa
     monkeypatch.setattr(app, "shutdown", lambda: None)
     monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
     monkeypatch.setattr(app, "should_auto_escalate", lambda _text: True)
-    monkeypatch.setattr(app, "is_explicit_agy_request", lambda _text: False)
     monkeypatch.setattr(app.secondary_session, "prompt", lambda *_a, **_kw: "n")
 
     inputs = iter(["сложная задача для проекта", "/exit"])
@@ -516,6 +515,7 @@ def test_memory_command_preview_hint_and_show_all(tmp_path, monkeypatch):
     output_buf.truncate(0)
     assert commands.dispatch_slash_command("/memory", "invalid", state) is True
     assert "Используй: /memory или /memory all" in output_buf.getvalue()
+
 
 
 def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatch):
@@ -796,34 +796,6 @@ def test_stats_format_duration_edge_cases_and_merge_immutability():
     assert merged is not None and merged["output_tokens"] == 8
 
 
-def test_undo_restores_previous_turn_stats_or_clears_when_empty():
-    st = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
-    stats_a = {"prompt_tokens": 10, "output_tokens": 5}
-    stats_b = {"prompt_tokens": 99, "output_tokens": 88}
-
-    st.append_user_message("A")
-    st.append_assistant_reply("resp A", stats_a)  # type: ignore[arg-type]
-    st.append_user_message("B")
-    st.append_assistant_reply("resp B", stats_b)  # type: ignore[arg-type]
-    assert st.last_stats == stats_b
-
-    assert st.undo_turn() is True
-    assert st.last_stats == stats_a
-    assert st.undo_turn() is True
-    assert st.last_stats is None
-
-
-def test_merge_stats_sums_prompt_tokens_across_rounds():
-    merged = stats.merge_stats(
-        {"prompt_tokens": 120, "output_tokens": 20, "eval_duration": 100},
-        {"prompt_tokens": 250, "output_tokens": 30, "eval_duration": 200},
-    )
-    assert merged is not None
-    assert merged["prompt_tokens"] == 370
-    assert merged["output_tokens"] == 50
-    assert merged["total_tokens"] == 420
-
-
 def test_generate_answer_raises_on_premature_stream_eof_without_done(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
@@ -911,6 +883,64 @@ def test_engine_fallback_without_tools_rebuilds_full_prompt_without_tool_instruc
     assert len(captured_msgs) == 2
     assert config.TOOL_INSTRUCTIONS not in captured_msgs[1][0]["content"]
     assert len(captured_msgs[1][-1]["content"]) >= len(captured_msgs[0][-1]["content"])
+
+
+def test_undo_restores_previous_turn_stats_or_clears_when_empty():
+    st = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    stats_a = {"prompt_tokens": 10, "output_tokens": 5}
+    stats_b = {"prompt_tokens": 99, "output_tokens": 88}
+
+    st.append_user_message("A")
+    st.append_assistant_reply("resp A", stats_a)  # type: ignore[arg-type]
+    st.append_user_message("B")
+    st.append_assistant_reply("resp B", stats_b)  # type: ignore[arg-type]
+    assert st.last_stats == stats_b
+
+    assert st.undo_turn() is True
+    assert st.last_stats == stats_a
+    assert st.undo_turn() is True
+    assert st.last_stats is None
+
+
+def test_generate_answer_marks_length_truncation_and_cli_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    notices: list[str] = []
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **_kw: notices.append(f"{role}:{text}"))
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    length_chunk = SimpleNamespace(
+        message=SimpleNamespace(thinking="", content="Длинный обрезанный ответ", tool_calls=[]),
+        done=True,
+        done_reason="length",
+        prompt_eval_count=12,
+        eval_count=2048,
+        eval_duration=2_000_000_000,
+    )
+    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([length_chunk]))
+
+    answer, gen_stats, interrupted = engine.generate_answer(
+        "demo", [{"role": "user", "content": "напиши поэму"}], False
+    )
+    assert interrupted is False
+    assert "обрезан по лимиту длины" in answer
+    assert gen_stats is not None
+    assert gen_stats.get("truncated") is True
+    assert gen_stats.get("done_reason") == "length"
+    assert any("MAX_RESPONSE_TOKENS" in n for n in notices)
+
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
+    rc = cli.run_cli_oneshot(
+        ["напиши поэму"],
+        installed_models_fn=lambda: ["demo"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda _m, _msgs, **_kw: (answer, gen_stats, False),
+    )
+    assert rc == 1
+    assert "обрезан по лимиту длины" in buf.getvalue()
 
 
 def test_stream_model_turn_does_not_retry_on_status_minus_one_or_after_partial_output(monkeypatch):
@@ -1023,62 +1053,15 @@ def test_fit_messages_to_budget_drops_older_tool_round_with_notice_when_multirou
     assert any("удалена" in n for n in notices)
 
 
-def test_generate_answer_raises_on_chat_response_without_done_true(monkeypatch):
-    from ollama import ChatResponse
-
-    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
-    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
-    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
-    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
-
-    # ChatResponse with done=None (stream terminated before final done=True packet)
-    incomplete_resp = ChatResponse(message={"role": "assistant", "content": "обрывок"})
-    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([incomplete_resp]))
-
-    with pytest.raises(RuntimeError, match="done=True"):
-        engine.generate_answer("demo", [{"role": "user", "content": "привет"}], False)
-
-
-def test_generate_answer_marks_length_truncation_and_cli_exits_nonzero(monkeypatch):
-    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
-    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
-    notices: list[str] = []
-    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
-    monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **_kw: notices.append(f"{role}:{text}"))
-    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
-
-    length_chunk = SimpleNamespace(
-        message=SimpleNamespace(thinking="", content="Длинный обрезанный ответ", tool_calls=[]),
-        done=True,
-        done_reason="length",
-        prompt_eval_count=12,
-        eval_count=2048,
-        eval_duration=2_000_000_000,
+def test_merge_stats_sums_prompt_tokens_across_rounds():
+    merged = stats.merge_stats(
+        {"prompt_tokens": 120, "output_tokens": 20, "eval_duration": 100},
+        {"prompt_tokens": 250, "output_tokens": 30, "eval_duration": 200},
     )
-    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([length_chunk]))
-
-    answer, gen_stats, interrupted = engine.generate_answer(
-        "demo", [{"role": "user", "content": "напиши поэму"}], False
-    )
-    assert interrupted is False
-    assert "обрезан по лимиту длины" in answer
-    assert gen_stats is not None
-    assert gen_stats.get("truncated") is True
-    assert gen_stats.get("done_reason") == "length"
-    assert any("MAX_RESPONSE_TOKENS" in n for n in notices)
-
-    buf = io.StringIO()
-    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
-    rc = cli.run_cli_oneshot(
-        ["напиши поэму"],
-        installed_models_fn=lambda: ["demo"],
-        wait_for_model_ready_fn=lambda _: None,
-        generate_answer_fn=lambda _m, _msgs, **_kw: (answer, gen_stats, False),
-    )
-    assert rc == 1
-    assert "обрезан по лимиту длины" in buf.getvalue()
+    assert merged is not None
+    assert merged["prompt_tokens"] == 370
+    assert merged["output_tokens"] == 50
+    assert merged["total_tokens"] == 420
 
 
 def test_generate_answer_defaults_antigravity_disabled_and_cli_blocks_external_transfer(monkeypatch):
@@ -1109,6 +1092,23 @@ def test_generate_answer_defaults_antigravity_disabled_and_cli_blocks_external_t
     assert rc == 0
     assert called == []
     assert seen_tools and "ask_antigravity" not in seen_tools[0]
+
+
+def test_generate_answer_raises_on_chat_response_without_done_true(monkeypatch):
+    from ollama import ChatResponse
+
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+
+    # ChatResponse with done=None (stream terminated before final done=True packet)
+    incomplete_resp = ChatResponse(message={"role": "assistant", "content": "обрывок"})
+    monkeypatch.setattr(engine, "chat", lambda **_kw: iter([incomplete_resp]))
+
+    with pytest.raises(RuntimeError, match="done=True"):
+        engine.generate_answer("demo", [{"role": "user", "content": "привет"}], False)
 
 
 def test_parse_cli_args_pull_flags_and_missing_model_value():

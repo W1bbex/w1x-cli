@@ -315,6 +315,7 @@ def test_save_chat_writes_atomically_and_preserves_existing_on_failure(tmp_path,
     assert list(chats_dir.glob("*.tmp")) == []
 
 
+
 def test_app_load_current_chat_corrupted_list(tmp_path, monkeypatch):
     """Verify chat memory loader recovers gracefully from empty or list-typed JSON."""
     chat_file = tmp_path / "current-chat.json"
@@ -422,6 +423,45 @@ def test_save_current_chat_forks_to_session_file_on_concurrent_revision_conflict
 
     forked_data = json.loads(conflict_path.read_text(encoding="utf-8"))
     assert [m["content"] for m in forked_data["messages"]] == ["общая база", "ход сессии A"]
+
+
+def test_chat_store_persists_per_turn_declined_antigravity_across_restart(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    messages = [
+        {"role": "system", "content": config.DEFAULT_SYSTEM_PROMPT},
+        {"role": "user", "content": "обычный вопрос"},
+        {"role": "assistant", "content": "обычный ответ"},
+        {"role": "user", "content": "без старшей модели", "allow_antigravity": False},
+        {"role": "assistant", "content": "локальный ответ"},
+    ]
+    assert chat_store.save_current_chat(config.DEFAULT_SYSTEM_PROMPT, messages) is True
+
+    raw_saved = json.loads(chat_file.read_text(encoding="utf-8"))["messages"]
+    assert "allow_antigravity" not in raw_saved[0]
+    assert raw_saved[2]["allow_antigravity"] is False
+
+    sys_prompt, restored, ok = chat_store.load_current_chat_with_status()
+    assert ok is True
+    assert "allow_antigravity" not in restored[1]
+    assert restored[3].get("allow_antigravity") is False
+
+    seen_flags: list[bool] = []
+    state = app._SessionState(model="demo", system_prompt=sys_prompt, messages=restored)
+    monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(
+        app,
+        "generate_answer",
+        lambda _m, _msgs, _think, *, allow_antigravity=True: (
+            seen_flags.append(allow_antigravity) or "повторный локальный ответ",
+            None,
+            False,
+        ),
+    )
+
+    app._execute_chat_turn("", retrying=True, state=state)
+    assert seen_flags == [False]
 
 
 def test_chat_store_preserves_unsupported_version_and_forks_after_quarantine(tmp_path, monkeypatch):
