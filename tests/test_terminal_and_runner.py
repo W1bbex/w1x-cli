@@ -662,3 +662,39 @@ def test_poll_key_unix_handles_slow_arrow_escape_sequence(monkeypatch):
     assert key_input._poll_key_unix() == "DOWN"
     assert len(seen_timeouts) >= 2
     assert all(t >= 0.09 for t in seen_timeouts[1:])
+
+
+def test_ctrl_x_cuts_real_prompt_toolkit_selection_and_preserves_on_error(monkeypatch):
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.selection import SelectionType
+
+    buf = Buffer(document=Document("ABCDEF", cursor_position=1))
+    buf.start_selection(SelectionType.CHARACTERS)
+    buf.cursor_position = 4  # selects "BCD"
+
+    bells: list[bool] = []
+    copied: list[str] = []
+    event = SimpleNamespace(
+        app=SimpleNamespace(
+            current_buffer=buf,
+            output=SimpleNamespace(bell=lambda: bells.append(True)),
+        )
+    )
+
+    # 1. Clipboard failure must preserve both text and selection
+    monkeypatch.setattr(
+        prompts,
+        "copy_to_clipboard",
+        lambda _text: (_ for _ in ()).throw(RuntimeError("clipboard unavailable")),
+    )
+    prompts.cut_selection_to_clipboard(event)
+    assert buf.text == "ABCDEF"
+    assert buf.selection_state is not None
+    assert bells == [True]
+
+    # 2. Clipboard success must actually cut "BCD" leaving "AEF"
+    monkeypatch.setattr(prompts, "copy_to_clipboard", lambda text: copied.append(text))
+    prompts.cut_selection_to_clipboard(event)
+    assert copied == ["BCD"]
+    assert buf.text == "AEF"
+    assert buf.selection_state is None

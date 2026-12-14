@@ -273,7 +273,9 @@ def undo_and_restore_prompt(event: Any) -> None:
             if callable(_undo_persist_callback) and getattr(
                 session_state, "chat_loaded_ok", True
             ):
-                _undo_persist_callback(session_state.system_prompt, session_state.messages)
+                saved = _undo_persist_callback(session_state.system_prompt, session_state.messages)
+                if saved is False:
+                    ACTIVE_SESSION_DATA["last_persist_error"] = True
             if last_user_prompt:
                 buffer = event.app.current_buffer
                 buffer.text = last_user_prompt
@@ -301,7 +303,9 @@ def undo_and_restore_prompt(event: Any) -> None:
         if callable(_undo_persist_callback) and ACTIVE_SESSION_DATA.get(
             "chat_loaded_ok", True
         ):
-            _undo_persist_callback(system_prompt, messages)
+            saved = _undo_persist_callback(system_prompt, messages)
+            if saved is False:
+                ACTIVE_SESSION_DATA["last_persist_error"] = True
         if last_user_prompt:
             buffer = event.app.current_buffer
             buffer.text = last_user_prompt
@@ -342,12 +346,19 @@ def cut_selection_to_clipboard(event: Any) -> None:
     """Ctrl+X вырезает выделенный текст (или весь ввод) и копирует в буфер обмена."""
     buffer = event.app.current_buffer
     if buffer.selection_state is not None:
-        data = buffer.cut_selection()
-        if data and data.text:
+        doc = buffer.document
+        selected_chunks = [
+            doc.text[start:end]
+            for start, end in doc.selection_ranges()
+        ]
+        selected_text = "\n".join(selected_chunks)
+        if selected_text:
             try:
-                copy_to_clipboard(data.text)
+                copy_to_clipboard(selected_text)
             except Exception:
                 event.app.output.bell()
+                return
+            buffer.cut_selection()
     elif buffer.text:
         text_to_cut = buffer.text
         try:
