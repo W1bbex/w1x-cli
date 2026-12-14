@@ -13,15 +13,24 @@ from . import config
 from .types import ChatMessage, MemoryFact
 
 _MEMORY_LOCK = threading.Lock()
+_FACTS_LOCK_DEPTH = threading.local()
 logger = logging.getLogger("w1x")
 _acquire_with_deadline = config._acquire_with_deadline
 
 
 @contextmanager
 def _facts_file_lock(facts_path: Path | None, timeout_seconds: float = 5.0) -> Iterator[None]:
-    """Взять межпроцессную блокировку на lock-файле рядом с memory-facts.json."""
-    with config.file_lock(facts_path, timeout_seconds, acquire_fn=_acquire_with_deadline):
+    """Взять межпроцессную блокировку на lock-файле рядом с memory-facts.json (с поддержкой реентерабельности)."""
+    depth = getattr(_FACTS_LOCK_DEPTH, "depth", 0)
+    if depth > 0:
         yield
+        return
+    with config.file_lock(facts_path, timeout_seconds, acquire_fn=_acquire_with_deadline):
+        _FACTS_LOCK_DEPTH.depth = 1
+        try:
+            yield
+        finally:
+            _FACTS_LOCK_DEPTH.depth = 0
 
 
 def _get_facts_path() -> Path | None:
@@ -38,7 +47,7 @@ _MEMORY_STOPWORDS = {
 
 _GENERAL_MEMORY_PATTERNS = (
     r"обо?\s+мне",
-    r"что\s+(?:ты\s+)?(?:знаешь|помнишь)",
+    r"(?:что\s+(?:ты\s+)?(?:знаешь|помнишь))\s*(?:обо?\s+мне|все|всё)?[?!.]*$",
     r"покажи\s+память",
     r"все\s+факты",
     r"список\s+фактов",
@@ -46,29 +55,59 @@ _GENERAL_MEMORY_PATTERNS = (
 )
 
 
+def _read_facts_raw(facts_p: Path) -> tuple[list[MemoryFact] | None, bool, bool]:
+    """Прочитать facts.json: вернуть (facts_or_None, is_corrupted_json_or_schema, is_oserror)."""
+    if not facts_p.exists():
+        return [], False, False
+    payload = json.loads(facts_p.read_text(encoding="utf-8"))
+    if not isinstance(payload, list):
+        return None, True, False
+    valid_items: list[MemoryFact] = []
+    for item in payload:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("fact"), str)
+            and item["fact"].strip()
+        ):
+            valid_items.append(item)  # type: ignore[arg-type]
+        else:
+            return None, True, False
+    return valid_items, False, False
+
+
 def load_facts_with_status() -> tuple[list[MemoryFact], bool]:
-    """Загрузить отдельную постоянную память фактов с признаком успешности чтения."""
+    """Загрузить отдельную постоянную память фактов с double-check под lock перед карантином."""
     facts_p = _get_facts_path()
     if not facts_p:
         return [], True
     try:
-        if not facts_p.exists():
-            return [], True
-        payload = json.loads(facts_p.read_text(encoding="utf-8"))
-    except (ValueError, TypeError):
-        return [], config.quarantine_corrupted_file(facts_p)
+        facts, corrupted, _ = _read_facts_raw(facts_p)
+        if not corrupted and facts is not None:
+            return facts, True
+    except (ValueError, UnicodeDecodeError, TypeError):
+        corrupted = True
     except OSError as exc:
         logger.warning("Failed to read memory facts %s: %s", facts_p, exc)
         return [], False
-    if not isinstance(payload, list):
-        return [], config.quarantine_corrupted_file(facts_p)
-    return [
-        item  # type: ignore[misc]
-        for item in payload
-        if isinstance(item, dict)
-        and isinstance(item.get("fact"), str)
-        and item["fact"].strip()
-    ], True
+
+    if corrupted:
+        try:
+            with _facts_file_lock(facts_p):
+                try:
+                    facts2, corrupted2, _ = _read_facts_raw(facts_p)
+                    if not corrupted2 and facts2 is not None:
+                        return facts2, True
+                except (ValueError, UnicodeDecodeError, TypeError):
+                    pass
+                except OSError as exc:
+                    logger.warning("Failed to re-read memory facts %s under lock: %s", facts_p, exc)
+                    return [], False
+                quarantined = config.quarantine_corrupted_file(facts_p)
+                return [], quarantined
+        except (OSError, TimeoutError) as exc:
+            logger.warning("Failed to lock memory facts %s before quarantine: %s", facts_p, exc)
+            return [], False
+    return [], False
 
 
 def load_facts() -> list[MemoryFact]:
@@ -167,6 +206,17 @@ def _is_general_query(query: str) -> bool:
     return any(re.search(pat, q) for pat in _GENERAL_MEMORY_PATTERNS)
 
 
+def _word_matches_fact(qw: str, fact_words: set[str]) -> bool:
+    if qw in fact_words:
+        return True
+    if len(qw) < 4:
+        return False
+    return any(
+        fw.startswith(qw) or (len(fw) >= 4 and qw.startswith(fw))
+        for fw in fact_words
+    )
+
+
 def _rank_facts(facts: Sequence[MemoryFact], safe_query: str) -> list[str]:
     """Ранжировать факты по релевантности запросу."""
     if not facts:
@@ -178,17 +228,11 @@ def _rank_facts(facts: Sequence[MemoryFact], safe_query: str) -> list[str]:
     ranked = []
     for index, item in enumerate(facts):
         fact_words = _memory_words(item["fact"])
-        overlap = len(query_words & fact_words)
-        if not overlap:
-            for qw in query_words:
-                if len(qw) >= 3 and any(qw in fw or fw in qw for fw in fact_words):
-                    overlap += 1
+        overlap = sum(1 for qw in query_words if _word_matches_fact(qw, fact_words))
         if overlap:
             ranked.append((overlap, index, item["fact"]))
 
     if not ranked:
-        if len(facts) <= 5:
-            return [item["fact"] for item in facts]
         return []
 
     ranked.sort(reverse=True)
@@ -222,17 +266,31 @@ def recall_facts(query: str = "") -> str:
     )
 
 
-def forget_facts(query: str) -> str:
-    """Удалить подходящие факты из постоянной памяти.
-
-    Args:
-        query: Слова из факта, который пользователь попросил забыть.
-
-    Returns:
-        Количество удалённых фактов.
-    """
-    query_words = _memory_words(query)
+def _forget_matches_fact(
+    query_words: set[str],
+    item: MemoryFact,
+    raw_query_id: str,
+) -> bool:
+    """Проверить точное совпадение факта по ID или по всем нормализованным словам/числам запроса."""
+    item_id = str(item.get("id") or "").strip().casefold()
+    if raw_query_id and item_id and raw_query_id == item_id:
+        return True
     if not query_words:
+        return False
+    fact_words = _memory_words(item["fact"])
+    return query_words.issubset(fact_words)
+
+
+def forget_facts(query: str) -> str:
+    """Удалить подходящие факты из постоянной памяти (точное совпадение или ID)."""
+    raw_clean = ("" if query is None else str(query)).strip()
+    if raw_clean.startswith("#"):
+        raw_clean = raw_clean[1:].strip()
+    if raw_clean.casefold().startswith("id:"):
+        raw_clean = raw_clean[3:].strip()
+    raw_query_id = raw_clean.casefold() if re.fullmatch(r"[0-9a-f]{4,16}", raw_clean, re.IGNORECASE) else ""
+    query_words = _memory_words(raw_clean)
+    if not query_words and not raw_query_id:
         return "Ошибка: уточни, какой факт забыть."
     with _MEMORY_LOCK:
         try:
@@ -240,20 +298,28 @@ def forget_facts(query: str) -> str:
                 facts, ok = load_facts_with_status()
                 if not ok:
                     return "Ошибка: не удалось прочитать память (файл заблокирован)."
-                kept = []
-                removed = []
-                for item in facts:
-                    fact_words = _memory_words(item["fact"])
-                    match = all(
-                        qw in fact_words or (len(qw) >= 3 and any(qw in fw or fw in qw for fw in fact_words))
-                        for qw in query_words
-                    )
-                    if match:
-                        removed.append(item["fact"])
-                    else:
-                        kept.append(item)
-                if not removed:
+                matched_indices: list[int] = [
+                    idx
+                    for idx, item in enumerate(facts)
+                    if _forget_matches_fact(query_words, item, raw_query_id)
+                ]
+                if not matched_indices:
                     return "Подходящий факт в памяти не найден."
+                if len(matched_indices) > 1 and not raw_query_id:
+                    lines = [
+                        f"- [{facts[idx].get('id') or idx}] {facts[idx]['fact']}"
+                        for idx in matched_indices[:10]
+                    ]
+                    if len(matched_indices) > 10:
+                        lines.append(f"... и ещё {len(matched_indices) - 10}")
+                    return (
+                        f"Найдено несколько подходящих фактов ({len(matched_indices)}). "
+                        "Уточни фразу или удали конкретный факт командой /forget <id>:\n"
+                        + "\n".join(lines)
+                    )
+                matched_set = set(matched_indices)
+                removed = [facts[idx]["fact"] for idx in matched_indices]
+                kept = [item for idx, item in enumerate(facts) if idx not in matched_set]
                 if not save_facts(kept):
                     return "Ошибка: не удалось обновить память."
         except (OSError, TimeoutError) as exc:
@@ -302,31 +368,47 @@ def relevant_memory_block(query: str = "") -> str:
     )
 
 
+def _clean_extracted_memory_payload(raw_text: str, extracted: str) -> str:
+    if raw_text.rstrip().endswith("?"):
+        return ""
+    cleaned = extracted.strip(" \t\r\n:,-—.!?")
+    if not cleaned or not re.search(r"[0-9a-zа-яё]", cleaned, re.IGNORECASE):
+        return ""
+    return cleaned
+
+
 def extract_remember_request(text: str) -> str:
     match = re.match(
         r"^\s*(?:запомни|запиши\s+в\s+память|сохрани\s+в\s+память)"
-        r"\s*[:,-]?\s*(.+?)\s*$",
+        r"\b(?:\s*[:,\-—]\s*|\s+)(.+?)\s*$",
         text,
         re.IGNORECASE | re.DOTALL,
     )
-    return match.group(1).strip() if match else ""
+    if not match:
+        return ""
+    return _clean_extracted_memory_payload(text, match.group(1))
 
 
 def extract_forget_request(text: str) -> str:
     match = re.match(
-        r"^\s*(?:забудь|удали\s+из\s+памяти)\s*[:,-]?\s*(.+?)\s*$",
+        r"^\s*(?:забудь|удали\s+из\s+памяти)"
+        r"\b(?:\s*[:,\-—]\s*|\s+)(.+?)\s*$",
         text,
         re.IGNORECASE | re.DOTALL,
     )
-    return match.group(1).strip() if match else ""
+    if not match:
+        return ""
+    return _clean_extracted_memory_payload(text, match.group(1))
 
 
 def looks_like_memory_question(text: str) -> bool:
-    normalized = text.casefold()
+    normalized = " ".join(text.casefold().split())
     return bool(
-        re.search(r"\b(?:помнишь|вспомни|забыл\w*)\b", normalized)
-        or re.search(r"\bкак\s+называется\s+(?:мой|моя|мое|моё)\b", normalized)
-        or re.search(r"\bчто\s+ты\s+(?:знаешь|помнишь)\s+обо?\s+мне\b", normalized)
+        re.search(r"\b(?:обо?\s+мне|про\s+меня|в\s+(?:постоянной\s+|своей\s+)?памяти|мои\s+факты)\b", normalized)
+        or re.search(r"\b(?:помнишь|вспомни)\b[^.?!]*(?:\b(?:мой|моя|мо[её]|мои|моих|меня|обо?\s+мне|как\s+меня)\b)", normalized)
+        or re.search(r"\b(?:ты|вы)\s+помни(?:шь|те)\b[?!.]*$", normalized)
+        or re.search(r"\bкак\s+(?:зовут|называется)\s+(?:мой|моя|мо[её]|меня)\b", normalized)
+        or re.search(r"\bчто\s+ты\s+(?:знаешь|помнишь|запомнил)\b[?!.]*$", normalized)
     )
 
 
@@ -337,17 +419,13 @@ def is_memory_migrated() -> bool:
     return bool(cfg.get("memory_migrated", False))
 
 
-def set_memory_migrated() -> None:
-    cfg, ok = config.load_user_config_with_status()
-    if not ok:
-        return
-    cfg_dict = dict(cfg)
-    cfg_dict["memory_migrated"] = True
-    config.save_user_config(cfg_dict)
+def set_memory_migrated() -> bool:
+    """Безопасно отметить факт миграции памяти в config.json под файловой блокировкой."""
+    return config.update_user_config({"memory_migrated": True})
 
 
 def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
-    """Один раз подобрать старые фразы «запомни» из сохранённого диалога."""
+    """Один раз подобрать старые фразы «запомни» из сохранённого диалога с учётом последующих «забудь»."""
     with _MEMORY_LOCK:
         try:
             with _facts_file_lock(_get_facts_path()):
@@ -357,31 +435,49 @@ def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
                 if not ok:
                     return 0
                 existing = {item["fact"].casefold() for item in facts}
-                migrated = 0
+                pending_facts: list[MemoryFact] = []
                 for message in messages:
                     if message.get("role") != "user":
                         continue
-                    fact = extract_remember_request(message.get("content", "") or "")
+                    content = message.get("content", "") or ""
+                    forget_query = extract_forget_request(content)
+                    if not forget_query:
+                        stripped = content.lstrip()
+                        if stripped.casefold().startswith("/forget "):
+                            forget_query = stripped[8:].strip()
+                    if forget_query:
+                        q_words = _memory_words(forget_query)
+                        if q_words and pending_facts:
+                            pending_facts = [
+                                item
+                                for item in pending_facts
+                                if not q_words.issubset(_memory_words(item["fact"]))
+                            ]
+                        continue
+
+                    fact = extract_remember_request(content)
                     cleaned = " ".join(fact.split()).strip(" .")
                     if not cleaned or len(cleaned) > 500:
                         continue
                     normalized = cleaned.casefold()
-                    if normalized in existing:
+                    if normalized in existing or any(
+                        item["fact"].casefold() == normalized for item in pending_facts
+                    ):
                         continue
-                    existing.add(normalized)
-                    facts.append(
+                    pending_facts.append(
                         {
                             "id": secrets.token_hex(4),
                             "fact": cleaned,
                             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                         }
                     )
-                    migrated += 1
-                if migrated:
+                if pending_facts:
+                    facts.extend(pending_facts)
                     if not save_facts(facts[-200:]):
                         return 0
-                set_memory_migrated()
-                return migrated
+                if not set_memory_migrated():
+                    logger.warning("Failed to persist memory_migrated flag in config.json")
+                return len(pending_facts)
         except (OSError, TimeoutError) as exc:
             logger.warning("Failed to lock memory facts for migrate_explicit_memory: %s", exc)
             return 0

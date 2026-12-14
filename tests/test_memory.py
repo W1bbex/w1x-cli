@@ -190,3 +190,117 @@ def test_memory_creates_and_releases_lock_file_around_remember_fact(tmp_path, mo
     monkeypatch.setattr(memory, "_acquire_with_deadline", held_lock)
     res_locked = memory.remember_fact("Новый факт")
     assert res_locked == "Ошибка: файл памяти временно занят другим процессом."
+
+
+def test_rank_facts_returns_empty_on_unmatched_query_even_with_few_facts(tmp_path, monkeypatch):
+    from w1x import app, session
+
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    assert memory.remember_fact("Моего хомяка зовут Ракета") == "Запомнил: Моего хомяка зовут Ракета."
+    assert memory.remember_fact("Живу в Казани") == "Запомнил: Живу в Казани."
+
+    assert memory._rank_facts(memory.load_facts(), "забыл синтаксис декораторов") == []
+    assert "нет подходящего факта" in memory.recall_facts("я забыл как работают потоки")
+
+    state = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    assert app._try_memory_shortcut("Я забыл синтаксис декораторов, напомни?", state) is False
+
+
+def test_forget_facts_does_not_match_short_words_as_substrings(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    memory.remember_fact("У меня есть кот")
+    memory.remember_fact("Ответ получен от сервера")
+    memory.remember_fact("Который сейчас час")
+
+    res = memory.forget_facts("кота")
+    assert res == "Забыл: У меня есть кот."
+    remaining = [item["fact"] for item in memory.load_facts()]
+    assert remaining == ["Ответ получен от сервера", "Который сейчас час"]
+
+
+def test_extract_remember_and_forget_require_word_boundary_and_delimiter():
+    assert memory.extract_remember_request("Запомнил моё имя?") == ""
+    assert memory.extract_remember_request("Запомните эту формулу") == ""
+    assert memory.extract_forget_request("Забудьте о проблеме") == ""
+
+    assert memory.extract_remember_request("Запомни: люблю зелёный чай") == "люблю зелёный чай"
+    assert memory.extract_forget_request("Забудь: старый пароль") == "старый пароль"
+
+
+def test_migrate_explicit_memory_honors_forget_in_same_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_FILE_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+
+    messages = [
+        {"role": "user", "content": "Запомни: живу в Омске"},
+        {"role": "user", "content": "Запомни: люблю кофе"},
+        {"role": "user", "content": "Забудь: живу в Омске"},
+    ]
+    migrated = memory.migrate_explicit_memory(messages)
+    assert migrated == 1
+    assert [item["fact"] for item in memory.load_facts()] == ["люблю кофе"]
+
+
+def test_forget_facts_exact_word_and_ambiguous_id_selection(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    memory.remember_fact("У меня есть кот")
+    memory.remember_fact("Рядом котельная и вкусные котлеты")
+    memory.remember_fact("Проект номер 1")
+    memory.remember_fact("Проект номер 10")
+    memory.remember_fact("Проект номер 100")
+
+    assert memory.forget_facts("кота") == "Забыл: У меня есть кот."
+    facts_after_cat = [f["fact"] for f in memory.load_facts()]
+    assert "Рядом котельная и вкусные котлеты" in facts_after_cat
+
+    # "проект номер 100" must delete ONLY project 100, not 1 or 10
+    assert memory.forget_facts("проект номер 100") == "Забыл: Проект номер 100."
+    facts_after_100 = [f["fact"] for f in memory.load_facts()]
+    assert "Проект номер 1" in facts_after_100
+    assert "Проект номер 10" in facts_after_100
+
+    # Ambiguous query matching multiple facts must NOT delete blindly
+    ambiguous_res = memory.forget_facts("проект номер")
+    assert "Найдено несколько подходящих фактов (2)" in ambiguous_res
+    assert len(memory.load_facts()) == 3
+
+    target_id = next(f["id"] for f in memory.load_facts() if f["fact"] == "Проект номер 1")
+    assert memory.forget_facts(target_id) == "Забыл: Проект номер 1."
+    assert all(f["fact"] != "Проект номер 1" for f in memory.load_facts())
+
+
+def test_memory_question_and_extract_guards_prevent_garbage_and_false_hijacks(tmp_path, monkeypatch):
+    from w1x import app, session
+
+    assert memory.extract_remember_request("Запомнишь мой адрес?") == ""
+    assert memory.extract_remember_request("Запомни это?") == ""
+    assert memory.extract_remember_request("Запомни:") == ""
+    assert memory.extract_remember_request("Запомни: ...") == ""
+
+    assert memory.looks_like_memory_question("Помнишь формулу Пифагора?") is False
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    memory.remember_fact("Люблю шоколад")
+    state = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    assert app._try_memory_shortcut("Помнишь формулу Пифагора?", state) is False
+
+    # Specific query "что ты помнишь о коте?" with >5 facts must rank, not dump unrelated facts
+    for i in range(10):
+        memory.remember_fact(f"Случайный факт #{i}")
+    memory.remember_fact("Моего кота зовут Барсик")
+    for i in range(10, 36):
+        memory.remember_fact(f"Другой факт #{i}")
+    recalled = memory.recall_facts("Что ты помнишь о коте?")
+    assert "Барсик" in recalled
+
+
+def test_memory_load_facts_rejects_partial_corruption_and_double_checks_under_lock(tmp_path, monkeypatch):
+    facts_file = tmp_path / "facts.json"
+    facts_file.write_text('[{"fact": "валидный"}, {"bad_entry": 123}]', encoding="utf-8")
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+
+    facts, ok = memory.load_facts_with_status()
+    assert facts == []
+    # Quarantined corrupted partial file instead of silently loading subset
+    assert ok is True
+    assert not facts_file.exists()
+    assert len(list(tmp_path.glob("facts.corrupted.*.json"))) == 1
