@@ -176,7 +176,6 @@ def test_run_cli_oneshot_negative_number_expressions():
     assert "-5 + 10" in generated_prompts
 
 
-
 def test_render_models_panel_escapes_markup_when_rendered():
     panel = models_ui.render_models_panel(["model[custom_tag]:4b"], 0, set())
     buf = io.StringIO()
@@ -369,3 +368,122 @@ def test_render_models_panel_paginates_against_small_page_size():
     assert "▼" in rendered
     assert "model_0" in rendered
     assert "model_8" not in rendered
+
+
+def test_render_models_panel_non_interactive_shows_all_models_without_pagination():
+    models = [f"model_{i:02d}:latest" for i in range(15)]
+    panel = models_ui.render_models_panel(models, selected_idx=0, active_in_vram=set(), page_size=10, interactive=False)
+    rendered = str(panel.renderable)
+
+    assert "▲" not in rendered
+    assert "▼" not in rendered
+    assert "model_00" in rendered
+    assert "model_14" in rendered
+
+
+def test_render_catalog_marks_latest_alias_as_installed(monkeypatch):
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_installed", lambda: {"llama3.2:latest"})
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_task_snapshot", lambda _name: None)
+    hw = {"gpu_name": "RTX", "vram_gb": 8.0, "ram_gb": 16.0}
+    sample_items = [{"category": "light", "name": "llama3.2", "size_gb": 2.0, "vram_min": 2.5, "note": "note"}]
+
+    rendered = str(catalog_ui._render_catalog(sample_items, 0, 0, 10, hw))
+    assert "Установлена" in rendered
+
+
+def test_interactive_model_catalog_renders_once_after_queue_finishes(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _noop_raw():
+        yield
+
+    monkeypatch.setattr(catalog_ui, "detect_hardware", lambda: {"gpu_name": "RTX", "vram_gb": 8.0, "ram_gb": 16.0})
+    monkeypatch.setattr(catalog_ui, "raw_terminal_mode", _noop_raw)
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "refresh_installed", lambda force=False: set())
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_installed", lambda: set())
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_task_snapshot", lambda _n: None)
+
+    active_flag = {"active": True}
+
+    def fake_counts():
+        return (1, 0) if active_flag["active"] else (0, 0)
+
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "active_and_pending_count", fake_counts)
+
+    step = {"i": 0}
+
+    def fake_poll():
+        i = step["i"]
+        step["i"] += 1
+        if i == 0:
+            return None
+        if i == 1:
+            active_flag["active"] = False
+            return None
+        return "EXIT"
+
+    monkeypatch.setattr(catalog_ui, "poll_key_crossplatform", fake_poll)
+    monkeypatch.setattr(catalog_ui.time, "sleep", lambda _s: None)
+
+    updates: list[str] = []
+
+    class FakeLive:
+        def __init__(self, initial, **_kw):
+            updates.append(str(initial))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def update(self, renderable, **_kw):
+            updates.append(str(renderable))
+
+    monkeypatch.setattr(catalog_ui, "Live", FakeLive)
+    catalog_ui.interactive_model_catalog()
+    # Must update when active -> idle transition happens without user keypress
+    assert len(updates) >= 2
+    assert "▶ Загрузка:" in updates[0]
+    assert "▶ Загрузка:" not in updates[-1]
+
+
+def test_interactive_config_menu_option_6_calls_reset_all_models(monkeypatch):
+    prompts = iter(["6", "0"])
+    calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *_a, **_kw: next(prompts))
+    monkeypatch.setattr(
+        models_ui,
+        "load_user_config_with_status",
+        lambda: ({"default_model": "qwen3.5:4b"}, True),
+    )
+    monkeypatch.setattr(
+        models_ui,
+        "reset_all_models",
+        lambda show_message=False, wait_timeout=0.0: calls.append(
+            {"show_message": show_message, "wait_timeout": wait_timeout}
+        )
+        or ["qwen3.5:4b"],
+    )
+
+    models_ui.interactive_config_menu()
+    assert calls
+    assert calls[0]["show_message"] is True
+
+
+def test_choose_model_prefers_catalog_selection_over_unrelated_diff(monkeypatch):
+    installed_seq = iter([["a:4b"], ["a:4b", "unrelated:7b", "target:7b"]])
+    actions = iter(["DOWN", "ENTER"])
+
+    monkeypatch.setattr(models_ui, "installed_models", lambda: next(installed_seq))
+    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui, "get_last_model", lambda _m: "a:4b")
+    monkeypatch.setattr(models_ui, "save_last_model", lambda _m: True)
+    monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions))
+    monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda: "target:7b")
+    monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda: True)
+    monkeypatch.setattr(models_ui.GLOBAL_PULL_MANAGER, "get_session_enqueued", lambda: ["target:7b"])
+
+    assert models_ui.choose_model(current="a:4b") == "target:7b"

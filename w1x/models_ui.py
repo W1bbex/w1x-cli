@@ -27,12 +27,15 @@ from .key_input import poll_key_crossplatform, raw_terminal_mode
 from .models import (
     _normalize_model_tag,
     get_last_model,
+    reset_all_models,
+    resolve_installed_model,
     running_models,
     save_last_model,
     unload_all_models,
-    unload_all_models_with_status,
+    vram_models,
 )
 from .prompts import secondary_session
+from .pull_manager import GLOBAL_PULL_MANAGER
 from .terminal import console
 
 
@@ -42,6 +45,17 @@ def installed_models() -> list[str]:
 
 
 _DEFAULT_UI_INSTALLED_MODELS = installed_models
+_DEFAULT_UI_RUNNING_MODELS = running_models
+
+
+def _get_active_vram_models() -> set[str]:
+    """Вернуть активные в VRAM модели с поддержкой подмены running_models в тестах."""
+    try:
+        if running_models is _DEFAULT_UI_RUNNING_MODELS:
+            return vram_models()
+        return set(running_models())
+    except Exception:
+        return set()
 
 
 def render_models_panel(
@@ -63,7 +77,7 @@ def render_models_panel(
         lines.append("   [dim]Нет установленных моделей.[/dim]")
         scroll_offset = 0
         visible_end = 0
-    elif total_items > effective_page_size:
+    elif interactive and total_items > effective_page_size:
         scroll_offset = max(0, min(selected_idx - effective_page_size // 2, total_items - effective_page_size))
         visible_end = min(total_items, scroll_offset + effective_page_size)
     else:
@@ -110,14 +124,17 @@ def render_models_panel(
     )
 
 
+def _find_model_index(models: Sequence[str], target: str | None) -> int:
+    resolved = resolve_installed_model(target, models)
+    if resolved is not None:
+        return list(models).index(resolved)
+    return 0
+
+
 def print_models(models: Sequence[str], default_model: str | None = None) -> None:
     """Вывести список установленных моделей и пометить модели в VRAM."""
-    active_in_vram: set[str] = set()
-    try:
-        active_in_vram = set(running_models())
-    except Exception:
-        pass
-    idx = models.index(default_model) if default_model in models else 0
+    active_in_vram = _get_active_vram_models()
+    idx = _find_model_index(models, default_model)
     console.print(render_models_panel(models, idx, active_in_vram, interactive=False))
 
 
@@ -140,15 +157,11 @@ def choose_model(current: str | None = None) -> str | None:
             return None
 
     valid_current = current if current and current not in {"не выбрана", "None"} else None
-    default_model = valid_current or get_last_model(models)
-    selected_idx = models.index(default_model) if default_model in models else 0
+    default_model = resolve_installed_model(valid_current, models) or get_last_model(models)
+    selected_idx = _find_model_index(models, default_model)
     total_items = len(models) + 1
 
-    active_in_vram: set[str] = set()
-    try:
-        active_in_vram = set(running_models())
-    except Exception:
-        pass
+    active_in_vram = _get_active_vram_models()
 
     console.print()
     term_height = shutil.get_terminal_size((80, 25)).lines
@@ -202,16 +215,33 @@ def choose_model(current: str | None = None) -> str | None:
         if not models:
             downloaded = first_time_setup_wizard()
         else:
-            interactive_model_catalog()
+            selected_from_catalog = interactive_model_catalog()
+            session_enqueued = (
+                list(GLOBAL_PULL_MANAGER.get_session_enqueued())
+                if hasattr(GLOBAL_PULL_MANAGER, "get_session_enqueued")
+                else []
+            )
             wait_for_download_queue()
             new_models = installed_models()
-            diff = [m for m in new_models if m not in models]
-            downloaded = diff[0] if diff else None
+            diff = [m for m in new_models if resolve_installed_model(m, models) is None]
+            candidates: list[str] = []
+            for item in ([selected_from_catalog] if selected_from_catalog else []) + list(reversed(session_enqueued)):
+                if item and item not in candidates:
+                    candidates.append(item)
+            downloaded = None
+            for cand in candidates:
+                resolved = resolve_installed_model(cand, diff) or resolve_installed_model(cand, new_models)
+                if resolved is not None:
+                    downloaded = resolved
+                    break
+            if downloaded is None and not candidates:
+                downloaded = diff[0] if diff else None
 
         if downloaded:
             save_last_model(downloaded)
             return downloaded
-        return default_model if default_model in models else (models[0] if models else None)
+        resolved_default = resolve_installed_model(default_model, models)
+        return resolved_default if resolved_default is not None else (models[0] if models else None)
 
     chosen = models[selected_idx]
     save_last_model(chosen)
@@ -295,7 +325,7 @@ def interactive_config_menu() -> bool:
                 else:
                     inst_list = models_mod.installed_models()
                     inst_err = None if inst_list else models_mod.LAST_LIST_ERROR
-                if new_m in inst_list or (inst_err is not None and new_m != current_m):
+                if resolve_installed_model(new_m, inst_list) is not None or (inst_err is not None and new_m != current_m):
                     if _persist_setting({"default_model": new_m}):
                         model_changed = True
                         console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
@@ -352,12 +382,9 @@ def interactive_config_menu() -> bool:
 
         elif choice == "6":
             if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
-                unloaded, err = unload_all_models_with_status()
+                reset_all_models(show_message=True, wait_timeout=5.0)
             else:
-                unloaded, err = unload_all_models(), None
-            if err is not None:
-                console.print(f"[red]Не удалось связаться с Ollama: {escape_markup(str(err))}[/red]")
-            else:
+                unloaded = unload_all_models()
                 msg = escape_markup(", ".join(unloaded)) if unloaded else "нет активных моделей"
                 console.print(f"[green]✓ Модели выгружены из VRAM ({msg}).[/green]")
 

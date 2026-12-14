@@ -345,8 +345,17 @@ def _render_catalog(
         size_str = f"{size:.1f} GB" if size > 0 else "   --   "
         vram_str = f"~{vram_min:.1f} GB" if vram_min > 0 else "    --    "
 
+        norm_installed = {
+            inst_name if ":" in inst_name else f"{inst_name}:latest"
+            for inst_name in installed_set
+        }
+        norm_name = name if ":" in name else f"{name}:latest"
         snap = GLOBAL_PULL_MANAGER.get_task_snapshot(name)
-        is_installed = name in installed_set or (snap is not None and snap["status"] == "completed")
+        is_installed = (
+            name in installed_set
+            or norm_name in norm_installed
+            or (snap is not None and snap["status"] == "completed")
+        )
         is_downloading = snap is not None and snap["status"] == "downloading"
         is_queued = snap is not None and snap["status"] == "queued"
 
@@ -436,6 +445,8 @@ def _enqueue_status_message(res: str, model_name: str) -> str:
 def interactive_model_catalog() -> str | None:
     """Отобразить интерактивный каталог моделей с прокруткой и очередью загрузок."""
     hw = detect_hardware()
+    if hasattr(GLOBAL_PULL_MANAGER, "begin_tracking_session"):
+        GLOBAL_PULL_MANAGER.begin_tracking_session()
     GLOBAL_PULL_MANAGER.refresh_installed()
     items = MODEL_CATALOG
     cursor = 0
@@ -449,6 +460,8 @@ def interactive_model_catalog() -> str | None:
 
     console.print()
     last_render = time.monotonic()
+    init_active, init_pending = GLOBAL_PULL_MANAGER.active_and_pending_count()
+    was_queue_active = init_active > 0 or init_pending > 0
     try:
         with Live(
             _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
@@ -549,12 +562,18 @@ def interactive_model_catalog() -> str | None:
 
                     now = time.monotonic()
                     active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
-                    if needs_render or ((active_cnt > 0 or pending_cnt > 0) and (now - last_render) >= 0.25):
+                    has_active = active_cnt > 0 or pending_cnt > 0
+                    if (
+                        needs_render
+                        or (was_queue_active and not has_active)
+                        or (has_active and (now - last_render) >= 0.25)
+                    ):
                         live.update(
                             _render_catalog(items, cursor, scroll_offset, page_size, hw, notification),
                             refresh=True,
                         )
                         last_render = now
+                    was_queue_active = has_active
 
                     if os.name == "nt":
                         time.sleep(0.04)
@@ -564,24 +583,49 @@ def interactive_model_catalog() -> str | None:
     return last_selected_model
 
 
-def wait_for_download_queue() -> None:
+def wait_for_download_queue() -> bool:
     """Дождаться завершения всех активных и запланированных загрузок в очереди."""
+    session_models = (
+        GLOBAL_PULL_MANAGER.get_session_enqueued()
+        if hasattr(GLOBAL_PULL_MANAGER, "get_session_enqueued")
+        else []
+    )
+    watched_models: set[str] = set(session_models)
     active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
     if active_cnt == 0 and pending_cnt == 0:
-        return
+        failed_early: list[tuple[str, str]] = []
+        for model_name in sorted(watched_models):
+            snap = GLOBAL_PULL_MANAGER.get_task_snapshot(model_name)
+            if snap is not None and snap["status"] == "error":
+                failed_early.append((model_name, snap["error_msg"] or "Сбой загрузки"))
+        for model_name, err_msg in failed_early:
+            console.print(
+                f"[red]✗ Ошибка загрузки {escape_markup(model_name)}: {escape_markup(err_msg)}[/red]"
+            )
+        return not failed_early
 
     console.print(
         "\n[cyan]Ожидание завершения загрузок из каталога... (Ctrl+C — отменить ожидание фоновых задач)[/cyan]"
     )
+    watched_models.update(
+        name for name, _ in GLOBAL_PULL_MANAGER.get_active_snapshots()
+    )
+    with getattr(GLOBAL_PULL_MANAGER, "_lock", None) or __import__("contextlib").nullcontext():
+        watched_models.update(getattr(GLOBAL_PULL_MANAGER, "queue", []))
+
+    interrupted = False
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while True:
                 active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
                 if active_cnt == 0 and pending_cnt == 0:
                     break
+                active_snapshots = GLOBAL_PULL_MANAGER.get_active_snapshots()
+                for name, _ in active_snapshots:
+                    watched_models.add(name)
                 active_str_parts = [
                     f"{name}: {snap['percentage']:>2.0f}% ({snap['speed']})"
-                    for name, snap in GLOBAL_PULL_MANAGER.get_active_snapshots()
+                    for name, snap in active_snapshots
                 ]
                 line_text = " | ".join(active_str_parts) if active_str_parts else "Подготовка..."
                 if pending_cnt > 0:
@@ -589,9 +633,24 @@ def wait_for_download_queue() -> None:
                 live.update(Text(f"  ▶ {line_text}", style="cyan"), refresh=True)
                 time.sleep(0.25)
     except KeyboardInterrupt:
+        interrupted = True
         console.print("\n[yellow]Ожидание завершения загрузок прервано. Загрузки продолжаются в фоне.[/yellow]")
     finally:
         GLOBAL_PULL_MANAGER.refresh_installed(force=True)
+
+    if interrupted:
+        return False
+
+    failed_models: list[tuple[str, str]] = []
+    for model_name in sorted(watched_models):
+        snap = GLOBAL_PULL_MANAGER.get_task_snapshot(model_name)
+        if snap is not None and snap["status"] == "error":
+            failed_models.append((model_name, snap["error_msg"] or "Сбой загрузки"))
+    for model_name, err_msg in failed_models:
+        console.print(
+            f"[red]✗ Ошибка загрузки {escape_markup(model_name)}: {escape_markup(err_msg)}[/red]"
+        )
+    return not failed_models
 
 
 def first_time_setup_wizard() -> str | None:
@@ -638,10 +697,11 @@ def first_time_setup_wizard() -> str | None:
     snap = GLOBAL_PULL_MANAGER.get_task_snapshot(selected)
     if snap and snap["status"] == "error":
         wait_for_download_queue()
+        norm_selected = selected if ":" in selected else f"{selected}:latest"
         completed_other = [
             name
             for name in GLOBAL_PULL_MANAGER.get_installed()
-            if name != selected
+            if (name if ":" in name else f"{name}:latest") != norm_selected
         ]
         if completed_other:
             selected = sorted(completed_other)[0]
