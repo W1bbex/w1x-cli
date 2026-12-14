@@ -40,6 +40,14 @@ def consume_conflict_notice() -> Path | None:
     return None
 
 
+def get_active_chat_path() -> Path:
+    """Вернуть фактический путь файла, в который сохраняется текущая сессия."""
+    primary_path = config.CURRENT_CHAT_PATH
+    if _ACTIVE_CHAT_TARGET is not None and _ACTIVE_CHAT_TARGET.parent == primary_path.parent:
+        return _ACTIVE_CHAT_TARGET
+    return primary_path
+
+
 def _ensure_session_id() -> str:
     global _SESSION_ID
     if not _SESSION_ID:
@@ -60,7 +68,7 @@ def _read_chat_revision(path: Path) -> str:
         if not path.exists():
             return ""
         raw = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "unreadable"
     try:
         parsed = json.loads(raw)
@@ -124,6 +132,13 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
     path = (config.CHAT_DIR / safe_name).resolve()
     if not path.is_relative_to(base_dir):
         raise ValueError("Недопустимый путь сохранения диалога.")
+    if not requested_name and path.exists():
+        stem = path.stem
+        for idx in range(2, 1000):
+            candidate = (config.CHAT_DIR / f"{stem}-{idx}.md").resolve()
+            if candidate.is_relative_to(base_dir) and not candidate.exists():
+                path = candidate
+                break
 
     lines = ["# Ollama chat", ""]
     for message in messages:
@@ -147,15 +162,19 @@ def save_current_chat(system_prompt: str, messages: Sequence[ChatMessage]) -> bo
 
     sid = _ensure_session_id()
     new_revision = secrets.token_hex(8)
-    saved_messages = [
-        {
-            "role": message["role"],
-            "content": message["content"],
-        }
-        for message in messages
-        if message.get("role") in {"user", "assistant"}
-        and isinstance(message.get("content"), str)
-    ][-config.MAX_SAVED_MESSAGES:]
+    saved_messages: list[ChatMessage] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if role in {"user", "assistant"} and isinstance(content, str):
+            item: ChatMessage = {"role": role, "content": content}
+            if role == "user":
+                if message.get("allow_antigravity") is False:
+                    item["allow_antigravity"] = False
+                elif message.get("allow_antigravity") is True:
+                    item["allow_antigravity"] = True
+            saved_messages.append(item)
+    saved_messages = saved_messages[-config.MAX_SAVED_MESSAGES:]
 
     state = {
         "version": 1,
@@ -229,7 +248,21 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
         if not isinstance(state, dict):
             reset_session_tracking()
             quarantined = _quarantine_corrupted_chat(target_path)
+            if quarantined:
+                _TRACKED_PRIMARY_PATH = target_path
+                _EXPECTED_CHAT_REVISION = ""
             return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
+
+        version = state.get("version")
+        if version is not None and version != 1:
+            reset_session_tracking()
+            config.logger.warning(
+                "Unsupported chat history version %r in %s; keeping file untouched",
+                version,
+                target_path,
+            )
+            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False
+
         saved_system_prompt = state.get("system_prompt") or ""
         has_custom_prompt = state.get("custom_system_prompt") is True
         system_prompt = (
@@ -246,18 +279,46 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
         )
 
         raw_messages = state.get("messages")
-        message_list = raw_messages if isinstance(raw_messages, list) else []
+        if raw_messages is not None and not isinstance(raw_messages, list):
+            reset_session_tracking()
+            config.logger.warning(
+                "Malformed messages container in %s; disabling autosave to preserve file",
+                target_path,
+            )
+            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False
 
+        message_list = raw_messages if isinstance(raw_messages, list) else []
+        partial_invalid = False
         for message in ([] if discard_legacy_style else message_list):
             if not isinstance(message, dict):
+                partial_invalid = True
                 continue
             role = message.get("role")
             content = message.get("content")
             if role in {"user", "assistant"} and isinstance(content, str):
-                saved_messages.append({"role": role, "content": content})
+                item: ChatMessage = {"role": role, "content": content}
+                if role == "user":
+                    if message.get("allow_antigravity") is False:
+                        item["allow_antigravity"] = False
+                    elif message.get("allow_antigravity") is True:
+                        item["allow_antigravity"] = True
+                saved_messages.append(item)
+            else:
+                partial_invalid = True
 
         if discard_legacy_style:
             config.logger.info("Discarded legacy experimental system prompt without custom flag")
+
+        if partial_invalid:
+            reset_session_tracking()
+            config.logger.warning(
+                "Partially corrupted messages in %s; keeping original file untouched",
+                target_path,
+            )
+            return system_prompt, [
+                {"role": "system", "content": system_prompt},
+                *saved_messages[-config.MAX_SAVED_MESSAGES:],
+            ], False
 
         reset_session_tracking()
         _TRACKED_PRIMARY_PATH = target_path
@@ -268,9 +329,12 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
             {"role": "system", "content": system_prompt},
             *saved_messages[-config.MAX_SAVED_MESSAGES:],
         ], True
-    except (ValueError, TypeError, AttributeError) as error:
+    except (ValueError, UnicodeDecodeError, TypeError, AttributeError) as error:
         reset_session_tracking()
         quarantined = _quarantine_corrupted_chat(target_path)
+        if quarantined:
+            _TRACKED_PRIMARY_PATH = target_path
+            _EXPECTED_CHAT_REVISION = ""
         config.logger.warning("Corrupted chat history quarantined %s: %s", target_path, error)
         return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
     except OSError as error:

@@ -315,7 +315,6 @@ def test_save_chat_writes_atomically_and_preserves_existing_on_failure(tmp_path,
     assert list(chats_dir.glob("*.tmp")) == []
 
 
-
 def test_app_load_current_chat_corrupted_list(tmp_path, monkeypatch):
     """Verify chat memory loader recovers gracefully from empty or list-typed JSON."""
     chat_file = tmp_path / "current-chat.json"
@@ -423,3 +422,55 @@ def test_save_current_chat_forks_to_session_file_on_concurrent_revision_conflict
 
     forked_data = json.loads(conflict_path.read_text(encoding="utf-8"))
     assert [m["content"] for m in forked_data["messages"]] == ["общая база", "ход сессии A"]
+
+
+def test_chat_store_preserves_unsupported_version_and_forks_after_quarantine(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    v2_payload = {"version": 2, "messages": [{"role": "user", "content": "будущее"}]}
+    chat_file.write_text(json.dumps(v2_payload, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+
+    _, msgs, ok = chat_store.load_current_chat_with_status()
+    assert ok is False
+    assert len(msgs) == 1
+    assert json.loads(chat_file.read_text(encoding="utf-8"))["version"] == 2
+
+    # P2-28: after quarantining a corrupted file, concurrent save from another window must trigger fork
+    chat_file.write_text("{corrupt json", encoding="utf-8")
+    _, _, ok_quarantined = chat_store.load_current_chat_with_status()
+    assert ok_quarantined is True
+    assert not chat_file.exists()
+
+    other_window_payload = {
+        "version": 1,
+        "revision": "rev-window-b",
+        "system_prompt": config.DEFAULT_SYSTEM_PROMPT,
+        "custom_system_prompt": False,
+        "messages": [{"role": "user", "content": "чат окна B"}],
+    }
+    chat_file.write_text(json.dumps(other_window_payload, ensure_ascii=False), encoding="utf-8")
+    assert chat_store.save_current_chat(config.DEFAULT_SYSTEM_PROMPT, [{"role": "user", "content": "чат окна A"}]) is True
+    assert json.loads(chat_file.read_text(encoding="utf-8"))["revision"] == "rev-window-b"
+    assert chat_store.consume_conflict_notice() is not None
+
+
+def test_chat_store_handles_corrupted_utf8_on_save_and_unique_export_names(tmp_path, monkeypatch):
+    chat_file = tmp_path / "current-chat.json"
+    chat_file.write_text(
+        json.dumps({"version": 1, "revision": "r1", "messages": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
+    monkeypatch.setattr(config, "CHAT_DIR", tmp_path / "chats")
+
+    _, msgs, ok = chat_store.load_current_chat_with_status()
+    assert ok is True
+    chat_file.write_bytes(b"\xff\xfe\xfd{bad-utf8")
+    assert chat_store.save_current_chat(config.DEFAULT_SYSTEM_PROMPT, [*msgs, {"role": "user", "content": "new"}]) is True
+    forked = chat_store.consume_conflict_notice()
+    assert forked is not None and forked.exists()
+
+    p1 = chat_store.save_chat([{"role": "user", "content": "1"}], "")
+    p2 = chat_store.save_chat([{"role": "user", "content": "2"}], "")
+    assert p1 != p2
+    assert p1.exists() and p2.exists()
