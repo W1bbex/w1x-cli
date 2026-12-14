@@ -189,6 +189,7 @@ def test_wait_for_download_queue_uses_locked_snapshots(monkeypatch):
     assert called is True
 
 
+
 def test_worker_exits_and_clears_reference_on_empty_queue():
     """Verify worker terminates safely when queue is empty."""
     mgr = AsyncPullManager()
@@ -594,6 +595,46 @@ def test_refresh_installed_non_force_prunes_externally_removed_model(monkeypatch
     assert "stale-model:latest" not in mgr.tasks
 
 
+def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch):
+    from w1x import app, cli
+
+    task = DownloadTask("bad:4b")
+    task.status = "error"
+    task.error_msg = "pull manifest failed"
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "tasks", {"bad:4b": task})
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "queue", ["bad:4b"])
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda name: {
+            "status": "error",
+            "percentage": 0.0,
+            "speed": "0.0 MB/s",
+            "status_msg": "Ошибка",
+            "error_msg": "pull manifest failed",
+            "completed_bytes": 0,
+            "total_bytes": 0,
+        } if name == "bad:4b" else None,
+    )
+    counts = iter([(0, 1), (0, 0)])
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "active_and_pending_count", lambda: next(counts))
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_active_snapshots", lambda: [])
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "refresh_installed", lambda force=False: set())
+
+    buf = io.StringIO()
+    monkeypatch.setattr(catalog_ui, "console", Console(file=buf, force_terminal=False, color_system=None))
+    ok = catalog_ui.wait_for_download_queue()
+    assert ok is False
+    assert "Ошибка загрузки bad:4b" in buf.getvalue()
+
+    monkeypatch.setattr(app, "first_time_setup_wizard", lambda: None)
+    assert cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: []) == 1
+
+    monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda: "bad:4b")
+    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: False)
+    assert cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: ["ok:4b"]) == 1
+
+
 def test_model_tag_resolution_matches_latest_alias_across_cli_and_models(monkeypatch):
     from w1x import cli
 
@@ -611,6 +652,34 @@ def test_model_tag_resolution_matches_latest_alias_across_cli_and_models(monkeyp
     )
     assert rc == 0
     assert used_models == ["llama3:latest", "llama3:latest"]
+
+
+def test_pull_manager_marks_truncated_or_empty_stream_as_error_without_server_confirmation(monkeypatch):
+    mgr = pull_manager.AsyncPullManager()
+    monkeypatch.setattr(mgr, "get_installed", lambda: set())
+    monkeypatch.setattr(mgr, "_fetch_installed_set", lambda: None)
+
+    def partial_pull(_name, stream=True):
+        yield {"status": "downloading", "completed": 4, "total": 100}
+
+    monkeypatch.setattr(pull_manager, "pull", partial_pull)
+    assert mgr.enqueue("broken-partial:4b") == "enqueued"
+    if mgr._worker_thread:
+        mgr._worker_thread.join(5)
+    snap = mgr.get_task_snapshot("broken-partial:4b")
+    assert snap is not None
+    assert snap["status"] == "error"
+
+    def empty_pull(_name, stream=True):
+        return iter([])
+
+    monkeypatch.setattr(pull_manager, "pull", empty_pull)
+    assert mgr.enqueue("broken-empty:4b") == "enqueued"
+    if mgr._worker_thread:
+        mgr._worker_thread.join(5)
+    snap2 = mgr.get_task_snapshot("broken-empty:4b")
+    assert snap2 is not None
+    assert snap2["status"] == "error"
 
 
 def test_cancel_own_preload_marks_cancelled_and_prunes_completed(monkeypatch):
@@ -692,3 +761,46 @@ def test_get_last_model_does_not_substitute_other_size_in_same_family(monkeypatc
     monkeypatch.setattr(models, "running_models", lambda: ["toy:1b"])
     monkeypatch.setattr(models, "load_user_config", lambda: {})
     assert models.get_last_model(["other:4b", "toy:70b"]) == "other:4b"
+
+
+def test_pull_manager_abort_detaches_hung_worker_so_new_enqueue_runs(monkeypatch):
+    import threading
+
+    from w1x.pull_manager import AsyncPullManager
+
+    mgr = AsyncPullManager()
+    mgr._idle_exit_delay = 0.05
+    stall = threading.Event()
+    started_old = threading.Event()
+
+    def fake_pull(name: str, stream: bool = True):
+        if name == "stuck:4b":
+            started_old.set()
+            stall.wait(timeout=3.0)
+            installed_set.add(name)
+            yield {"status": "success"}
+        else:
+            yield {"status": "downloading", "completed": 100, "total": 100}
+            installed_set.add(name)
+            yield {"status": "success"}
+
+    installed_set: set[str] = set()
+    monkeypatch.setattr("w1x.pull_manager.pull", fake_pull)
+    monkeypatch.setattr(mgr, "_fetch_installed_set", lambda: set(installed_set))
+
+    assert mgr.enqueue("stuck:4b") == "enqueued"
+    assert started_old.wait(timeout=2.0)
+
+    mgr.abort()
+    assert mgr.enqueue("fresh:4b") == "enqueued"
+
+    deadline = time.monotonic() + 2.0
+    snap = None
+    while time.monotonic() < deadline:
+        snap = mgr.get_task_snapshot("fresh:4b")
+        if snap and snap["status"] == "completed":
+            break
+        time.sleep(0.02)
+
+    stall.set()
+    assert snap is not None and snap["status"] == "completed"

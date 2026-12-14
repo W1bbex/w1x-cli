@@ -4,7 +4,6 @@ import threading
 import time
 from typing import Any
 
-from ollama import pull
 from rich.markup import escape as escape_markup
 from rich.progress import (
     BarColumn,
@@ -18,6 +17,13 @@ from rich.progress import (
 
 from .terminal import console
 from .types import PullTaskSnapshot
+
+
+def pull(*args: Any, **kwargs: Any) -> Any:
+    """Ленивый вызов ollama.pull без сетевой инициализации при импорте модуля."""
+    from ollama import pull as _ollama_pull
+
+    return _ollama_pull(*args, **kwargs)
 
 
 class DownloadTask:
@@ -78,6 +84,8 @@ class AsyncPullManager:
         self.tasks: dict[str, DownloadTask] = {}
         self.queue: list[str] = []
         self._worker_thread: threading.Thread | None = None
+        self._worker_stop_event: threading.Event | None = None
+        self._session_enqueued: list[str] = []
         self._installed_cache: set[str] | None = None
         self._last_fetch_failed: bool = False
         self._last_fetch_time: float = 0.0
@@ -123,15 +131,14 @@ class AsyncPullManager:
         with self._lock:
             self._last_fetch_time = now
             if fetched is not None:
-                if force:
-                    norm_fetched = {_normalize_tag(m) for m in fetched}
-                    for name, task in list(self.tasks.items()):
-                        if (
-                            name in pre_fetch_completed
-                            and task.status == "completed"
-                            and _normalize_tag(name) not in norm_fetched
-                        ):
-                            del self.tasks[name]
+                norm_fetched = {_normalize_tag(m) for m in fetched}
+                for name, task in list(self.tasks.items()):
+                    if (
+                        name in pre_fetch_completed
+                        and task.status == "completed"
+                        and _normalize_tag(name) not in norm_fetched
+                    ):
+                        del self.tasks[name]
                 self._installed_cache = fetched.union(
                     name for name, t in self.tasks.items() if t.status == "completed"
                 )
@@ -152,6 +159,25 @@ class AsyncPullManager:
             if self._installed_cache is not None:
                 return set(self._installed_cache)
         return self.refresh_installed()
+
+    def begin_tracking_session(self) -> None:
+        """Сбросить список задач, поставленных в текущем сеансе каталога."""
+        with self._lock:
+            self._session_enqueued.clear()
+
+    def get_session_enqueued(self) -> list[str]:
+        """Вернуть копию списка моделей, поставленных в текущем сеансе каталога."""
+        with self._lock:
+            return list(self._session_enqueued)
+
+    def has_session_errors(self) -> bool:
+        """Проверить, завершилась ли ошибкой хотя бы одна задача текущего сеанса."""
+        with self._lock:
+            for name in self._session_enqueued:
+                _, task = self._resolve_task_entry_locked(name)
+                if task is not None and task.status == "error":
+                    return True
+            return False
 
     def enqueue(self, model_name: str) -> str:
         """Поставить модель в общую очередь загрузки, если она ещё не установлена."""
@@ -184,10 +210,15 @@ class AsyncPullManager:
             task = DownloadTask(clean)
             self.tasks[clean] = task
             self.queue.append(clean)
+            if clean not in self._session_enqueued:
+                self._session_enqueued.append(clean)
 
             if self._worker_thread is None or not self._worker_thread.is_alive():
+                stop_ev = threading.Event()
+                self._worker_stop_event = stop_ev
                 self._worker_thread = threading.Thread(
                     target=self._worker_loop,
+                    args=(stop_ev,),
                     daemon=True,
                     name="W1xPullWorker",
                 )
@@ -385,10 +416,14 @@ class AsyncPullManager:
         return not failed and not missing
 
     def abort(self) -> None:
-        """Остановить очередь загрузок и пометить активную и ожидающие задачи отменёнными."""
+        """Остановить очередь загрузок, отсоединить зависший поток и пометить задачи отменёнными."""
         active_stream: Any = None
         with self._lock:
             self._aborted = True
+            if self._worker_stop_event is not None:
+                self._worker_stop_event.set()
+            self._worker_stop_event = None
+            self._worker_thread = None
             active_stream = self._active_stream
             for active_task in self.tasks.values():
                 if active_task.status == "downloading":
@@ -412,15 +447,20 @@ class AsyncPullManager:
                 except Exception:
                     pass
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, stop_event: threading.Event | None = None) -> None:
         while True:
             with self._lock:
+                if stop_event is not None and stop_event.is_set():
+                    if self._worker_stop_event is stop_event:
+                        self._worker_thread = None
+                    break
                 if not self.queue:
-                    self._worker_thread = None
+                    if self._worker_stop_event is stop_event:
+                        self._worker_thread = None
                     break
                 current_model = self.queue.pop(0)
                 task = self.tasks.get(current_model)
-                if not task or task.cancelled or self._aborted:
+                if not task or task.cancelled or self._aborted or (stop_event is not None and stop_event.is_set()):
                     if task and (task.cancelled or self._aborted):
                         task.cancelled = True
                         task.status = "error"
@@ -433,11 +473,17 @@ class AsyncPullManager:
             last_calc_time = time.monotonic()
             last_bytes = 0
             stream: Any = None
+            saw_success_status = False
+            incomplete_progress = False
 
             try:
                 stream = pull(current_model, stream=True)
                 with self._lock:
-                    if self._aborted or task.cancelled:
+                    if (
+                        self._aborted
+                        or task.cancelled
+                        or (stop_event is not None and stop_event.is_set())
+                    ):
                         task.cancelled = True
                         task.status = "error"
                         task.error_msg = "Загрузка отменена пользователем"
@@ -446,13 +492,22 @@ class AsyncPullManager:
                     self._active_stream = stream
                 for chunk in stream:
                     with self._lock:
-                        if self._aborted or task.cancelled:
+                        if (
+                            self._aborted
+                            or task.cancelled
+                            or (stop_event is not None and stop_event.is_set())
+                        ):
                             task.cancelled = True
                             task.status = "error"
                             task.error_msg = "Загрузка отменена пользователем"
                             task.status_msg = "Отменено"
                             break
                     status, completed, total = _extract_pull_chunk(chunk)
+                    if status.strip().casefold() == "success":
+                        saw_success_status = True
+                        incomplete_progress = False
+                    elif total > 0:
+                        incomplete_progress = completed < total
 
                     now = time.monotonic()
                     if completed < last_bytes:
@@ -477,14 +532,39 @@ class AsyncPullManager:
                         if status:
                             task.status_msg = status
 
+                server_confirmed = False
+                if not self._aborted and not task.cancelled and not saw_success_status:
+                    fetched_after = self._fetch_installed_set()
+                    if fetched_after is not None:
+                        norm_target = _normalize_tag(current_model)
+                        server_confirmed = any(
+                            _normalize_tag(m) == norm_target for m in fetched_after
+                        )
+
                 with self._lock:
-                    if not self._aborted and not task.cancelled and task.status != "error":
-                        task.status = "completed"
-                        task.percentage = 100.0
-                        task.status_msg = "Установлена"
-                        if self._installed_cache is not None:
-                            self._installed_cache.add(current_model)
-                    elif (self._aborted or task.cancelled) and task.status == "downloading":
+                    is_cancelled_run = (
+                        self._aborted
+                        or task.cancelled
+                        or (stop_event is not None and stop_event.is_set())
+                    )
+                    if not is_cancelled_run and task.status != "error":
+                        if saw_success_status and not incomplete_progress:
+                            task.status = "completed"
+                            task.percentage = 100.0
+                            task.status_msg = "Установлена"
+                            if self._installed_cache is not None:
+                                self._installed_cache.add(current_model)
+                        elif server_confirmed and not incomplete_progress:
+                            task.status = "completed"
+                            task.percentage = 100.0
+                            task.status_msg = "Установлена"
+                            if self._installed_cache is not None:
+                                self._installed_cache.add(current_model)
+                        else:
+                            task.status = "error"
+                            task.error_msg = "Поток загрузки завершился без подтверждения успеха"
+                            task.status_msg = "Ошибка: не завершена"
+                    elif is_cancelled_run and task.status == "downloading":
                         task.cancelled = True
                         task.status = "error"
                         task.error_msg = "Загрузка отменена пользователем"
