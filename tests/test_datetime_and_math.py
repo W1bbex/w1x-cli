@@ -182,3 +182,18 @@ def test_datetime_fractional_hours_mixed_sign_weeks_and_dst(monkeypatch):
     assert "+03:00" in summer_res["result"]
     dst_res = json.loads(calculate_datetime(base_datetime="2026-03-29T02:30:00", hours=1))
     assert dst_res["result"].startswith("2026-03-29T04:30:00+03:00")
+
+
+def test_natural_language_datetime_uses_iana_dst_rules(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    req = parse_datetime_request("8 марта 2026 01:30 плюс 2 часа")
+    assert req is not None
+    result = json.loads(calculate_datetime(**req))
+    assert result["current"] == "2026-03-08T01:30:00-05:00"
+    assert result["result"] == "2026-03-08T04:30:00-04:00"
+
+
+def test_explicit_offset_is_not_reinterpreted_as_local_iana_timezone(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    result = json.loads(calculate_datetime(base_datetime="2026-03-08T01:30:00-05:00", hours=2))
+    assert result["result"] == "2026-03-08T03:30:00-05:00"

@@ -141,8 +141,8 @@ def calculate_datetime(
                     use_dynamic_local_tz = True
                     now = parsed_dt.replace(tzinfo=_resolve_target_tz(parsed_dt))
                 else:
+                    # An explicitly supplied ISO offset stays fixed.
                     now = parsed_dt
-                    use_dynamic_local_tz = env_zone is not None and parsed_dt.tzinfo == env_zone
             now = now.replace(microsecond=0)
         except ValueError:
             return json.dumps(
@@ -277,11 +277,11 @@ def _extract_base_datetime(text: str) -> str:
     minute = int(time_match.group(2)) if time_match else 0
     second = int(time_match.group(3) or 0) if time_match else 0
     try:
-        naive_base = datetime(year, month, day, hour, minute, second)
-        target_tz = _resolve_target_tz(naive_base)
-        base = naive_base.replace(tzinfo=target_tz)
+        base = datetime(year, month, day, hour, minute, second)
     except ValueError:
         return _INVALID_BASE_DATETIME
+    # Keep natural-language wall time local. Encoding it as an ISO offset here
+    # would freeze the offset before calculate_datetime crosses a DST boundary.
     return base.isoformat()
 
 
