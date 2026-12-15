@@ -240,10 +240,26 @@ def _quarantine_corrupted_chat(target_path: Path) -> bool:
 
 def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
     """Восстановить сохранённый диалог с признаком успешности чтения с диска."""
+    target_path = config.CURRENT_CHAT_PATH
+    try:
+        try:
+            return _load_current_chat(target_path)
+        except (ValueError, TypeError, AttributeError):
+            # A cooperating writer may have repaired the file since the first read.
+            with config.file_lock(target_path):
+                return _load_current_chat(target_path, quarantine=True)
+    except OSError as error:
+        reset_session_tracking()
+        config.logger.warning("Failed to restore chat history %s: %s", target_path, error)
+        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False
+
+
+def _load_current_chat(
+    target_path: Path, *, quarantine: bool = False
+) -> tuple[str, list[ChatMessage], bool]:
     global _TRACKED_PRIMARY_PATH, _ACTIVE_CHAT_TARGET, _EXPECTED_CHAT_REVISION
     global _SESSION_ID, _LAST_CONFLICT_PATH, _CONFLICT_NOTIFIED
 
-    target_path = config.CURRENT_CHAT_PATH
     try:
         if not target_path.exists():
             reset_session_tracking()
@@ -254,12 +270,7 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
         raw = target_path.read_text(encoding="utf-8")
         state = json.loads(raw)
         if not isinstance(state, dict):
-            reset_session_tracking()
-            quarantined = _quarantine_corrupted_chat(target_path)
-            if quarantined:
-                _TRACKED_PRIMARY_PATH = target_path
-                _EXPECTED_CHAT_REVISION = ""
-            return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
+            raise ValueError("Expected a JSON object in chat history")
 
         version = state.get("version")
         if version is not None and version != 1:
@@ -337,18 +348,17 @@ def load_current_chat_with_status() -> tuple[str, list[ChatMessage], bool]:
             {"role": "system", "content": system_prompt},
             *saved_messages[-config.MAX_SAVED_MESSAGES:],
         ], True
-    except (ValueError, UnicodeDecodeError, TypeError, AttributeError) as error:
+    except (ValueError, TypeError, AttributeError) as error:
+        if not quarantine:
+            raise
         reset_session_tracking()
         quarantined = _quarantine_corrupted_chat(target_path)
         if quarantined:
             _TRACKED_PRIMARY_PATH = target_path
             _EXPECTED_CHAT_REVISION = ""
-        config.logger.warning("Corrupted chat history quarantined %s: %s", target_path, error)
+            config.logger.warning("Corrupted chat history quarantined %s: %s", target_path, error)
         return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), quarantined
-    except OSError as error:
-        reset_session_tracking()
-        config.logger.warning("Failed to restore chat history %s: %s", target_path, error)
-        return config.DEFAULT_SYSTEM_PROMPT, new_context(config.DEFAULT_SYSTEM_PROMPT), False
+
 
 
 def load_current_chat() -> tuple[str, list[ChatMessage]]:
