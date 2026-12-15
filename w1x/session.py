@@ -100,7 +100,11 @@ class SessionState:
         self.messages.append(msg)
         self.sync_active_data()
 
-    def append_assistant_reply(self, reply: str, stats: StatsRecord | None) -> None:
+    def append_assistant_reply(self, reply: str, stats: StatsRecord | None, *, replace_last: bool = False) -> None:
+        if replace_last and self.messages and self.messages[-1].get("role") == "assistant":
+            self.messages.pop()
+            if self.stats_history:
+                self.stats_history.pop()
         self.pop_cancelled_prompt()
         self.messages.append({"role": "assistant", "content": reply})
         self.last_response = reply

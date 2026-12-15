@@ -278,7 +278,7 @@ def _execute_chat_turn(
                     allow_antigravity=effective_allow_antigravity,
                 )
             return
-        if not added_user_in_this_turn and not save_cancelled:
+        if not added_user_in_this_turn:
             return
         if save_cancelled:
             state.set_cancelled_prompt(
@@ -313,6 +313,8 @@ def _execute_chat_turn(
         _preserve_or_rollback(save_cancelled=True)
         if retrying and had_saved_reply:
             console.print("[yellow]Генерация остановлена. Предыдущие вопрос и ответ сохранены.[/yellow]")
+        elif retrying and not used_cancelled_prompt:
+            console.print("[yellow]Генерация остановлена. Сохранённый вопрос остался в истории.[/yellow]")
         elif retrying:
             console.print("[yellow]Генерация остановлена. Исходный вопрос сохранён — можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]")
         else:
@@ -339,10 +341,7 @@ def _execute_chat_turn(
                 retry_user_prompt,
                 allow_antigravity=effective_allow_antigravity,
             )
-        elif had_saved_reply and state.messages and state.messages[-1]["role"] == "assistant":
-            state.messages.pop()
-
-    state.append_assistant_reply(response, response_stats)
+    state.append_assistant_reply(response, response_stats, replace_last=had_saved_reply)
     _persist_session_chat(state)
 
     if state.stats_enabled and state.last_stats:

@@ -346,8 +346,8 @@ def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
         ],
     )
     w1x_app._execute_chat_turn("", retrying=True, state=state_unanswered)
-    assert state_unanswered.pop_cancelled_prompt() == "отменённый вопрос"
-    assert [m["role"] for m in state_unanswered.messages] == ["system"]
+    assert not state_unanswered.pop_cancelled_prompt()
+    assert [m["role"] for m in state_unanswered.messages] == ["system", "user"]
 
     monkeypatch.setattr(
         w1x_app,
@@ -943,3 +943,39 @@ def test_dispatch_slash_command_config_preserves_session_stats_if_unchanged(monk
 
     assert commands.dispatch_slash_command("/config", "", state) is True
     assert state.stats_enabled is True
+
+
+def test_interrupted_retry_keeps_saved_unanswered_question(monkeypatch):
+    state = w1x_app._SessionState(
+        model="demo", system_prompt="sys",
+        messages=[{"role": "user", "content": "pending", "allow_antigravity": False}],
+    )
+    writes = []
+    monkeypatch.setattr(w1x_app, "_persist_session_chat", lambda s: writes.append(list(s.messages)))
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(w1x_app, "generate_answer", interrupt)
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert state.messages == [{"role": "user", "content": "pending", "allow_antigravity": False}]
+    assert writes == []
+    assert not state.cancelled_prompt
+
+
+def test_retry_then_undo_restores_stats_for_remaining_reply(monkeypatch):
+    state = w1x_app._SessionState(model="demo", system_prompt="sys", messages=[])
+    prior, original, replacement = ({"output_tokens": n} for n in (1, 2, 3))
+    state.append_user_message("first")
+    state.append_assistant_reply("A", prior)
+    state.append_user_message("second")
+    state.append_assistant_reply("B", original)
+    monkeypatch.setattr(w1x_app, "_persist_session_chat", lambda s: None)
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(w1x_app, "generate_answer", lambda *a, **k: ("B revised", replacement, False))
+    w1x_app._execute_chat_turn("", retrying=True, state=state)
+    assert state.last_stats == replacement
+    assert state.undo_turn()
+    assert state.last_response == "A"
+    assert state.last_stats == prior
