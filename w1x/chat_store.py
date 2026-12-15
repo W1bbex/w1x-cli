@@ -89,28 +89,28 @@ _WINDOWS_RESERVED_STEMS = frozenset(
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def _resolve_safe_chat_filename(requested_name: str) -> str:
+def _resolve_safe_chat_filename(requested_name: str) -> str | None:
     """Проверить и нормализовать имя экспортируемого Markdown-файла диалога."""
     if not requested_name:
-        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+        return None
 
     raw_leaf = requested_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if raw_leaf.strip(" .") == "":
-        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+        return None
 
     if _INVALID_FILENAME_CHARS_RE.search(raw_leaf):
         raise ValueError("Имя файла содержит недопустимые символы.")
 
     cleaned = raw_leaf.rstrip(" .")
     if not cleaned:
-        return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+        return None
 
     if not cleaned.lower().endswith(".md"):
         cleaned += ".md"
     else:
         stem = cleaned[:-3].rstrip(" .")
         if not stem:
-            return datetime.now().strftime("chat-%Y-%m-%d-%H%M%S.md")
+            return None
         cleaned = f"{stem}.md"
 
     base_stem = cleaned.split(".", 1)[0].strip()
@@ -129,16 +129,13 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
     config.CHAT_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = _resolve_safe_chat_filename(requested_name)
     base_dir = config.CHAT_DIR.resolve()
-    path = (config.CHAT_DIR / safe_name).resolve()
-    if not path.is_relative_to(base_dir):
-        raise ValueError("Недопустимый путь сохранения диалога.")
-    if not requested_name and path.exists():
-        stem = path.stem
-        for idx in range(2, 1000):
-            candidate = (config.CHAT_DIR / f"{stem}-{idx}.md").resolve()
-            if candidate.is_relative_to(base_dir) and not candidate.exists():
-                path = candidate
-                break
+    stem = datetime.now().strftime("chat-%Y-%m-%d-%H%M%S") if safe_name is None else ""
+
+    def resolve_target(name: str) -> Path:
+        target = (base_dir / name).resolve()
+        if not target.is_relative_to(base_dir):
+            raise ValueError("Invalid chat export path.")
+        return target
 
     lines = ["# Ollama chat", ""]
     for message in messages:
@@ -146,8 +143,19 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
             continue
         title = "Вы" if message["role"] == "user" else "Ассистент"
         lines.extend([f"## {title}", "", message["content"], ""])
-    config.atomic_write_text(path, "\n".join(lines))
-    return path
+    content = "\n".join(lines)
+    with config.file_lock(base_dir / ".chat-export"):
+        if safe_name is not None:
+            path = resolve_target(safe_name)
+            config.atomic_write_text(path, content)
+            return path
+        for idx in range(1, 1000):
+            name = f"{stem}.md" if idx == 1 else f"{stem}-{idx}.md"
+            path = resolve_target(name)
+            if not path.exists():
+                config.atomic_write_text(path, content)
+                return path
+        raise FileExistsError("No available name for automatic chat export.")
 
 
 def save_current_chat(system_prompt: str, messages: Sequence[ChatMessage]) -> bool:
