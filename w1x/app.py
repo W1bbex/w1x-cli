@@ -1,6 +1,7 @@
 """Главный интерфейс приложения W1x и цикл интерактивного диалога."""
 import sys
 import time
+from collections.abc import Sequence
 
 from prompt_toolkit.formatted_text import HTML
 from rich.markup import escape as escape_markup
@@ -153,6 +154,19 @@ def _persist_session_chat(state: SessionState) -> bool:
             "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
         )
     return saved
+
+
+def _save_chat_for_commands(
+    system_prompt: str,
+    messages: Sequence[ChatMessage],
+) -> bool | SaveChatResult:
+    """Адаптер сохранения истории для обработчиков слэш-команд."""
+    if (
+        save_current_chat is _DEFAULT_SAVE_CURRENT_CHAT
+        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
+    ):
+        return save_current_chat_with_result(system_prompt, messages, consume_notice=True)
+    return save_current_chat(system_prompt, list(messages))
 
 
 def _record_direct_reply(
@@ -446,7 +460,13 @@ def _run_interactive_chat(model: str) -> int:
                     )
                     continue
 
-                if dispatch_slash_command(command, argument, state, run_agy_turn_fn=_run_agy_turn):
+                if dispatch_slash_command(
+                    command,
+                    argument,
+                    state,
+                    run_agy_turn_fn=_run_agy_turn,
+                    save_chat_fn=_save_chat_for_commands,
+                ):
                     continue
 
                 if _try_memory_shortcut(prompt, state):
@@ -496,6 +516,9 @@ def main() -> None:
         exit_code = run_cli_oneshot(
             raw_args,
             run_interactive_fn=_run_interactive_chat,
+            first_time_setup_wizard_fn=first_time_setup_wizard,
+            interactive_config_menu_fn=interactive_config_menu,
+            pull_manager=GLOBAL_PULL_MANAGER,
             parsed_args=parsed,
         )
         if exit_code:

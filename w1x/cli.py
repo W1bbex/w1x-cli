@@ -222,6 +222,9 @@ def run_cli_oneshot(
     wait_for_model_ready_fn: Callable[[str], Any] | None = None,
     generate_answer_fn: Callable[..., Any] | None = None,
     run_interactive_fn: Callable[[str], int] | None = None,
+    first_time_setup_wizard_fn: Callable[..., Any] | None = None,
+    interactive_config_menu_fn: Callable[..., Any] | None = None,
+    pull_manager: Any | None = None,
     parsed_args: ParsedCliArgs | None = None,
 ) -> int:
     """Обработать одиночные CLI-аргументы и флаги без входа в интерактивный цикл."""
@@ -236,9 +239,21 @@ def run_cli_oneshot(
     _wait_fn: Callable[[str], Any] = wait_for_model_ready_fn or _app_attr("wait_for_model_ready", wait_for_model_ready)
     _gen_fn: Callable[..., Any] = generate_answer_fn or _app_attr("generate_answer", generate_answer)
     _interactive_fn: Any = run_interactive_fn or _app_attr("_run_interactive_chat", None)
-    _wizard_fn: Any = _app_attr("first_time_setup_wizard", first_time_setup_wizard)
-    _config_menu_fn: Any = _app_attr("interactive_config_menu", interactive_config_menu)
-    _pull_mgr: Any = _app_attr("GLOBAL_PULL_MANAGER", GLOBAL_PULL_MANAGER)
+    _wizard_fn: Any = (
+        first_time_setup_wizard_fn
+        if first_time_setup_wizard_fn is not None
+        else _app_attr("first_time_setup_wizard", first_time_setup_wizard)
+    )
+    _config_menu_fn: Any = (
+        interactive_config_menu_fn
+        if interactive_config_menu_fn is not None
+        else _app_attr("interactive_config_menu", interactive_config_menu)
+    )
+    _pull_mgr: Any = (
+        pull_manager
+        if pull_manager is not None
+        else _app_attr("GLOBAL_PULL_MANAGER", GLOBAL_PULL_MANAGER)
+    )
 
     def _fetch_models() -> tuple[list[str], Exception | None]:
         if installed_models_fn is None and _inst_fn is installed_models and models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:

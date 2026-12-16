@@ -47,24 +47,37 @@ def _app_attr(name: str, fallback: Any) -> Any:
     return fallback
 
 
-def _persist_chat_in_cmd(system_prompt: str, messages: Sequence[ChatMessage]) -> bool:
-    save_fn = (
-        save_current_chat
-        if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
-        else _app_attr("save_current_chat", save_current_chat)
-    )
-    if save_fn is _DEFAULT_SAVE_CURRENT_CHAT and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE:
-        result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
-        saved = result.saved
-        conflict_path = result.conflict_path
-    else:
-        raw_result = save_fn(system_prompt, list(messages))
+def _persist_chat_in_cmd(
+    system_prompt: str,
+    messages: Sequence[ChatMessage],
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
+) -> bool:
+    if save_chat_fn is not None:
+        raw_result = save_chat_fn(system_prompt, list(messages))
         if isinstance(raw_result, SaveChatResult):
             saved = raw_result.saved
             conflict_path = raw_result.conflict_path
         else:
             saved = bool(raw_result)
             conflict_path = consume_conflict_notice()
+    else:
+        save_fn = (
+            save_current_chat
+            if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
+            else _app_attr("save_current_chat", save_current_chat)
+        )
+        if save_fn is _DEFAULT_SAVE_CURRENT_CHAT and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE:
+            result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+            saved = result.saved
+            conflict_path = result.conflict_path
+        else:
+            raw_result = save_fn(system_prompt, list(messages))
+            if isinstance(raw_result, SaveChatResult):
+                saved = raw_result.saved
+                conflict_path = raw_result.conflict_path
+            else:
+                saved = bool(raw_result)
+                conflict_path = consume_conflict_notice()
     if conflict_path is not None:
         console.print(
             "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
@@ -210,6 +223,7 @@ def handle_testpy_cmd(
     last_response: str,
     *,
     can_persist: bool = True,
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
 ) -> str:
     if argument:
         code_to_test = argument
@@ -259,7 +273,7 @@ def handle_testpy_cmd(
         "content": f"Лог тестирования получен (код {exit_code}). Если нужно исправить логику или ошибки ввода — напиши!"
     })
     if can_persist:
-        _persist_chat_in_cmd(system_prompt, messages)
+        _persist_chat_in_cmd(system_prompt, messages, save_chat_fn=save_chat_fn)
     return messages[-1]["content"]
 
 
@@ -298,6 +312,8 @@ def dispatch_slash_command(
     argument: str,
     state: SessionState,
     run_agy_turn_fn: Callable[[str, str, SessionState], None] | None = None,
+    *,
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
 ) -> bool:
     """Обработать встроенную слэш-команду и вернуть True, если ход завершён."""
     def _run_config_and_sync() -> None:
@@ -368,7 +384,7 @@ def dispatch_slash_command(
         state.reset_context()
         saved = True
         if state.chat_loaded_ok:
-            saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+            saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
         if saved:
             console.print("[green]Новый диалог начат.[/green]")
         else:
@@ -419,7 +435,7 @@ def dispatch_slash_command(
             state.sync_active_data()
             saved = True
             if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
             if saved:
                 console.print("[green]Системная инструкция обновлена.[/green]")
             else:
@@ -449,6 +465,7 @@ def dispatch_slash_command(
             state.system_prompt,
             state.last_response,
             can_persist=state.chat_loaded_ok,
+            save_chat_fn=save_chat_fn,
         )
         return True
 
@@ -464,7 +481,7 @@ def dispatch_slash_command(
         if state.undo_turn():
             saved = True
             if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages)
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
             if saved:
                 console.print("[green]Последний ход удалён.[/green]")
             else:

@@ -162,8 +162,11 @@ def print_status(
     stats_enabled: bool,
     messages: Sequence[ChatMessage],
     totals: SessionTotals | None = None,
+    *,
+    console: Any | None = None,
 ) -> None:
     """Вывести панель текущего состояния сессии и модели."""
+    target_console = console if console is not None else _get_console()
     think_text = "выключен" if not think_mode else str(think_mode)
     turns = sum(message["role"] == "user" for message in messages)
     lines = [
@@ -186,7 +189,7 @@ def print_status(
             f"Токенов за сессию: [bold]{tot_tok:,}[/bold] ([dim]вход: {prompt_tok:,}, выход: {out_tok:,}[/dim]) "
             f"в [bold]{reqs}[/bold] ответах"
         )
-    _get_console().print(
+    target_console.print(
         Panel(
             "\n".join(lines),
             title="Состояние",
@@ -195,9 +198,10 @@ def print_status(
     )
 
 
-def print_header(model: str) -> None:
+def print_header(model: str, *, console: Any | None = None) -> None:
     """Вывести стартовый баннер с активной моделью."""
-    _get_console().print(
+    target_console = console if console is not None else _get_console()
+    target_console.print(
         Panel(
             f"[bold green]{escape_markup(model)}[/bold green]\n"
             f"[dim]W1x CLI  •  v{APP_VERSION}[/dim]\n"
@@ -209,9 +213,10 @@ def print_header(model: str) -> None:
     )
 
 
-def print_help() -> None:
+def print_help(*, console: Any | None = None) -> None:
     """Вывести справку по горячим клавишам и слэш-командам."""
-    _get_console().print(
+    target_console = console if console is not None else _get_console()
+    target_console.print(
         """
 [bold]Ввод[/bold]
 Enter               отправить сообщение

@@ -979,3 +979,56 @@ def test_retry_then_undo_restores_stats_for_remaining_reply(monkeypatch):
     assert state.undo_turn()
     assert state.last_response == "A"
     assert state.last_stats == prior
+
+
+def test_dispatch_slash_command_uses_explicit_save_chat_fn(tmp_path, monkeypatch):
+    from w1x import chat_store, commands, session
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, no_color=True)
+    monkeypatch.setattr(commands, "console", test_console)
+    monkeypatch.setattr(commands, "run_interactive_python_test", lambda _code: (0, "ok"))
+    monkeypatch.setattr(
+        w1x_app,
+        "save_current_chat",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("w1x.app.save_current_chat should not be called")),
+    )
+
+    calls: list[tuple[str, list]] = []
+    fork_path = tmp_path / "chat-session-explicit.json"
+    outcomes = iter([
+        chat_store.SaveChatResult(saved=True, active_path=fork_path, conflict_path=fork_path),
+        False,
+        chat_store.SaveChatResult(saved=True, active_path=tmp_path / "current-chat.json"),
+        False,
+    ])
+
+    def explicit_save(sp, msgs):
+        calls.append((sp, list(msgs)))
+        return next(outcomes)
+
+    state = session.SessionState(
+        model="demo",
+        system_prompt="sys",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+        ],
+    )
+
+    assert commands.dispatch_slash_command("/system", "sys2", state, save_chat_fn=explicit_save) is True
+    assert fork_path.name in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert commands.dispatch_slash_command("/undo", "", state, save_chat_fn=explicit_save) is True
+    assert "только в памяти сессии" in buf.getvalue()
+
+    assert commands.dispatch_slash_command("/testpy", "print(1)", state, save_chat_fn=explicit_save) is True
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert commands.dispatch_slash_command("/new", "", state, save_chat_fn=explicit_save) is True
+    assert "только в памяти текущей сессии" in buf.getvalue()
+    assert len(calls) == 4

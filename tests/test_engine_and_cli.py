@@ -1144,3 +1144,36 @@ def test_w1x_main_version_does_not_initialize_ollama_client(monkeypatch):
     monkeypatch.setitem(sys.modules, "ollama", fake_ollama)
     monkeypatch.setattr(sys, "argv", ["w1x", "--version"])
     w1x.main()
+
+
+def test_run_cli_oneshot_prefers_explicit_dependencies_over_app_module(monkeypatch):
+    monkeypatch.setattr(
+        app,
+        "interactive_config_menu",
+        lambda: (_ for _ in ()).throw(AssertionError("should not read app.interactive_config_menu")),
+    )
+    monkeypatch.setattr(
+        app,
+        "GLOBAL_PULL_MANAGER",
+        SimpleNamespace(
+            run_cli_pull=lambda _models: (_ for _ in ()).throw(
+                AssertionError("should not read app.GLOBAL_PULL_MANAGER")
+            )
+        ),
+    )
+
+    config_calls: list[str] = []
+    rc_cfg = cli.run_cli_oneshot(
+        ["--config"],
+        interactive_config_menu_fn=lambda: config_calls.append("opened"),
+    )
+    assert rc_cfg == 0
+    assert config_calls == ["opened"]
+
+    pull_calls: list[list[str]] = []
+    fake_pull_mgr = SimpleNamespace(
+        run_cli_pull=lambda models_list: pull_calls.append(list(models_list)) or True
+    )
+    rc_pull = cli.run_cli_oneshot(["pull", "demo:4b"], pull_manager=fake_pull_mgr)
+    assert rc_pull == 0
+    assert pull_calls == [["demo:4b"]]
