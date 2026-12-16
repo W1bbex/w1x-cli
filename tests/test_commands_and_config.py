@@ -1032,3 +1032,96 @@ def test_dispatch_slash_command_uses_explicit_save_chat_fn(tmp_path, monkeypatch
     assert commands.dispatch_slash_command("/new", "", state, save_chat_fn=explicit_save) is True
     assert "только в памяти текущей сессии" in buf.getvalue()
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize("mode", ["new", "retry_cancelled", "retry_replace", "retry_unanswered"])
+@pytest.mark.parametrize("outcome", ["success", "interrupt", "error", "empty"])
+def test_execute_chat_turn_transition_matrix(monkeypatch, mode, outcome):
+    from w1x import session
+
+    persisted_snapshots: list[list[dict]] = []
+    monkeypatch.setattr(
+        w1x_app,
+        "_persist_session_chat",
+        lambda st: persisted_snapshots.append([dict(m) for m in st.messages]) or True,
+    )
+    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
+
+    prior_stats = {"output_tokens": 11}
+    old_stats = {"output_tokens": 22}
+    new_stats = {"output_tokens": 33}
+
+    state = session.SessionState(model="demo", system_prompt="sys", messages=[{"role": "system", "content": "sys"}])
+    state.append_user_message("base-q", allow_antigravity=True)
+    state.append_assistant_reply("base-a", prior_stats)
+
+    retrying = mode != "new"
+    prompt = ""
+    allow_agy = False
+    if mode == "new":
+        prompt = "fresh-q"
+        allow_agy = True
+    elif mode == "retry_cancelled":
+        state.set_cancelled_prompt("draft-q", allow_antigravity=False)
+    elif mode == "retry_replace":
+        state.append_user_message("replace-q", allow_antigravity=False)
+        state.append_assistant_reply("old-a", old_stats)
+    elif mode == "retry_unanswered":
+        state.append_user_message("pending-q", allow_antigravity=True)
+
+    def fake_generate(_model, _msgs, _think, *, allow_antigravity=False):
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        if outcome == "error":
+            raise RuntimeError("boom")
+        if outcome == "empty":
+            return "   ", None, False
+        return "fresh-a", new_stats, False
+
+    monkeypatch.setattr(w1x_app, "generate_answer", fake_generate)
+
+    w1x_app._execute_chat_turn(prompt, retrying=retrying, state=state, allow_antigravity=allow_agy)
+
+    contents = [(m["role"], m["content"]) for m in state.messages]
+    if outcome == "success":
+        assert len(persisted_snapshots) == 1
+        assert not state.cancelled_prompt
+        assert state.last_stats == new_stats
+        if mode == "new":
+            assert contents[-2:] == [("user", "fresh-q"), ("assistant", "fresh-a")]
+            assert state.allow_antigravity_for_last_turn is True
+        elif mode == "retry_cancelled":
+            assert contents[-2:] == [("user", "draft-q"), ("assistant", "fresh-a")]
+            assert state.allow_antigravity_for_last_turn is False
+        elif mode == "retry_replace":
+            assert contents[-2:] == [("user", "replace-q"), ("assistant", "fresh-a")]
+            assert state.allow_antigravity_for_last_turn is False
+        elif mode == "retry_unanswered":
+            assert contents[-2:] == [("user", "pending-q"), ("assistant", "fresh-a")]
+            assert state.allow_antigravity_for_last_turn is True
+
+        assert state.undo_turn() is True
+        assert state.last_response == "base-a"
+        assert state.last_stats == prior_stats
+    else:
+        if mode == "new":
+            assert len(persisted_snapshots) == 1
+            assert contents == [("system", "sys"), ("user", "base-q"), ("assistant", "base-a")]
+            assert state.cancelled_prompt == ("fresh-q" if outcome == "interrupt" else "")
+            if outcome == "interrupt":
+                assert state.allow_antigravity_for_last_turn is True
+        elif mode == "retry_cancelled":
+            assert persisted_snapshots == []
+            assert contents == [("system", "sys"), ("user", "base-q"), ("assistant", "base-a")]
+            assert state.cancelled_prompt == "draft-q"
+            assert state.allow_antigravity_for_last_turn is False
+        elif mode == "retry_replace":
+            assert persisted_snapshots == []
+            assert contents[-2:] == [("user", "replace-q"), ("assistant", "old-a")]
+            assert state.last_stats == old_stats
+            assert not state.cancelled_prompt
+        elif mode == "retry_unanswered":
+            assert persisted_snapshots == []
+            assert contents[-1] == ("user", "pending-q")
+            assert state.allow_antigravity_for_last_turn is True
+            assert not state.cancelled_prompt

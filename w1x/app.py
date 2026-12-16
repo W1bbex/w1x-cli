@@ -2,6 +2,8 @@
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 from prompt_toolkit.formatted_text import HTML
 from rich.markup import escape as escape_markup
@@ -74,7 +76,7 @@ from .tools.antigravity import (
     run_agy_for_user,
     should_auto_escalate,
 )
-from .types import ChatMessage
+from .types import ChatMessage, StatsRecord
 
 __all__ = [
     "GLOBAL_PULL_MANAGER",
@@ -261,6 +263,144 @@ def _try_memory_shortcut(prompt: str, state: SessionState) -> bool:
     return False
 
 
+TurnMode = Literal["new", "retry_cancelled", "retry_replace", "retry_unanswered"]
+
+
+@dataclass(frozen=True)
+class _TurnPlan:
+    mode: TurnMode
+    user_prompt: str
+    allow_antigravity: bool
+    request_messages: list[ChatMessage]
+
+
+@dataclass(frozen=True)
+class _TurnEffect:
+    persist: bool
+    notices: tuple[str, ...] = ()
+
+
+def _plan_chat_turn(
+    prompt: str,
+    *,
+    retrying: bool,
+    state: SessionState,
+    allow_antigravity: bool = False,
+) -> _TurnPlan | None:
+    """Построить план следующего хода диалога без побочных эффектов ввода-вывода."""
+    messages = state.messages
+    if retrying:
+        saved_cancelled, cancelled_allow_agy = state.pop_cancelled_turn()
+        if saved_cancelled:
+            cancelled_msg: ChatMessage = {
+                "role": "user",
+                "content": saved_cancelled,
+                "allow_antigravity": bool(cancelled_allow_agy),
+            }
+            return _TurnPlan(
+                mode="retry_cancelled",
+                user_prompt=saved_cancelled,
+                allow_antigravity=cancelled_allow_agy,
+                request_messages=[*messages, cancelled_msg],
+            )
+        if len(messages) >= 2 and messages[-1]["role"] == "assistant" and messages[-2]["role"] == "user":
+            request_messages = list(messages[:-1])
+            return _TurnPlan(
+                mode="retry_replace",
+                user_prompt=request_messages[-1]["content"],
+                allow_antigravity=request_messages[-1].get("allow_antigravity") is True,
+                request_messages=request_messages,
+            )
+        if messages and messages[-1]["role"] == "user":
+            request_messages = list(messages)
+            return _TurnPlan(
+                mode="retry_unanswered",
+                user_prompt=request_messages[-1]["content"],
+                allow_antigravity=request_messages[-1].get("allow_antigravity") is True,
+                request_messages=request_messages,
+            )
+        return None
+
+    state.append_user_message(prompt, allow_antigravity=allow_antigravity)
+    return _TurnPlan(
+        mode="new",
+        user_prompt=prompt,
+        allow_antigravity=allow_antigravity,
+        request_messages=messages,
+    )
+
+
+def _apply_turn_failure(
+    plan: _TurnPlan,
+    state: SessionState,
+    *,
+    reason: Literal["interrupt", "error", "failed_stats", "empty"],
+    error_text: str = "",
+) -> _TurnEffect:
+    """Применить откат/сохранение черновика при неуспешном ходе и вернуть план уведомлений."""
+    if plan.mode == "retry_cancelled":
+        state.set_cancelled_prompt(
+            plan.user_prompt,
+            allow_antigravity=plan.allow_antigravity,
+        )
+        persist = False
+    elif plan.mode == "new":
+        if reason == "interrupt":
+            state.set_cancelled_prompt(
+                plan.user_prompt,
+                allow_antigravity=plan.allow_antigravity,
+            )
+        state.rollback_last_turn()
+        persist = True
+    else:
+        persist = False
+
+    notices: list[str] = []
+    if reason == "interrupt":
+        if plan.mode == "retry_replace":
+            notices.append("[yellow]Генерация остановлена. Предыдущие вопрос и ответ сохранены.[/yellow]")
+        elif plan.mode == "retry_unanswered":
+            notices.append("[yellow]Генерация остановлена. Сохранённый вопрос остался в истории.[/yellow]")
+        elif plan.mode == "retry_cancelled":
+            notices.append(
+                "[yellow]Генерация остановлена. Исходный вопрос сохранён — "
+                "можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]"
+            )
+        else:
+            notices.append("[yellow]Генерация остановлена. Запрос удалён из памяти модели (будто не писали).[/yellow]")
+            notices.append("[dim]💡 Нажми [cyan]Ctrl+S[/cyan], чтобы вернуть отменённый запрос в строку ввода.[/dim]")
+        return _TurnEffect(persist=persist, notices=tuple(notices))
+
+    if reason == "error":
+        notices.append(f"\n[bold red]Ошибка Ollama:[/bold red] {error_text}")
+    elif reason == "empty":
+        notices.append("[yellow]Модель не вернула текст.[/yellow]")
+
+    if plan.mode == "retry_replace":
+        notices.append("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
+    return _TurnEffect(persist=persist, notices=tuple(notices))
+
+
+def _apply_turn_success(
+    plan: _TurnPlan,
+    state: SessionState,
+    response: str,
+    response_stats: StatsRecord | None,
+) -> _TurnEffect:
+    """Зафиксировать успешный ответ модели в состоянии сессии."""
+    if plan.mode == "retry_cancelled":
+        state.append_user_message(
+            plan.user_prompt,
+            allow_antigravity=plan.allow_antigravity,
+        )
+    state.append_assistant_reply(
+        response,
+        response_stats,
+        replace_last=(plan.mode == "retry_replace"),
+    )
+    return _TurnEffect(persist=True)
+
+
 def _execute_chat_turn(
     prompt: str,
     retrying: bool,
@@ -269,117 +409,59 @@ def _execute_chat_turn(
     allow_antigravity: bool = False,
 ) -> None:
     """Выполнить ход диалога с Ollama и сохранить результат."""
-    messages = state.messages
-    had_saved_reply = False
-    used_cancelled_prompt = False
-    added_user_in_this_turn = False
-    request_messages: list[ChatMessage]
-    if retrying:
-        saved_cancelled, cancelled_allow_agy = state.pop_cancelled_turn()
-        if saved_cancelled:
-            effective_allow_antigravity = cancelled_allow_agy
-            cancelled_msg: ChatMessage = {"role": "user", "content": saved_cancelled}
-            if cancelled_allow_agy:
-                cancelled_msg["allow_antigravity"] = True
-            else:
-                cancelled_msg["allow_antigravity"] = False
-            request_messages = [*messages, cancelled_msg]
-            retry_user_prompt = saved_cancelled
-            used_cancelled_prompt = True
-        elif len(messages) >= 2 and messages[-1]["role"] == "assistant" and messages[-2]["role"] == "user":
-            request_messages = list(messages[:-1])
-            retry_user_prompt = request_messages[-1]["content"]
-            effective_allow_antigravity = request_messages[-1].get("allow_antigravity") is True
-            had_saved_reply = True
-        elif messages and messages[-1]["role"] == "user":
-            request_messages = list(messages)
-            retry_user_prompt = request_messages[-1]["content"]
-            effective_allow_antigravity = request_messages[-1].get("allow_antigravity") is True
-        else:
-            console.print("[dim]Нет вопроса для повторного ответа.[/dim]")
-            return
-    else:
-        effective_allow_antigravity = allow_antigravity
-        retry_user_prompt = prompt
-        state.append_user_message(prompt, allow_antigravity=allow_antigravity)
-        added_user_in_this_turn = True
-        request_messages = messages
+    plan = _plan_chat_turn(
+        prompt,
+        retrying=retrying,
+        state=state,
+        allow_antigravity=allow_antigravity,
+    )
+    if plan is None:
+        console.print("[dim]Нет вопроса для повторного ответа.[/dim]")
+        return
 
-    def _preserve_or_rollback(*, save_cancelled: bool) -> None:
-        if retrying and had_saved_reply:
-            return
-        if retrying and used_cancelled_prompt:
-            if save_cancelled:
-                state.set_cancelled_prompt(
-                    retry_user_prompt,
-                    allow_antigravity=effective_allow_antigravity,
-                )
-            return
-        if not added_user_in_this_turn:
-            return
-        if save_cancelled:
-            state.set_cancelled_prompt(
-                retry_user_prompt,
-                allow_antigravity=effective_allow_antigravity,
-            )
-        state.rollback_last_turn()
-        _persist_session_chat(state)
+    def _finish_failure(
+        reason: Literal["interrupt", "error", "failed_stats", "empty"],
+        error_text: str = "",
+    ) -> None:
+        effect = _apply_turn_failure(plan, state, reason=reason, error_text=error_text)
+        if effect.persist:
+            _persist_session_chat(state)
+        for notice in effect.notices:
+            console.print(notice)
 
     try:
         wait_for_model_ready(state.model)
         response, response_stats, interrupted = generate_answer(
             state.model,
-            request_messages,
+            plan.request_messages,
             state.think_mode,
-            allow_antigravity=effective_allow_antigravity,
+            allow_antigravity=plan.allow_antigravity,
         )
     except KeyboardInterrupt:
         interrupted = True
         response, response_stats = "", None
     except Exception as error:
-        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
-        console.print(
-            f"\n[bold red]Ошибка Ollama:[/bold red] "
-            f"{type(error).__name__}: {escape_markup(str(error))}"
+        _finish_failure(
+            "error",
+            f"{type(error).__name__}: {escape_markup(str(error))}",
         )
-        if retrying and had_saved_reply:
-            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
         return
 
     if interrupted:
-        _preserve_or_rollback(save_cancelled=True)
-        if retrying and had_saved_reply:
-            console.print("[yellow]Генерация остановлена. Предыдущие вопрос и ответ сохранены.[/yellow]")
-        elif retrying and not used_cancelled_prompt:
-            console.print("[yellow]Генерация остановлена. Сохранённый вопрос остался в истории.[/yellow]")
-        elif retrying:
-            console.print("[yellow]Генерация остановлена. Исходный вопрос сохранён — можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]")
-        else:
-            console.print("[yellow]Генерация остановлена. Запрос удалён из памяти модели (будто не писали).[/yellow]")
-            console.print("[dim]💡 Нажми [cyan]Ctrl+S[/cyan], чтобы вернуть отменённый запрос в строку ввода.[/dim]")
+        _finish_failure("interrupt")
         return
 
     if isinstance(response_stats, dict) and response_stats.get("failed"):
-        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
-        if retrying and had_saved_reply:
-            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
+        _finish_failure("failed_stats")
         return
 
     if not str(response or "").strip():
-        _preserve_or_rollback(save_cancelled=retrying and used_cancelled_prompt)
-        console.print("[yellow]Модель не вернула текст.[/yellow]")
-        if retrying and had_saved_reply:
-            console.print("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
+        _finish_failure("empty")
         return
 
-    if retrying:
-        if used_cancelled_prompt:
-            state.append_user_message(
-                retry_user_prompt,
-                allow_antigravity=effective_allow_antigravity,
-            )
-    state.append_assistant_reply(response, response_stats, replace_last=had_saved_reply)
-    _persist_session_chat(state)
+    effect = _apply_turn_success(plan, state, response, response_stats)
+    if effect.persist:
+        _persist_session_chat(state)
 
     if state.stats_enabled and state.last_stats:
         print_stats(state.last_stats)
