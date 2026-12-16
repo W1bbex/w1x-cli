@@ -197,3 +197,12 @@ def test_explicit_offset_is_not_reinterpreted_as_local_iana_timezone(monkeypatch
     monkeypatch.setenv("TZ", "America/New_York")
     result = json.loads(calculate_datetime(base_datetime="2026-03-08T01:30:00-05:00", hours=2))
     assert result["result"] == "2026-03-08T03:30:00-05:00"
+
+
+def test_math_tool_marks_approximations_and_preserves_exact_rationals():
+    assert calculate_expression("1/2**400").startswith("≈ ")
+    assert calculate_expression("(2**0.5)**2 - 2").startswith("≈ ")
+    assert calculate_expression("2**0.5").startswith("≈ 1.41421356")
+    assert calculate_expression("1/3").startswith("1/3 (≈ 0.333333")
+    assert calculate_expression("1/2**10") == "0.0009765625"
+    assert calculate_expression("4**0.5") == "2"
