@@ -1177,3 +1177,51 @@ def test_run_cli_oneshot_prefers_explicit_dependencies_over_app_module(monkeypat
     rc_pull = cli.run_cli_oneshot(["pull", "demo:4b"], pull_manager=fake_pull_mgr)
     assert rc_pull == 0
     assert pull_calls == [["demo:4b"]]
+
+
+def test_context_budget_matches_estimator_and_preserves_active_request_and_tool_pairs(monkeypatch):
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 512)
+    tools = [engine.calculate_expression]
+    budget = prompt_prep.ContextBudget.for_context(tools)
+    expected_in, expected_resp = prompt_prep.compute_context_budget(512, tools)
+    assert budget.num_ctx == 512
+    assert budget.tools_tokens == prompt_prep.estimate_tools_tokens(tools)
+    assert budget.input_budget == expected_in
+    assert budget.response_reserve == expected_resp
+
+    small_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+    assert budget.fits(small_msgs) is True
+    assert budget.excess(small_msgs) == 0
+
+    overflow_msgs = [
+        {"role": "system", "content": "S " * 40},
+        {"role": "user", "content": "Старый вопрос"},
+        {"role": "assistant", "content": "Старый ответ"},
+        {"role": "user", "content": "Активный запрос"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "search_web", "arguments": {"query": "q " * 140}}}],
+        },
+        {"role": "tool", "tool_name": "search_web", "content": "старый вывод " * 40},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "calculate_expression", "arguments": {"expression": "2+2"}}}],
+        },
+        {"role": "tool", "tool_name": "calculate_expression", "content": "свежий 4"},
+    ]
+    assert budget.fits(overflow_msgs) is False
+    assert budget.excess(overflow_msgs) > 0
+
+    fitted, _ = prompt_prep.fit_messages_to_budget(overflow_msgs, tools=tools, num_ctx=512)
+    assert any(
+        m.get("role") == "user" and m.get("content") == "Активный запрос"
+        for m in fitted
+    )
+    for idx, msg in enumerate(fitted):
+        if msg.get("role") == "tool":
+            assert idx > 0
+            assert fitted[idx - 1].get("role") == "assistant" and fitted[idx - 1].get("tool_calls")
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            assert idx + 1 < len(fitted) and fitted[idx + 1].get("role") == "tool"

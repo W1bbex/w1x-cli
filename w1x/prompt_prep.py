@@ -41,6 +41,51 @@ class ShortcutReply:
     tool_label: str | None = None
 
 
+@dataclass(frozen=True)
+class ContextBudget:
+    """Единый измеритель бюджета токенов ввода, схем инструментов и ответа."""
+
+    num_ctx: int
+    tools_tokens: int
+    input_budget: int
+    response_reserve: int
+
+    @classmethod
+    def for_context(
+        cls,
+        tools: Sequence[Any] | None = None,
+        *,
+        num_ctx: int | None = None,
+    ) -> "ContextBudget":
+        resolved_ctx = config.get_context_tokens() if num_ctx is None else num_ctx
+        tools_tokens = estimate_tools_tokens(tools)
+        input_budget, response_reserve = compute_context_budget(resolved_ctx, tools)
+        return cls(
+            num_ctx=resolved_ctx,
+            tools_tokens=tools_tokens,
+            input_budget=input_budget,
+            response_reserve=response_reserve,
+        )
+
+    def messages_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        return sum(estimate_message_tokens(m) for m in messages)
+
+    def fits(self, messages: Sequence[Mapping[str, Any]]) -> bool:
+        return self.messages_tokens(messages) <= self.input_budget
+
+    def excess(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        return max(0, self.messages_tokens(messages) - self.input_budget)
+
+    def max_system_tokens(
+        self,
+        *,
+        min_conv_floor: int = 64,
+        min_sys_floor: int = 32,
+    ) -> int:
+        min_conv_reserve = max(min_conv_floor, self.input_budget // 3)
+        return max(min_sys_floor, self.input_budget - min_conv_reserve)
+
+
 def estimate_tokens(text: str) -> int:
     """Оценить число токенов с учётом повышенной плотности кириллицы и символов."""
     if not text:
@@ -281,13 +326,12 @@ def _trim_conversation_with_notices(
         and item["content"].strip()
     ]
 
-    num_ctx = config.get_context_tokens()
     active_tools = TOOL_FUNCTIONS if tools is None else tools
-    input_budget, _ = compute_context_budget(num_ctx, active_tools)
+    budget = ContextBudget.for_context(active_tools)
+    input_budget = budget.input_budget
     sys_tokens = estimate_message_tokens({"role": "system", "content": system_payload})
-    min_conv_reserve = max(64, input_budget // 3)
-    if sys_tokens + min_conv_reserve > input_budget:
-        max_sys = max(32, input_budget - min_conv_reserve)
+    max_sys = budget.max_system_tokens(min_conv_floor=64, min_sys_floor=32)
+    if sys_tokens + max(64, input_budget // 3) > input_budget:
         system_payload, _ = truncate_text_to_token_budget(system_payload, max_sys)
         sys_tokens = estimate_message_tokens({"role": "system", "content": system_payload})
     conv_token_budget = max(64, input_budget - sys_tokens)
@@ -371,19 +415,20 @@ def fit_messages_to_budget(
     working_messages: Sequence[Mapping[str, Any]],
     *,
     tools: Sequence[Any] | None = None,
+    num_ctx: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Пересчитать и сжать историю и выводы инструментов под доступный бюджет контекста."""
     msgs: list[dict[str, Any]] = [dict(m) for m in working_messages]
     if not msgs:
         return msgs, []
 
-    num_ctx = config.get_context_tokens()
-    input_budget, _ = compute_context_budget(num_ctx, tools)
+    budget = ContextBudget.for_context(tools, num_ctx=num_ctx)
+    input_budget = budget.input_budget
 
     def _total_tokens() -> int:
-        return sum(estimate_message_tokens(m) for m in msgs)
+        return budget.messages_tokens(msgs)
 
-    if _total_tokens() <= input_budget:
+    if budget.fits(msgs):
         return msgs, []
 
     notices: list[str] = []
@@ -460,8 +505,7 @@ def fit_messages_to_budget(
 
     # 4. Сначала сжимаем system, active_user и текстовые сообщения до удаления tool-шагов.
     if msgs[0].get("role") == "system":
-        min_conv_reserve = max(256, input_budget // 3)
-        max_sys_tokens = max(128, input_budget - min_conv_reserve)
+        max_sys_tokens = budget.max_system_tokens(min_conv_floor=256, min_sys_floor=128)
         sys_tok = estimate_message_tokens(msgs[0])
         if sys_tok > max_sys_tokens:
             sys_content = str(msgs[0].get("content") or "")
@@ -667,11 +711,9 @@ def _build_runtime_system_prompt(
         ) if p]
         return "\n\n".join(parts)
 
-    num_ctx = config.get_context_tokens()
     active_tools = TOOL_FUNCTIONS if tools is None else tools
-    available_input, _ = compute_context_budget(num_ctx, active_tools)
-    min_conversation_reserve = max(128, available_input // 3)
-    max_system_tokens = max(64, available_input - min_conversation_reserve)
+    budget = ContextBudget.for_context(active_tools)
+    max_system_tokens = budget.max_system_tokens(min_conv_floor=128, min_sys_floor=64)
 
     cur_tool_inst = effective_tool_instructions
     cur_fmt_inst = FORMAT_INSTRUCTIONS

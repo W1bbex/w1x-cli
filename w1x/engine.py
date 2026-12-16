@@ -8,6 +8,7 @@ from typing import Any
 
 from ollama import chat
 
+from . import config as config_mod
 from .config import (
     MAX_TOOL_ROUNDS,
     get_context_tokens,
@@ -15,7 +16,7 @@ from .config import (
 )
 from .prompt_prep import (
     TRUNCATION_MARKER,
-    compute_context_budget,
+    ContextBudget,
     fit_messages_to_budget,
     fit_tools_to_context,
     prepare_turn_or_shortcut,
@@ -41,6 +42,13 @@ from .tools.registry import (
 from .types import ChatMessage, StatsRecord
 
 _DEFAULT_EXECUTE_TOOL_CALL = execute_tool_call
+_DEFAULT_GET_CONTEXT_TOKENS = get_context_tokens
+
+
+def _resolve_context_tokens() -> int:
+    if get_context_tokens is not _DEFAULT_GET_CONTEXT_TOKENS:
+        return get_context_tokens()
+    return config_mod.get_context_tokens()
 
 _ALLOW_ANTIGRAVITY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "w1x_allow_antigravity", default=False
@@ -91,7 +99,7 @@ def _stream_model_turn(
     last_chunk = None
     interrupted = False
     stream = None
-    num_ctx = get_context_tokens()
+    num_ctx = _resolve_context_tokens()
     active_chat_tools: list[Callable[..., Any]] | None = None
     if not force_final_answer:
         candidate_tools = _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get())
@@ -103,7 +111,8 @@ def _stream_model_turn(
         if fitted_tools:
             active_chat_tools = fitted_tools
 
-    _, effective_num_predict = compute_context_budget(num_ctx, active_chat_tools)
+    budget = ContextBudget.for_context(active_chat_tools, num_ctx=num_ctx)
+    effective_num_predict = budget.response_reserve
     chat_arguments: dict[str, Any] = {
         "model": model,
         "messages": working_messages,
@@ -372,7 +381,7 @@ def generate_answer(
     last_user_text = raw_last_user_text
     initial_tools, tools_dropped = fit_tools_to_context(
         _available_tools_for_turn(allow_antigravity),
-        get_context_tokens(),
+        _resolve_context_tokens(),
     )
     try:
         shortcut_reply, working_messages = prepare_turn_or_shortcut(
@@ -435,6 +444,7 @@ def generate_answer(
     agy_token = _ALLOW_ANTIGRAVITY_CTX.set(allow_antigravity)
     try:
         for _attempt in range(max_loop_attempts):
+            step_num_ctx = _resolve_context_tokens()
             active_tools: list[Callable[..., Any]] | None = None
             if not (force_final_answer and not followup_tool_functions):
                 candidate_active = (
@@ -443,13 +453,20 @@ def generate_answer(
                     else _available_tools_for_turn(allow_antigravity)
                 )
                 fitted_active, _ = fit_tools_to_context(
-                    candidate_active, get_context_tokens()
+                    candidate_active, step_num_ctx
                 )
                 active_tools = fitted_active or None
-            working_messages, step_notices = fit_messages_to_budget(
-                working_messages,
-                tools=active_tools,
-            )
+            try:
+                working_messages, step_notices = fit_messages_to_budget(
+                    working_messages,
+                    tools=active_tools,
+                    num_ctx=step_num_ctx,
+                )
+            except TypeError:
+                working_messages, step_notices = fit_messages_to_budget(
+                    working_messages,
+                    tools=active_tools,
+                )
             for notice in step_notices:
                 if notice not in emitted_notices:
                     emitted_notices.add(notice)
