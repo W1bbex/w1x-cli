@@ -10,10 +10,12 @@ from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
+    SaveChatResult,
     consume_conflict_notice,
     get_active_chat_path,
     save_chat,
     save_current_chat,
+    save_current_chat_with_result,
 )
 from .clipboard import copy_to_clipboard
 from .config import is_stats_enabled, load_user_config
@@ -35,6 +37,7 @@ from .tools.workspace import set_file_workspace
 from .types import ChatMessage
 
 _DEFAULT_SAVE_CURRENT_CHAT = save_current_chat
+_DEFAULT_CONSUME_CONFLICT_NOTICE = consume_conflict_notice
 
 
 def _app_attr(name: str, fallback: Any) -> Any:
@@ -50,8 +53,18 @@ def _persist_chat_in_cmd(system_prompt: str, messages: Sequence[ChatMessage]) ->
         if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
         else _app_attr("save_current_chat", save_current_chat)
     )
-    saved = bool(save_fn(system_prompt, list(messages)))
-    conflict_path = consume_conflict_notice()
+    if save_fn is _DEFAULT_SAVE_CURRENT_CHAT and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE:
+        result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+        saved = result.saved
+        conflict_path = result.conflict_path
+    else:
+        raw_result = save_fn(system_prompt, list(messages))
+        if isinstance(raw_result, SaveChatResult):
+            saved = raw_result.saved
+            conflict_path = raw_result.conflict_path
+        else:
+            saved = bool(raw_result)
+            conflict_path = consume_conflict_notice()
     if conflict_path is not None:
         console.print(
             "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "

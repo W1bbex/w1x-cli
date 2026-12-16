@@ -57,3 +57,44 @@ def test_concurrent_automatic_exports_preserve_both(tmp_path, monkeypatch, name)
     assert paths[0] != paths[1]
     assert "alpha" in paths[0].read_text(encoding="utf-8")
     assert "beta" in paths[1].read_text(encoding="utf-8")
+
+
+def test_two_chat_session_stores_stay_isolated_in_same_process(tmp_path):
+    path_a = tmp_path / "chat-a.json"
+    path_b = tmp_path / "chat-b.json"
+    store_a = chat_store.ChatSessionStore(path_a)
+    store_b = chat_store.ChatSessionStore(path_b)
+
+    _, msgs_a, ok_a = store_a.load_with_status()
+    _, msgs_b, ok_b = store_b.load_with_status()
+    assert ok_a is True and ok_b is True
+
+    res_a1 = store_a.save_with_result("sys-a", [*msgs_a, {"role": "user", "content": "msg-a-1"}])
+    res_b1 = store_b.save_with_result("sys-b", [*msgs_b, {"role": "user", "content": "msg-b-1"}])
+    assert res_a1.saved is True and res_a1.active_path == path_a and res_a1.conflict_path is None
+    assert res_b1.saved is True and res_b1.active_path == path_b and res_b1.conflict_path is None
+
+    # External writer modifies chat-a.json; store_a forks while store_b stays unaffected.
+    path_a.write_text(
+        json.dumps({"version": 1, "revision": "external-rev", "messages": []}),
+        encoding="utf-8",
+    )
+
+    res_a2 = store_a.save_with_result(
+        "sys-a",
+        [*msgs_a, {"role": "user", "content": "msg-a-2"}],
+        consume_notice=True,
+    )
+    assert res_a2.saved is True
+    assert res_a2.conflict_path is not None
+    assert res_a2.active_path == res_a2.conflict_path
+    assert res_a2.active_path != path_a
+    assert store_a.get_active_chat_path() == res_a2.active_path
+    assert store_a.consume_conflict_notice() is None
+
+    res_b2 = store_b.save_with_result("sys-b", [*msgs_b, {"role": "user", "content": "msg-b-2"}])
+    assert res_b2.saved is True
+    assert res_b2.conflict_path is None
+    assert res_b2.active_path == path_b
+    assert store_b.get_active_chat_path() == path_b
+    assert store_b.consume_conflict_notice() is None

@@ -9,9 +9,11 @@ from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
+    SaveChatResult,
     consume_conflict_notice,
     load_current_chat_with_status,
     save_current_chat,
+    save_current_chat_with_result,
 )
 from .cli import parse_cli_args, run_cli_oneshot
 from .clipboard import copy_to_clipboard
@@ -114,12 +116,33 @@ def shutdown() -> None:
         console.print("[dim]Сессия завершена.[/dim]")
 
 
+_DEFAULT_SAVE_CURRENT_CHAT = save_current_chat
+_DEFAULT_CONSUME_CONFLICT_NOTICE = consume_conflict_notice
+
+
 def _persist_session_chat(state: SessionState) -> bool:
     """Сохранить текущий диалог на диск только если загрузка сессии прошла без ошибок."""
     if not state.chat_loaded_ok:
         return False
-    saved = save_current_chat(state.system_prompt, state.messages)
-    conflict_path = consume_conflict_notice()
+    if (
+        save_current_chat is _DEFAULT_SAVE_CURRENT_CHAT
+        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
+    ):
+        result = save_current_chat_with_result(
+            state.system_prompt,
+            state.messages,
+            consume_notice=True,
+        )
+        saved = result.saved
+        conflict_path = result.conflict_path
+    else:
+        raw_result = save_current_chat(state.system_prompt, state.messages)
+        if isinstance(raw_result, SaveChatResult):
+            saved = raw_result.saved
+            conflict_path = raw_result.conflict_path
+        else:
+            saved = bool(raw_result)
+            conflict_path = consume_conflict_notice()
     if conflict_path is not None:
         console.print(
             "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
