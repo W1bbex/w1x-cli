@@ -190,15 +190,65 @@ def test_wait_for_download_queue_uses_locked_snapshots(monkeypatch):
 
 
 
-def test_worker_exits_and_clears_reference_on_empty_queue():
-    """Verify worker terminates safely when queue is empty."""
+def test_worker_lifecycle_via_public_queue_effects(monkeypatch):
+    """Verify worker idles cleanly, restarts for later tasks, and keeps completed status."""
+    server_models: list[str] = []
+    started_a = threading.Event()
+    release_a = threading.Event()
+    started_b = threading.Event()
+    release_b = threading.Event()
+
+    monkeypatch.setattr(
+        models,
+        "get_installed_models_with_status",
+        lambda show_error=True: (list(server_models), None),
+    )
+
+    def fake_pull(model_name: str, stream: bool = True):
+        if model_name == "demo-a:4b":
+            started_a.set()
+            assert release_a.wait(timeout=2.0)
+            server_models.append("demo-a:4b")
+        elif model_name == "demo-b:4b":
+            started_b.set()
+            assert release_b.wait(timeout=2.0)
+            server_models.append("demo-b:4b")
+        yield {"status": "success"}
+
+    monkeypatch.setattr(pull_manager, "pull", fake_pull)
+
     mgr = AsyncPullManager()
-    t = threading.Thread(target=mgr._worker_loop, daemon=True)
-    mgr._worker_thread = t
-    t.start()
-    t.join(timeout=1.0)
-    assert not t.is_alive()
-    assert mgr._worker_thread is None
+    assert mgr.enqueue("demo-a:4b") == "enqueued"
+    assert started_a.wait(timeout=2.0)
+    assert mgr.active_and_pending_count() == (1, 0)
+    release_a.set()
+
+    deadline = time.monotonic() + 2.0
+    while mgr.active_and_pending_count() != (0, 0) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert mgr.active_and_pending_count() == (0, 0)
+
+    snap_a = mgr.get_task_snapshot("demo-a:4b")
+    assert snap_a is not None and snap_a["status"] == "completed"
+    assert "demo-a:4b" in mgr.get_installed()
+
+    mgr.refresh_installed(force=True)
+    snap_a_refreshed = mgr.get_task_snapshot("demo-a:4b")
+    assert snap_a_refreshed is not None and snap_a_refreshed["status"] == "completed"
+
+    assert mgr.enqueue("demo-b:4b") == "enqueued"
+    assert started_b.wait(timeout=2.0)
+    release_b.set()
+
+    deadline = time.monotonic() + 2.0
+    while mgr.active_and_pending_count() != (0, 0) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert mgr.active_and_pending_count() == (0, 0)
+
+    snap_a_final = mgr.get_task_snapshot("demo-a:4b")
+    snap_b_final = mgr.get_task_snapshot("demo-b:4b")
+    assert snap_a_final is not None and snap_a_final["status"] == "completed"
+    assert snap_b_final is not None and snap_b_final["status"] == "completed"
 
 
 def test_reset_all_models_delegates_without_forwarding_display_option(monkeypatch):
