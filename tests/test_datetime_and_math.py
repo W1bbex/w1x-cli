@@ -303,3 +303,50 @@ def test_invalid_calendar_dates_return_error_instead_of_fallback(text):
 )
 def test_datetime_unit_declensions_and_abbreviations(text, expected):
     assert parse_datetime_request(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("(-8)**(1/3)", "-2"),
+        ("(-8)**(2/3)", "4"),
+        ("(-32)**0.2", "-2"),
+        ("(-32)**0.4", "4"),
+        ("(-1/8)**(1/3)", "-0.5"),
+        ("0**(1/3)", "0"),
+    ],
+)
+def test_exact_rational_powers_with_negative_and_zero_base(expr, expected):
+    assert calculate_expression(expr) == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "prefix"),
+    [
+        ("(-2)**(1/3)", "≈ -1.25992104"),
+        ("(-2)**(2/3)", "≈ 1.58740105"),
+        ("(-2)**(-1/3)", "≈ -0.79370052"),
+        ("(-2)**(-2/3)", "≈ 0.62996052"),
+        ("2**(1/3)", "≈ 1.25992104"),
+    ],
+)
+def test_irrational_odd_roots_with_negative_and_positive_base(expr, prefix):
+    assert calculate_expression(expr).startswith(prefix)
+
+
+@pytest.mark.parametrize(
+    ("expr", "err_prefix"),
+    [
+        ("(-2)**(1/2)", "Ошибка вычисления: ValueError:"),
+        ("(-4)**0.5", "Ошибка вычисления: ValueError:"),
+        ("(-2)**(3/4)", "Ошибка вычисления: ValueError:"),
+        ("(-2)**(2**0.5)", "Ошибка вычисления: ValueError:"),
+        ("0**(-1/3)", "Ошибка вычисления: ZeroDivisionError:"),
+    ],
+)
+def test_invalid_rational_or_real_power_domains(expr, err_prefix):
+    assert calculate_expression(expr).startswith(err_prefix)
+
+
+def test_parse_math_request_accepts_negative_odd_root():
+    assert w1x_math.parse_math_request("(-2)**(1/3)") == "(-2)**(1/3)"

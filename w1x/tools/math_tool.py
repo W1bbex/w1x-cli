@@ -90,6 +90,154 @@ def _to_decimal(value: Fraction | Decimal) -> Decimal:
     return Decimal(value.numerator) / Decimal(value.denominator)
 
 
+def _check_decimal_magnitude(val: Decimal, *, factor: int = 1) -> None:
+    if val.is_finite() and val != 0 and abs(val.adjusted()) > _MAX_DECIMAL_EXPONENT * factor:
+        raise ValueError("Слишком большой порядок результата")
+
+
+def _eval_power(
+    left: Fraction | Decimal,
+    left_exact: bool,
+    right: Fraction | Decimal,
+    right_exact: bool,
+) -> tuple[Fraction | Decimal, bool]:
+    """Вычислить степень с единым контрактом области определения и точности в R."""
+    is_integer_exp = (isinstance(right, Fraction) and right.denominator == 1) or (
+        isinstance(right, Decimal)
+        and right_exact
+        and right.is_finite()
+        and right == right.to_integral_value()
+    )
+    ctx = decimal.getcontext()
+
+    if is_integer_exp:
+        exp_int = int(right.numerator) if isinstance(right, Fraction) else int(right)
+        if abs(exp_int) > _MAX_DECIMAL_EXPONENT:
+            raise ValueError("Слишком большая степень")
+        if isinstance(left, Fraction):
+            if left != 0 and (abs(left.numerator) > 1 or left.denominator > 1) and abs(exp_int) > 10:
+                est_log = max(len(str(abs(left.numerator))), len(str(left.denominator))) * abs(exp_int)
+                if est_log > _MAX_FRACTION_DIGITS:
+                    raise ValueError("Слишком большой порядок результата")
+            res_frac: Fraction = left ** exp_int
+            _check_fraction_magnitude(res_frac)
+            return res_frac, left_exact and right_exact
+        ctx.flags[decimal.Inexact] = False
+        ctx.flags[decimal.Rounded] = False
+        result_dec = left ** exp_int
+        _check_decimal_magnitude(result_dec)
+        res_exact = (
+            left_exact
+            and right_exact
+            and not ctx.flags[decimal.Inexact]
+            and not ctx.flags[decimal.Rounded]
+        )
+        return result_dec, res_exact
+
+    if isinstance(right, Fraction):
+        if abs(right) > _MAX_DECIMAL_EXPONENT:
+            raise ValueError("Слишком большая степень")
+        if left == 0:
+            if right < 0:
+                raise ZeroDivisionError("Деление на ноль при возведении нуля в отрицательную степень")
+            return Fraction(0), left_exact and right_exact
+
+        result_sign = 1
+        if left < 0:
+            if right.denominator % 2 == 0:
+                raise ValueError("Корень чётной степени из отрицательного числа не определён в вещественных числах")
+            if right.numerator % 2 != 0:
+                result_sign = -1
+
+        if isinstance(left, Fraction) and right.denominator <= 100:
+            exp_den = int(right.denominator)
+            num_root = _exact_int_root(abs(left.numerator), exp_den)
+            den_root = _exact_int_root(left.denominator, exp_den)
+            if num_root is not None and den_root is not None:
+                exp_num = int(right.numerator)
+                if abs(exp_num) > _MAX_DECIMAL_EXPONENT:
+                    raise ValueError("Слишком большая степень")
+                if (num_root > 1 or den_root > 1) and abs(exp_num) > 10:
+                    est_log = max(len(str(num_root)), len(str(den_root))) * abs(exp_num)
+                    if est_log > _MAX_FRACTION_DIGITS:
+                        raise ValueError("Слишком большой порядок результата")
+                abs_res = Fraction(num_root, den_root) ** exp_num
+                _check_fraction_magnitude(abs_res)
+                return (-abs_res if result_sign < 0 else abs_res), left_exact and right_exact
+
+        ctx.flags[decimal.Inexact] = False
+        ctx.flags[decimal.Rounded] = False
+        mag_dec = abs(_to_decimal(left)) ** _to_decimal(right)
+        result_dec = -mag_dec if result_sign < 0 else mag_dec
+        _check_decimal_magnitude(result_dec)
+        res_exact = (
+            left_exact
+            and right_exact
+            and not ctx.flags[decimal.Inexact]
+            and not ctx.flags[decimal.Rounded]
+        )
+        return result_dec, res_exact
+
+    # Приближённая/нецелая Decimal-степень
+    if left < 0:
+        raise ValueError("Отрицательное основание нельзя возводить в нецелую или приближённую степень в вещественных числах")
+    if abs(right) > _MAX_DECIMAL_EXPONENT:
+        raise ValueError("Слишком большая степень")
+    ctx.flags[decimal.Inexact] = False
+    ctx.flags[decimal.Rounded] = False
+    result_dec = _to_decimal(left) ** right
+    _check_decimal_magnitude(result_dec)
+    res_exact = (
+        left_exact
+        and right_exact
+        and not ctx.flags[decimal.Inexact]
+        and not ctx.flags[decimal.Rounded]
+    )
+    return result_dec, res_exact
+
+
+def _eval_decimal_binop(
+    op: ast.operator,
+    left: Fraction | Decimal,
+    left_exact: bool,
+    right: Fraction | Decimal,
+    right_exact: bool,
+) -> tuple[Decimal, bool]:
+    ctx = decimal.getcontext()
+    ctx.flags[decimal.Inexact] = False
+    ctx.flags[decimal.Rounded] = False
+    l_dec = _to_decimal(left)
+    r_dec = _to_decimal(right)
+    if isinstance(op, ast.Add):
+        res_dec = l_dec + r_dec
+    elif isinstance(op, ast.Sub):
+        res_dec = l_dec - r_dec
+    elif isinstance(op, ast.Mult):
+        res_dec = l_dec * r_dec
+    elif isinstance(op, ast.Div):
+        res_dec = l_dec / r_dec
+    elif isinstance(op, ast.FloorDiv):
+        q = l_dec // r_dec
+        if (l_dec % r_dec) != 0 and ((l_dec < 0) != (r_dec < 0)):
+            q -= 1
+        res_dec = q
+    elif isinstance(op, ast.Mod):
+        rem = l_dec % r_dec
+        if rem != 0 and ((l_dec < 0) != (r_dec < 0)):
+            rem += r_dec
+        res_dec = rem
+    else:
+        raise ValueError("Неподдерживаемая операция")
+    _check_decimal_magnitude(res_dec, factor=2)
+    res_exact = (
+        left_exact
+        and right_exact
+        and not ctx.flags[decimal.Inexact]
+        and not ctx.flags[decimal.Rounded]
+    )
+    return res_dec, res_exact
+
+
 def _evaluate_math_node(node: ast.AST, source: str = "") -> tuple[Fraction | Decimal, bool]:
     if isinstance(node, ast.Expression):
         return _evaluate_math_node(node.body, source)
@@ -110,88 +258,9 @@ def _evaluate_math_node(node: ast.AST, source: str = "") -> tuple[Fraction | Dec
         left, left_exact = _evaluate_math_node(node.left, source)
         right, right_exact = _evaluate_math_node(node.right, source)
         if isinstance(node.op, ast.Pow):
-            ctx = decimal.getcontext()
-            if isinstance(left, Fraction) and isinstance(right, Fraction):
-                if right.denominator == 1:
-                    exp_int = int(right.numerator)
-                    if abs(exp_int) > _MAX_DECIMAL_EXPONENT:
-                        raise ValueError("Слишком большая степень")
-                    if left != 0 and abs(left) > 1 and abs(exp_int) > 10:
-                        est_log = len(str(abs(left.numerator))) * abs(exp_int)
-                        if est_log > _MAX_FRACTION_DIGITS:
-                            raise ValueError("Слишком большой порядок результата")
-                    res_frac: Fraction = left ** exp_int
-                    _check_fraction_magnitude(res_frac)
-                    return res_frac, left_exact and right_exact
-                if right.denominator <= 100:
-                    exp_den = int(right.denominator)
-                    if left >= 0 or exp_den % 2 == 1:
-                        sign = -1 if left < 0 else 1
-                        num_root = _exact_int_root(abs(left.numerator), exp_den)
-                        den_root = _exact_int_root(left.denominator, exp_den)
-                        if num_root is not None and den_root is not None:
-                            exp_num = int(right.numerator)
-                            if abs(exp_num) > _MAX_DECIMAL_EXPONENT:
-                                raise ValueError("Слишком большая степень")
-                            root_frac = Fraction(sign * num_root, den_root)
-                            res_frac = root_frac ** exp_num
-                            _check_fraction_magnitude(res_frac)
-                            return res_frac, left_exact and right_exact
-
-            right_dec_check = _to_decimal(right)
-            if abs(right_dec_check) > _MAX_DECIMAL_EXPONENT:
-                raise ValueError("Слишком большая степень")
-            ctx.flags[decimal.Inexact] = False
-            ctx.flags[decimal.Rounded] = False
-            left_dec = _to_decimal(left)
-            right_dec = _to_decimal(right)
-            result_dec = left_dec ** right_dec
-            if result_dec.is_finite() and result_dec != 0 and abs(result_dec.adjusted()) > _MAX_DECIMAL_EXPONENT:
-                raise ValueError("Слишком большой порядок результата")
-            res_exact = (
-                left_exact
-                and right_exact
-                and not ctx.flags[decimal.Inexact]
-                and not ctx.flags[decimal.Rounded]
-            )
-            return result_dec, res_exact
-
+            return _eval_power(left, left_exact, right, right_exact)
         if isinstance(left, Decimal) or isinstance(right, Decimal):
-            ctx = decimal.getcontext()
-            ctx.flags[decimal.Inexact] = False
-            ctx.flags[decimal.Rounded] = False
-            l_dec = _to_decimal(left)
-            r_dec = _to_decimal(right)
-            if isinstance(node.op, ast.Add):
-                res_dec = l_dec + r_dec
-            elif isinstance(node.op, ast.Sub):
-                res_dec = l_dec - r_dec
-            elif isinstance(node.op, ast.Mult):
-                res_dec = l_dec * r_dec
-            elif isinstance(node.op, ast.Div):
-                res_dec = l_dec / r_dec
-            elif isinstance(node.op, ast.FloorDiv):
-                q = l_dec // r_dec
-                if (l_dec % r_dec) != 0 and ((l_dec < 0) != (r_dec < 0)):
-                    q -= 1
-                res_dec = q
-            elif isinstance(node.op, ast.Mod):
-                rem = l_dec % r_dec
-                if rem != 0 and ((l_dec < 0) != (r_dec < 0)):
-                    rem += r_dec
-                res_dec = rem
-            else:
-                raise ValueError("Неподдерживаемая операция")
-            if res_dec.is_finite() and res_dec != 0 and abs(res_dec.adjusted()) > _MAX_DECIMAL_EXPONENT * 2:
-                raise ValueError("Слишком большой порядок результата")
-            res_exact = (
-                left_exact
-                and right_exact
-                and not ctx.flags[decimal.Inexact]
-                and not ctx.flags[decimal.Rounded]
-            )
-            return res_dec, res_exact
-
+            return _eval_decimal_binop(node.op, left, left_exact, right, right_exact)
         result_frac = _BINARY_OPERATORS[type(node.op)](left, right)
         _check_fraction_magnitude(result_frac)
         return result_frac, left_exact and right_exact
