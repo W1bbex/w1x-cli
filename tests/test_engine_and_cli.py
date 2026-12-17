@@ -1225,3 +1225,42 @@ def test_context_budget_matches_estimator_and_preserves_active_request_and_tool_
             assert fitted[idx - 1].get("role") == "assistant" and fitted[idx - 1].get("tool_calls")
         if msg.get("role") == "assistant" and msg.get("tool_calls"):
             assert idx + 1 < len(fitted) and fitted[idx + 1].get("role") == "tool"
+
+
+def test_tool_schema_tokens_avoids_private_ollama_utils_and_engine_logs_calibration(monkeypatch, caplog):
+    import logging
+    import sys
+
+    prompt_prep._TOOL_SCHEMA_TOKENS_CACHE.clear()
+    monkeypatch.setitem(sys.modules, "ollama._utils", None)
+    assert prompt_prep.estimate_tools_tokens(engine.TOOL_FUNCTIONS) > 0
+
+    monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
+    monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
+    monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
+    monkeypatch.setattr(
+        engine,
+        "chat",
+        lambda **_kw: iter([
+            SimpleNamespace(
+                message=SimpleNamespace(thinking="", content="Готово", tool_calls=[]),
+                done=True,
+                prompt_eval_count=123,
+                eval_count=10,
+                eval_duration=1_000_000,
+                total_duration=2_000_000,
+                load_duration=0,
+                prompt_eval_duration=500_000,
+            )
+        ]),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="w1x"):
+        ans, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "привет"}], False)
+    assert ans == "Готово"
+    assert any(
+        "Token estimate calibration:" in rec.message and "actual=123" in rec.message
+        for rec in caplog.records
+    )

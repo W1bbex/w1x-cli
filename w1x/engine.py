@@ -518,7 +518,19 @@ def generate_answer(
                         pass
                 continue
 
-            aggregate_stats = merge_stats(aggregate_stats, collect_stats(last_chunk))
+            step_stats = collect_stats(last_chunk)
+            if step_stats and step_stats.get("prompt_tokens", 0) > 0:
+                step_budget = ContextBudget.for_context(active_tools, num_ctx=step_num_ctx)
+                est_prompt = step_budget.messages_tokens(working_messages) + step_budget.tools_tokens
+                actual_prompt = int(step_stats["prompt_tokens"])
+                config_mod.logger.debug(
+                    "Token estimate calibration: est=%d actual=%d ratio=%.2f ctx=%d",
+                    est_prompt,
+                    actual_prompt,
+                    est_prompt / actual_prompt,
+                    step_num_ctx,
+                )
+            aggregate_stats = merge_stats(aggregate_stats, step_stats)
             if interrupted:
                 return answer, finalize_stats(aggregate_stats, request_started_ns), True
 

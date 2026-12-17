@@ -121,6 +121,42 @@ def estimate_message_tokens(message: Mapping[str, Any]) -> int:
     return tokens
 
 
+def _build_tool_schema_for_estimate(tool_fn: Any) -> dict[str, Any]:
+    """Собрать JSON-схему инструмента стандартной библиотекой для оценки бюджета."""
+    doc = inspect.getdoc(tool_fn) or ""
+    properties: dict[str, dict[str, str]] = {}
+    required: list[str] = []
+    if callable(tool_fn):
+        try:
+            sig = inspect.signature(tool_fn)
+            for param_name, param in sig.parameters.items():
+                ann = param.annotation
+                type_name = "string"
+                if ann is bool:
+                    type_name = "boolean"
+                elif ann is int:
+                    type_name = "integer"
+                elif ann is float:
+                    type_name = "number"
+                properties[param_name] = {"type": type_name, "description": ""}
+                if param.default is inspect.Parameter.empty:
+                    required.append(param_name)
+        except Exception:
+            pass
+    return {
+        "type": "function",
+        "function": {
+            "name": getattr(tool_fn, "__name__", str(tool_fn)),
+            "description": doc,
+            "parameters": {
+                "type": "object",
+                "required": required,
+                "properties": properties,
+            },
+        },
+    }
+
+
 def _tool_schema_tokens(tool_fn: Any) -> int:
     doc = getattr(tool_fn, "__doc__", None)
     fn_id = getattr(tool_fn, "__qualname__", None) or getattr(tool_fn, "__name__", None) or repr(tool_fn)
@@ -130,23 +166,7 @@ def _tool_schema_tokens(tool_fn: Any) -> int:
     if cached is not None:
         return cached
 
-    schema_obj: Any
-    try:
-        from ollama._utils import convert_function_to_tool
-
-        schema_obj = convert_function_to_tool(tool_fn).model_dump()
-    except Exception:
-        sig_str = ""
-        if callable(tool_fn):
-            try:
-                sig_str = str(inspect.signature(tool_fn))
-            except Exception:
-                sig_str = ""
-        schema_obj = {
-            "name": getattr(tool_fn, "__name__", str(tool_fn)),
-            "description": doc or "",
-            "parameters": sig_str,
-        }
+    schema_obj = _build_tool_schema_for_estimate(tool_fn)
     tokens = estimate_tokens(json.dumps(schema_obj, ensure_ascii=False, default=str))
     if len(_TOOL_SCHEMA_TOKENS_CACHE) >= _TOOL_SCHEMA_CACHE_MAX:
         _TOOL_SCHEMA_TOKENS_CACHE.clear()
