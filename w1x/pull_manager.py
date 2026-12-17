@@ -1,5 +1,6 @@
 """Единый менеджер загрузки и очереди моделей Ollama."""
 import copy
+import inspect
 import threading
 import time
 from typing import Any
@@ -18,12 +19,40 @@ from rich.progress import (
 from .terminal import console
 from .types import PullTaskSnapshot
 
+_CANCELLED_ERROR_MSG = "Загрузка отменена пользователем"
+_CANCELLED_STATUS_MSG = "Отменено"
+
 
 def pull(*args: Any, **kwargs: Any) -> Any:
     """Ленивый вызов ollama.pull без сетевой инициализации при импорте модуля."""
     from ollama import pull as _ollama_pull
 
     return _ollama_pull(*args, **kwargs)
+
+
+def _call_with_show_error_false(fn: Any) -> Any:
+    """Вызвать fn(show_error=False), если сигнатура поддерживает show_error."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        supports = "show_error" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        )
+    except (ValueError, TypeError):
+        supports = False
+    return fn(show_error=False) if supports else fn()
+
+
+def _close_stream_quietly(stream: Any) -> None:
+    if stream is None:
+        return
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 class DownloadTask:
@@ -76,6 +105,20 @@ def _normalize_tag(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 
 
+def _dedupe_model_names(model_names: list[str]) -> list[str]:
+    ordered_names: list[str] = []
+    seen_tags: set[str] = set()
+    for raw in model_names:
+        clean = raw.strip()
+        if not clean:
+            continue
+        norm = _normalize_tag(clean)
+        if norm not in seen_tags:
+            seen_tags.add(norm)
+            ordered_names.append(clean)
+    return ordered_names
+
+
 class AsyncPullManager:
     """Единый потокобезопасный менеджер фоновой и CLI-загрузки моделей."""
 
@@ -92,23 +135,34 @@ class AsyncPullManager:
         self._aborted: bool = False
         self._active_stream: Any = None
 
+    def _is_run_cancelled_locked(
+        self, task: DownloadTask, stop_event: threading.Event | None
+    ) -> bool:
+        return bool(
+            self._aborted
+            or task.cancelled
+            or (stop_event is not None and stop_event.is_set())
+        )
+
+    @staticmethod
+    def _mark_task_cancelled_locked(task: DownloadTask) -> None:
+        task.cancelled = True
+        task.status = "error"
+        task.error_msg = _CANCELLED_ERROR_MSG
+        task.status_msg = _CANCELLED_STATUS_MSG
+
     def _fetch_installed_set(self) -> set[str] | None:
         from . import models
 
-        if hasattr(models, "get_installed_models_with_status"):
-            try:
-                names, err = models.get_installed_models_with_status(show_error=False)
-                if err is not None:
-                    return None
-                return set(names)
-            except TypeError:
-                pass
+        get_with_status = getattr(models, "get_installed_models_with_status", None)
+        if callable(get_with_status):
+            names, err = _call_with_show_error_false(get_with_status)
+            if err is not None:
+                return None
+            return set(names)
         with getattr(models, "_LIST_LOCK", threading.Lock()):
             models.LAST_LIST_ERROR = None
-        try:
-            names = models.installed_models(show_error=False)
-        except TypeError:
-            names = models.installed_models()
+        names = _call_with_show_error_false(models.installed_models)
         with getattr(models, "_LIST_LOCK", threading.Lock()):
             list_err = getattr(models, "LAST_LIST_ERROR", None)
         if list_err is not None:
@@ -298,47 +352,7 @@ class AsyncPullManager:
                 if task.status == "downloading"
             ]
 
-    def run_cli_pull(self, model_names: list[str]) -> bool:
-        """Скачать список моделей последовательно в одной общей очереди с прогресс-баром."""
-        ordered_names: list[str] = []
-        seen_tags: set[str] = set()
-        for raw in model_names:
-            clean = raw.strip()
-            if not clean:
-                continue
-            norm = _normalize_tag(clean)
-            if norm not in seen_tags:
-                seen_tags.add(norm)
-                ordered_names.append(clean)
-
-        if not ordered_names:
-            console.print("[yellow]Очередь загрузки пуста.[/yellow]")
-            return False
-
-        _, list_failed = self.refresh_installed_with_status(force=True)
-        if list_failed:
-            from . import models as models_mod
-
-            err = getattr(models_mod, "LAST_LIST_ERROR", None)
-            details = f": {escape_markup(str(err))}" if err else "."
-            console.print(f"[red]Не удалось подключиться к Ollama для проверки моделей{details}[/red]")
-            return False
-        console.print(f"\n[cyan]Очередь загрузки:[/cyan] {len(ordered_names)} моделей")
-        tracked: list[str] = []
-        already_ok = 0
-
-        for name in ordered_names:
-            res = self.enqueue(name)
-            if res in ("already_installed", "already_completed"):
-                console.print(f"  [green]✓ {escape_markup(name)} уже установлена.[/green]")
-                already_ok += 1
-            elif res in ("enqueued", "already_in_progress"):
-                console.print(f"  ▶ {escape_markup(name)} — в очереди")
-                tracked.append(name)
-
-        if not tracked:
-            return True
-
+    def _track_cli_progress(self, tracked: list[str]) -> bool:
         try:
             with Progress(
                 SpinnerColumn(),
@@ -394,8 +408,11 @@ class AsyncPullManager:
             self.abort()
             console.print("\n[yellow]Ожидание загрузки прервано пользователем.[/yellow]")
             return False
+        return True
 
-        self.refresh_installed()
+    def _report_cli_pull_summary(
+        self, ordered_names: list[str], tracked: list[str], already_ok: int
+    ) -> bool:
         failed: list[str] = []
         missing: list[str] = []
         for name in tracked:
@@ -408,12 +425,51 @@ class AsyncPullManager:
         succeeded = already_ok + (len(tracked) - len(failed) - len(missing))
         for name in failed:
             snap = self.get_task_snapshot(name)
-            err = snap["error_msg"] if snap and snap["error_msg"] else f"неожиданный статус: {snap['status'] if snap else 'unknown'}"
+            err = (
+                snap["error_msg"]
+                if snap and snap["error_msg"]
+                else f"неожиданный статус: {snap['status'] if snap else 'unknown'}"
+            )
             console.print(f"[red]✗ Ошибка загрузки {escape_markup(name)}: {escape_markup(err)}[/red]")
         for name in missing:
             console.print(f"[red]✗ Задача загрузки {escape_markup(name)} потеряна или не найдена.[/red]")
         console.print(f"[bold green]Готово: {succeeded}/{len(ordered_names)} моделей доступно[/bold green]\n")
         return not failed and not missing
+
+    def run_cli_pull(self, model_names: list[str]) -> bool:
+        """Скачать список моделей последовательно в одной общей очереди с прогресс-баром."""
+        ordered_names = _dedupe_model_names(model_names)
+        if not ordered_names:
+            console.print("[yellow]Очередь загрузки пуста.[/yellow]")
+            return False
+
+        _, list_failed = self.refresh_installed_with_status(force=True)
+        if list_failed:
+            from . import models as models_mod
+
+            err = getattr(models_mod, "LAST_LIST_ERROR", None)
+            details = f": {escape_markup(str(err))}" if err else "."
+            console.print(f"[red]Не удалось подключиться к Ollama для проверки моделей{details}[/red]")
+            return False
+
+        console.print(f"\n[cyan]Очередь загрузки:[/cyan] {len(ordered_names)} моделей")
+        tracked: list[str] = []
+        already_ok = 0
+        for name in ordered_names:
+            res = self.enqueue(name)
+            if res in ("already_installed", "already_completed"):
+                console.print(f"  [green]✓ {escape_markup(name)} уже установлена.[/green]")
+                already_ok += 1
+            elif res in ("enqueued", "already_in_progress"):
+                console.print(f"  ▶ {escape_markup(name)} — в очереди")
+                tracked.append(name)
+
+        if not tracked:
+            return True
+        if not self._track_cli_progress(tracked):
+            return False
+        self.refresh_installed()
+        return self._report_cli_pull_summary(ordered_names, tracked, already_ok)
 
     def abort(self) -> None:
         """Остановить очередь загрузок, отсоединить зависший поток и пометить задачи отменёнными."""
@@ -427,171 +483,161 @@ class AsyncPullManager:
             active_stream = self._active_stream
             for active_task in self.tasks.values():
                 if active_task.status == "downloading":
-                    active_task.cancelled = True
-                    active_task.status = "error"
-                    active_task.error_msg = "Загрузка отменена пользователем"
-                    active_task.status_msg = "Отменено"
+                    self._mark_task_cancelled_locked(active_task)
             for model_name in self.queue:
                 queued_task = self.tasks.get(model_name)
                 if queued_task and queued_task.status == "queued":
-                    queued_task.cancelled = True
-                    queued_task.status = "error"
-                    queued_task.error_msg = "Загрузка отменена пользователем"
-                    queued_task.status_msg = "Отменено"
+                    self._mark_task_cancelled_locked(queued_task)
             self.queue.clear()
-        if active_stream is not None:
-            close = getattr(active_stream, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+        _close_stream_quietly(active_stream)
 
-    def _worker_loop(self, stop_event: threading.Event | None = None) -> None:
+    def _claim_next_task(
+        self, stop_event: threading.Event | None
+    ) -> tuple[str, DownloadTask] | None:
         while True:
             with self._lock:
-                if stop_event is not None and stop_event.is_set():
+                if (stop_event is not None and stop_event.is_set()) or not self.queue:
                     if self._worker_stop_event is stop_event:
                         self._worker_thread = None
-                    break
-                if not self.queue:
-                    if self._worker_stop_event is stop_event:
-                        self._worker_thread = None
-                    break
+                    return None
                 current_model = self.queue.pop(0)
                 task = self.tasks.get(current_model)
-                if not task or task.cancelled or self._aborted or (stop_event is not None and stop_event.is_set()):
+                if not task or self._is_run_cancelled_locked(task, stop_event):
                     if task and (task.cancelled or self._aborted):
-                        task.cancelled = True
-                        task.status = "error"
-                        task.error_msg = "Загрузка отменена пользователем"
-                        task.status_msg = "Отменено"
+                        self._mark_task_cancelled_locked(task)
                     continue
                 task.status = "downloading"
                 task.status_msg = "Подключение..."
+                return current_model, task
 
-            last_calc_time = time.monotonic()
-            last_bytes = 0
-            stream: Any = None
-            saw_success_status = False
-            incomplete_progress = False
+    def _consume_pull_stream(
+        self,
+        task: DownloadTask,
+        stream: Any,
+        stop_event: threading.Event | None,
+    ) -> tuple[bool, bool]:
+        last_calc_time = time.monotonic()
+        last_bytes = 0
+        saw_success_status = False
+        incomplete_progress = False
+        for chunk in stream:
+            with self._lock:
+                if self._is_run_cancelled_locked(task, stop_event):
+                    self._mark_task_cancelled_locked(task)
+                    break
+            status, completed, total = _extract_pull_chunk(chunk)
+            if status.strip().casefold() == "success":
+                saw_success_status = True
+                incomplete_progress = False
+            elif total > 0:
+                incomplete_progress = completed < total
 
-            try:
-                stream = pull(current_model, stream=True)
+            now = time.monotonic()
+            if completed < last_bytes:
+                last_bytes = completed
+                last_calc_time = now
+            dt = now - last_calc_time
+            if dt >= 0.4:
+                speed_bps = max(0.0, (completed - last_bytes) / dt) if dt > 0 else 0.0
+                speed_mb = speed_bps / (1024 * 1024)
                 with self._lock:
-                    if (
-                        self._aborted
-                        or task.cancelled
-                        or (stop_event is not None and stop_event.is_set())
-                    ):
-                        task.cancelled = True
-                        task.status = "error"
-                        task.error_msg = "Загрузка отменена пользователем"
-                        task.status_msg = "Отменено"
-                        continue
-                    self._active_stream = stream
-                for chunk in stream:
-                    with self._lock:
-                        if (
-                            self._aborted
-                            or task.cancelled
-                            or (stop_event is not None and stop_event.is_set())
-                        ):
-                            task.cancelled = True
-                            task.status = "error"
-                            task.error_msg = "Загрузка отменена пользователем"
-                            task.status_msg = "Отменено"
-                            break
-                    status, completed, total = _extract_pull_chunk(chunk)
-                    if status.strip().casefold() == "success":
-                        saw_success_status = True
-                        incomplete_progress = False
-                    elif total > 0:
-                        incomplete_progress = completed < total
+                    task.speed = f"{speed_mb:.1f} MB/s"
+                last_calc_time = now
+                last_bytes = completed
 
-                    now = time.monotonic()
-                    if completed < last_bytes:
-                        last_bytes = completed
-                        last_calc_time = now
-                    dt = now - last_calc_time
-                    if dt >= 0.4:
-                        speed_bps = max(0.0, (completed - last_bytes) / dt) if dt > 0 else 0.0
-                        speed_mb = speed_bps / (1024 * 1024)
-                        with self._lock:
-                            task.speed = f"{speed_mb:.1f} MB/s"
-                        last_calc_time = now
-                        last_bytes = completed
+            with self._lock:
+                if task.cancelled or self._aborted:
+                    break
+                if total > 0:
+                    task.completed_bytes = completed
+                    task.total_bytes = total
+                    task.percentage = min(100.0, (completed / total) * 100.0)
+                if status:
+                    task.status_msg = status
+        return saw_success_status, incomplete_progress
 
-                    with self._lock:
-                        if task.cancelled or self._aborted:
-                            break
-                        if total > 0:
-                            task.completed_bytes = completed
-                            task.total_bytes = total
-                            task.percentage = min(100.0, (completed / total) * 100.0)
-                        if status:
-                            task.status_msg = status
+    def _finalize_task_outcome(
+        self,
+        current_model: str,
+        task: DownloadTask,
+        *,
+        saw_success_status: bool,
+        incomplete_progress: bool,
+        stop_event: threading.Event | None,
+    ) -> None:
+        server_confirmed = False
+        if not self._aborted and not task.cancelled and not saw_success_status:
+            fetched_after = self._fetch_installed_set()
+            if fetched_after is not None:
+                norm_target = _normalize_tag(current_model)
+                server_confirmed = any(
+                    _normalize_tag(m) == norm_target for m in fetched_after
+                )
 
-                server_confirmed = False
-                if not self._aborted and not task.cancelled and not saw_success_status:
-                    fetched_after = self._fetch_installed_set()
-                    if fetched_after is not None:
-                        norm_target = _normalize_tag(current_model)
-                        server_confirmed = any(
-                            _normalize_tag(m) == norm_target for m in fetched_after
-                        )
+        with self._lock:
+            is_cancelled_run = self._is_run_cancelled_locked(task, stop_event)
+            if is_cancelled_run:
+                if task.status == "downloading":
+                    self._mark_task_cancelled_locked(task)
+                return
+            if task.status == "error":
+                return
+            if (saw_success_status or server_confirmed) and not incomplete_progress:
+                task.status = "completed"
+                task.percentage = 100.0
+                task.status_msg = "Установлена"
+                if self._installed_cache is not None:
+                    self._installed_cache.add(current_model)
+            else:
+                task.status = "error"
+                task.error_msg = "Поток загрузки завершился без подтверждения успеха"
+                task.status_msg = "Ошибка: не завершена"
 
-                with self._lock:
-                    is_cancelled_run = (
-                        self._aborted
-                        or task.cancelled
-                        or (stop_event is not None and stop_event.is_set())
-                    )
-                    if not is_cancelled_run and task.status != "error":
-                        if saw_success_status and not incomplete_progress:
-                            task.status = "completed"
-                            task.percentage = 100.0
-                            task.status_msg = "Установлена"
-                            if self._installed_cache is not None:
-                                self._installed_cache.add(current_model)
-                        elif server_confirmed and not incomplete_progress:
-                            task.status = "completed"
-                            task.percentage = 100.0
-                            task.status_msg = "Установлена"
-                            if self._installed_cache is not None:
-                                self._installed_cache.add(current_model)
-                        else:
-                            task.status = "error"
-                            task.error_msg = "Поток загрузки завершился без подтверждения успеха"
-                            task.status_msg = "Ошибка: не завершена"
-                    elif is_cancelled_run and task.status == "downloading":
-                        task.cancelled = True
-                        task.status = "error"
-                        task.error_msg = "Загрузка отменена пользователем"
-                        task.status_msg = "Отменено"
+    def _pull_single_model(
+        self,
+        current_model: str,
+        task: DownloadTask,
+        stop_event: threading.Event | None,
+    ) -> None:
+        stream: Any = None
+        try:
+            stream = pull(current_model, stream=True)
+            with self._lock:
+                if self._is_run_cancelled_locked(task, stop_event):
+                    self._mark_task_cancelled_locked(task)
+                    return
+                self._active_stream = stream
+            saw_success_status, incomplete_progress = self._consume_pull_stream(
+                task, stream, stop_event
+            )
+            self._finalize_task_outcome(
+                current_model,
+                task,
+                saw_success_status=saw_success_status,
+                incomplete_progress=incomplete_progress,
+                stop_event=stop_event,
+            )
+        except Exception as err:
+            with self._lock:
+                if task.cancelled or self._aborted:
+                    self._mark_task_cancelled_locked(task)
+                else:
+                    task.status = "error"
+                    task.error_msg = str(err)
+                    task.status_msg = f"Ошибка: {err}"
+        finally:
+            with self._lock:
+                if self._active_stream is stream:
+                    self._active_stream = None
+            _close_stream_quietly(stream)
 
-            except Exception as err:
-                with self._lock:
-                    if task.cancelled or self._aborted:
-                        task.cancelled = True
-                        task.status = "error"
-                        task.error_msg = "Загрузка отменена пользователем"
-                        task.status_msg = "Отменено"
-                    else:
-                        task.status = "error"
-                        task.error_msg = str(err)
-                        task.status_msg = f"Ошибка: {err}"
-            finally:
-                with self._lock:
-                    if self._active_stream is stream:
-                        self._active_stream = None
-                if stream is not None:
-                    close = getattr(stream, "close", None)
-                    if callable(close):
-                        try:
-                            close()
-                        except Exception:
-                            pass
+    def _worker_loop(self, stop_event: threading.Event | None = None) -> None:
+        while True:
+            claimed = self._claim_next_task(stop_event)
+            if claimed is None:
+                break
+            current_model, task = claimed
+            self._pull_single_model(current_model, task, stop_event)
 
 
 GLOBAL_PULL_MANAGER = AsyncPullManager()
