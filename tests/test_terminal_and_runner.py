@@ -848,3 +848,30 @@ def test_poll_key_unix_handles_slow_arrow_escape_sequence(monkeypatch):
     assert key_input._poll_key_unix() == "DOWN"
     assert len(seen_timeouts) >= 2
     assert all(t >= 0.09 for t in seen_timeouts[1:])
+
+
+def test_testpy_and_help_state_unsandboxed_local_execution(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, no_color=True)
+    monkeypatch.setattr(testpy, "console", test_console)
+    monkeypatch.setattr(testpy, "render_message", lambda *_a, **_kw: None)
+
+    session_dir = tmp_path / "warn_session"
+    session_dir.mkdir()
+    monkeypatch.setattr(testpy.tempfile, "mkdtemp", lambda **_: str(session_dir))
+    monkeypatch.setattr(
+        testpy.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0),
+    )
+
+    testpy.run_interactive_python_test("print(1)")
+    assert "без песочницы" in buf.getvalue()
+
+    help_buf = io.StringIO()
+    session.print_help(console=Console(file=help_buf, force_terminal=False, no_color=True))
+    assert "без песочницы" in help_buf.getvalue()

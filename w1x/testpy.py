@@ -157,6 +157,7 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
         else:
             render_message("Запускаю интерактивное тестирование…", role="tool")
             console.print("[dim]Протестируйте программу и завершите её для возврата в чат.[/dim]")
+        console.print("[dim]⚠ Код выполняется локально в окружении пользователя (без песочницы).[/dim]")
 
         proc_returncode = 0
         child_proc: subprocess.Popen[bytes] | None = None
