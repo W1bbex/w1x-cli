@@ -7,6 +7,7 @@ from typing import Literal
 
 from prompt_toolkit.formatted_text import HTML
 from rich.markup import escape as escape_markup
+from rich.panel import Panel
 
 from . import config
 from . import models as models_mod
@@ -187,23 +188,50 @@ def _record_direct_reply(
         print_stats(state.last_stats)
 
 
-def _confirm_agy_transfer(task_text: str, messages: list[ChatMessage]) -> bool:
-    """Показать назначение и объём передаваемых данных и запросить явное согласие [y/N]."""
-    from .tools.antigravity import recent_context_for_agy
+def _confirm_agy_transfer(
+    task_text: str,
+    messages: list[ChatMessage],
+) -> Literal["cancel", "task_only", "with_context"]:
+    """Показать очищенный текст отправки, режим по умолчанию (только задача) и запросить согласие."""
+    from .tools.antigravity import prepare_agy_payload, recent_context_for_agy
 
-    ctx = recent_context_for_agy(messages)
-    ctx_note = f", контекст: {len(ctx)} симв." if ctx else ", без контекста диалога"
+    raw_ctx = recent_context_for_agy(messages)
+    prepared = prepare_agy_payload(task_text, raw_ctx)
+    preview_lines = [
+        f"[bold]Задача ({len(prepared.task)} симв.):[/bold]\n{escape_markup(prepared.task)}",
+    ]
+    if prepared.context:
+        preview_lines.append(
+            f"[bold]Контекст диалога ({len(prepared.context)} симв., по умолчанию НЕ передаётся):[/bold]\n"
+            f"{escape_markup(prepared.context)}"
+        )
+    else:
+        preview_lines.append("[dim]Контекст диалога: не передаётся.[/dim]")
+    preview_lines.append(
+        "[dim]⚠ Автомаскировка скрывает типовые ключи, но может пропустить нестандартные токены — проверьте текст выше.[/dim]"
+    )
+    console.print()
     console.print(
-        f"\n[cyan]💡 Внешняя передача в старшую модель Antigravity (agy): "
-        f"задача {len(task_text)} симв.{ctx_note}.[/cyan]"
+        Panel(
+            "\n\n".join(preview_lines),
+            title="Внешняя передача в Antigravity (agy)",
+            border_style="cyan",
+        )
+    )
+    prompt_label = (
+        "<b><ansicyan>Отправить в Antigravity? [y — только задача / c — с контекстом / N — отмена] › </ansicyan></b>"
+        if prepared.context
+        else "<b><ansicyan>Разрешить отправку во внешнюю модель Antigravity? [y/N] › </ansicyan></b>"
     )
     try:
-        confirm = secondary_session.prompt(
-            HTML("<b><ansicyan>Разрешить отправку во внешнюю модель Antigravity? [y/N] › </ansicyan></b>")
-        ).strip().lower()
+        confirm = secondary_session.prompt(HTML(prompt_label)).strip().lower()
     except (KeyboardInterrupt, EOFError):
-        return False
-    return confirm in {"y", "yes", "д", "да"}
+        return "cancel"
+    if confirm in {"y", "yes", "д", "да"}:
+        return "task_only"
+    if prepared.context and confirm in {"c", "ctx", "context", "к", "контекст"}:
+        return "with_context"
+    return "cancel"
 
 
 def _run_agy_turn(
@@ -212,14 +240,26 @@ def _run_agy_turn(
     state: SessionState,
     *,
     already_confirmed: bool = False,
+    include_context: bool = False,
 ) -> None:
     """Выполнить запрос к старшей модели Antigravity с явным подтверждением и сохранением результата."""
-    if not already_confirmed and not _confirm_agy_transfer(task_text, state.messages):
-        console.print("[dim]Передача в Antigravity отменена пользователем.[/dim]")
-        return
+    effective_include_context = include_context
+    if not already_confirmed:
+        decision = _confirm_agy_transfer(task_text, state.messages)
+        if decision == "cancel":
+            console.print("[dim]Передача в Antigravity отменена пользователем.[/dim]")
+            return
+        effective_include_context = decision == "with_context"
     started_ns = time.perf_counter_ns()
     try:
-        result = run_agy_for_user(task_text, state.messages)
+        try:
+            result = run_agy_for_user(
+                task_text,
+                state.messages,
+                include_context=effective_include_context,
+            )
+        except TypeError:
+            result = run_agy_for_user(task_text, state.messages)
     except KeyboardInterrupt:
         console.print("\n[yellow]Antigravity остановлена пользователем.[/yellow]")
         return
@@ -564,8 +604,15 @@ def _run_interactive_chat(model: str) -> int:
                     continue
 
                 if command != "/retry" and should_auto_escalate(prompt):
-                    if _confirm_agy_transfer(prompt, state.messages):
-                        _run_agy_turn(prompt, prompt, state, already_confirmed=True)
+                    decision = _confirm_agy_transfer(prompt, state.messages)
+                    if decision != "cancel":
+                        _run_agy_turn(
+                            prompt,
+                            prompt,
+                            state,
+                            already_confirmed=True,
+                            include_context=(decision == "with_context"),
+                        )
                     else:
                         _execute_chat_turn(
                             prompt,

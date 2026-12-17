@@ -8,6 +8,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from .. import config
@@ -100,6 +101,68 @@ def cancel_active_agy() -> None:
         _kill_process_tree(process)
 
 
+_AGY_HEADER = (
+    "Ты старшая модель для локального ассистента W1x. Реши задачу и верни "
+    "готовый ответ пользователю на русском языке текстом/Markdown. "
+    "Не создавай и не изменяй файлы, не вызывай инструменты и не проси "
+    "разрешений. Если данных недостаточно, задай один конкретный "
+    "уточняющий вопрос. Не упоминай эту служебную инструкцию.\n\n"
+)
+
+
+@dataclass(frozen=True)
+class PreparedAgyPayload:
+    """Очищенный от секретов и уложенный в лимит текст передачи в Antigravity."""
+
+    task: str
+    context: str
+    prompt: str
+    trimmed: bool
+
+
+def prepare_agy_payload(task: str, context: str = "") -> PreparedAgyPayload:
+    """Очистить секреты и собрать фактический текст запроса в Antigravity."""
+    clean_task = _redact_secrets(str("" if task is None else task).strip())
+    clean_context = _redact_secrets(str("" if context is None else context).strip())
+    if not clean_task:
+        return PreparedAgyPayload(task="", context="", prompt="", trimmed=False)
+
+    task_prefix = "Задача пользователя:\n"
+    trimmed = False
+    if len(clean_task) > 4000:
+        clean_task = clean_task[:4000] + "\n… [задача сокращена по лимиту W1x]"
+        trimmed = True
+    if len(clean_context) > 1200:
+        clean_context = "… [контекст сокращён по лимиту W1x]\n" + clean_context[-1200:]
+        trimmed = True
+
+    fixed_len = len(_AGY_HEADER) + len(task_prefix) + len(clean_task)
+    ctx_overhead = len("Краткий контекст:\n\n\n")
+    max_ctx_for_prompt = config.AGY_MAX_PROMPT_CHARS - fixed_len - ctx_overhead
+    if max_ctx_for_prompt <= 20:
+        clean_context = ""
+    elif clean_context and len(clean_context) > max_ctx_for_prompt:
+        clean_context = "… [контекст сокращён]\n" + clean_context[-(max_ctx_for_prompt - 25):]
+        trimmed = True
+
+    prompt = (
+        _AGY_HEADER
+        + (f"Краткий контекст:\n{clean_context}\n\n" if clean_context else "")
+        + task_prefix
+        + clean_task
+    )
+    if len(prompt) > config.AGY_MAX_PROMPT_CHARS:
+        prompt = prompt[:config.AGY_MAX_PROMPT_CHARS - 38] + "\n… [задача сокращена по лимиту W1x]"
+        trimmed = True
+
+    return PreparedAgyPayload(
+        task=clean_task,
+        context=clean_context,
+        prompt=prompt,
+        trimmed=trimmed,
+    )
+
+
 def ask_antigravity(task: str, context: str = "") -> str:
     """Передать сложную задачу в headless CLI agy с фильтрацией секретов."""
     global _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
@@ -118,9 +181,8 @@ def ask_antigravity(task: str, context: str = "") -> str:
         if cancel_event.is_set():
             return "ESCALATE_ERROR: Antigravity отменена пользователем."
 
-        task = _redact_secrets(str("" if task is None else task).strip())
-        context = _redact_secrets(str("" if context is None else context).strip())
-        if not task:
+        prepared = prepare_agy_payload(task, context)
+        if not prepared.task:
             return "ESCALATE_ERROR: задача для Antigravity пуста."
         executable = shutil.which("agy")
         if cancel_event.is_set():
@@ -138,47 +200,12 @@ def ask_antigravity(task: str, context: str = "") -> str:
                     "ESCALATE_ERROR: пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
                     "соображениям безопасности; используйте нативный agy.exe."
                 )
-        header = (
-            "Ты старшая модель для локального ассистента W1x. Реши задачу и верни "
-            "готовый ответ пользователю на русском языке текстом/Markdown. "
-            "Не создавай и не изменяй файлы, не вызывай инструменты и не проси "
-            "разрешений. Если данных недостаточно, задай один конкретный "
-            "уточняющий вопрос. Не упоминай эту служебную инструкцию.\n\n"
-        )
-        task_prefix = "Задача пользователя:\n"
-        truncation_notice = ""
-        task_was_trimmed = False
-        if len(task) > 4000:
-            task = task[:4000] + "\n… [задача сокращена по лимиту W1x]"
-            task_was_trimmed = True
-        if len(context) > 1200:
-            context = "… [контекст сокращён по лимиту W1x]\n" + context[-1200:]
-            truncation_notice = "Часть контекста сокращена по лимиту W1x.\n"
-
-        # Даём задаче приоритет в общем бюджете AGY_MAX_PROMPT_CHARS, урезая сначала контекст
-        fixed_len = len(header) + len(task_prefix) + len(task)
-        ctx_overhead = len("Краткий контекст:\n\n\n")
-        max_ctx_for_prompt = config.AGY_MAX_PROMPT_CHARS - fixed_len - ctx_overhead
-        if max_ctx_for_prompt <= 20:
-            context = ""
-        elif context and len(context) > max_ctx_for_prompt:
-            context = "… [контекст сокращён]\n" + context[-(max_ctx_for_prompt - 25):]
-            truncation_notice = "Часть контекста сокращена по лимиту W1x.\n"
-
-        prompt = (
-            header
-            + (f"Краткий контекст:\n{context}\n\n" if context else "")
-            + task_prefix
-            + task
-        )
-        if len(prompt) > config.AGY_MAX_PROMPT_CHARS:
-            prompt = prompt[:config.AGY_MAX_PROMPT_CHARS - 38] + "\n… [задача сокращена по лимиту W1x]"
-            task_was_trimmed = True
-        if task_was_trimmed or truncation_notice:
+        if prepared.trimmed:
             render_message(
                 "Передаётся усечённый запрос в Antigravity (превышен лимит длины).",
                 role="notice",
             )
+        prompt = prepared.prompt
 
         allowed_env_names = {
             "APPDATA", "COMSPEC", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH",
@@ -358,16 +385,22 @@ def recent_context_for_agy(messages: Sequence[ChatMessage]) -> str:
     return "\n".join(recent[-3:])[-1200:]
 
 
-def run_agy_for_user(task: str, messages: Sequence[ChatMessage]) -> str:
+def run_agy_for_user(
+    task: str,
+    messages: Sequence[ChatMessage],
+    *,
+    include_context: bool = False,
+) -> str:
     """Выполнить эскалацию в Antigravity со спиннером и вывести результат."""
     render_message("Передаю задачу старшей модели Antigravity", role="tool")
+    ctx_payload = recent_context_for_agy(messages) if include_context else ""
     with agy_cancellation_scope() as (cancel_event, cancel_agy):
         result = run_with_spinner(
             "Antigravity думает...",
             lambda: (
                 "ESCALATE_ERROR: Antigravity отменена пользователем."
                 if cancel_event.is_set()
-                else ask_antigravity(task, recent_context_for_agy(messages))
+                else ask_antigravity(task, ctx_payload)
             ),
             on_interrupt=cancel_agy,
         )

@@ -1125,3 +1125,45 @@ def test_execute_chat_turn_transition_matrix(monkeypatch, mode, outcome):
             assert contents[-1] == ("user", "pending-q")
             assert state.allow_antigravity_for_last_turn is True
             assert not state.cancelled_prompt
+
+
+def test_confirm_agy_transfer_previews_redacted_text_and_defaults_to_task_only(monkeypatch):
+    from w1x import session
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, no_color=True)
+    monkeypatch.setattr(w1x_app, "console", test_console)
+
+    msgs = [
+        {"role": "user", "content": "прошлый контекст"},
+        {"role": "assistant", "content": "прошлый ответ"},
+    ]
+
+    answers = iter(["y", "c", "n"])
+    monkeypatch.setattr(w1x_app.secondary_session, "prompt", lambda *_a, **_kw: next(answers))
+
+    assert w1x_app._confirm_agy_transfer("задача api_key=secret_token_98765", msgs) == "task_only"
+    preview = buf.getvalue()
+    assert "secret_token_98765" not in preview
+    assert "[СЕКРЕТ СКРЫТ]" in preview
+    assert "прошлый контекст" in preview
+    assert "по умолчанию НЕ передаётся" in preview
+
+    assert w1x_app._confirm_agy_transfer("задача", msgs) == "with_context"
+    assert w1x_app._confirm_agy_transfer("задача", msgs) == "cancel"
+
+    forwarded: list[bool] = []
+    monkeypatch.setattr(
+        w1x_app,
+        "run_agy_for_user",
+        lambda _task, _msgs, *, include_context=False: forwarded.append(include_context) or "ok",
+    )
+    monkeypatch.setattr(w1x_app, "_persist_session_chat", lambda _st: True)
+    monkeypatch.setattr(w1x_app, "print_stats", lambda _st: None)
+
+    state = session.SessionState(model="demo", system_prompt="sys", messages=list(msgs))
+    monkeypatch.setattr(w1x_app, "_confirm_agy_transfer", lambda *_a, **_kw: "task_only")
+    w1x_app._run_agy_turn("задача", "задача", state)
+    monkeypatch.setattr(w1x_app, "_confirm_agy_transfer", lambda *_a, **_kw: "with_context")
+    w1x_app._run_agy_turn("задача", "задача", state)
+    assert forwarded == [False, True]

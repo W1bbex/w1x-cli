@@ -294,3 +294,32 @@ def test_recent_context_for_agy_excludes_declined_turns():
     assert "приватный вопрос" not in ctx
     assert "приватный ответ" not in ctx
     assert "текущая задача" in ctx
+
+
+def test_prepare_agy_payload_redacts_and_run_agy_for_user_defaults_to_task_only(monkeypatch):
+    prepared = antigravity.prepare_agy_payload(
+        "проверь api_key=super_secret_token_1234",
+        "user: previous message with ghp_1234567890abcdef1234",
+    )
+    assert "super_secret_token_1234" not in prepared.task
+    assert "ghp_1234567890abcdef1234" not in prepared.context
+    assert "[СЕКРЕТ СКРЫТ]" in prepared.prompt
+
+    captured: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        antigravity,
+        "ask_antigravity",
+        lambda task, context="": captured.append((task, context)) or "ответ agy",
+    )
+    monkeypatch.setattr(antigravity, "render_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(antigravity, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
+
+    msgs = [
+        {"role": "user", "content": "прошлый диалог"},
+        {"role": "assistant", "content": "прошлый ответ"},
+    ]
+    assert antigravity.run_agy_for_user("текущая задача", msgs) == "ответ agy"
+    assert antigravity.run_agy_for_user("текущая задача", msgs, include_context=True) == "ответ agy"
+    assert captured[0] == ("текущая задача", "")
+    assert captured[1][0] == "текущая задача"
+    assert "прошлый диалог" in captured[1][1]
