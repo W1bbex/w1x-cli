@@ -304,3 +304,23 @@ def test_memory_load_facts_rejects_partial_corruption_and_double_checks_under_lo
     assert ok is True
     assert not facts_file.exists()
     assert len(list(tmp_path.glob("facts.corrupted.*.json"))) == 1
+
+
+def test_relevant_memory_block_pads_with_recent_facts_above_30(tmp_path, monkeypatch):
+    facts_file = tmp_path / "facts.json"
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+    for i in range(31):
+        memory.remember_fact(f"Запись номер {i}")
+
+    assert memory._rank_facts(memory.load_facts(), "неизвестный запрос") == []
+    assert "нет подходящего факта" in memory.recall_facts("неизвестный запрос")
+
+    block = memory.relevant_memory_block("неизвестный запрос")
+    lines = [line for line in block.splitlines() if line.startswith("- ")]
+    assert len(lines) == 20
+    assert any("Запись номер 30" in line for line in lines)
+
+    matched_block = memory.relevant_memory_block("номер 5")
+    matched_lines = [line for line in matched_block.splitlines() if line.startswith("- ")]
+    assert len(matched_lines) == 20
+    assert "Запись номер 5" in matched_lines[0]

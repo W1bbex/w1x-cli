@@ -360,11 +360,17 @@ def relevant_memory_block(query: str = "") -> str:
             f"- {item['fact']}" for item in facts
         )
     safe_query = "" if query is None else str(query)
-    matched = _rank_facts(facts, safe_query)
-    if not matched:
-        return ""
+    selected = _rank_facts(facts, safe_query)
+    seen = set(selected)
+    if len(selected) < 20:
+        recent_tail = [
+            item["fact"]
+            for item in reversed(facts)
+            if item["fact"] not in seen
+        ][: 20 - len(selected)]
+        selected.extend(reversed(recent_tail))
     return "Факты из постоянной памяти о пользователе:\n" + "\n".join(
-        f"- {fact}" for fact in matched
+        f"- {fact}" for fact in selected[:20]
     )
 
 
