@@ -1,6 +1,9 @@
 """Тесты конфигурации, slash-команд, SessionState, мастера первого запуска и CLI-режима."""
 import io
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -872,22 +875,71 @@ def test_slash_commands_report_save_failure_and_conflict_notice(tmp_path, monkey
     assert fork_file.name in buf.getvalue()
 
 
-def test_update_user_config_uses_config_file_lock(tmp_path, monkeypatch):
+def test_update_user_config_preserves_concurrent_multiprocess_updates(tmp_path):
     cfg_file = tmp_path / "config.json"
-    cfg_file.write_text('{"stats_enabled": false}', encoding="utf-8")
-    monkeypatch.setattr(config, "CONFIG_FILE_PATH", cfg_file)
+    cfg_file.write_text(
+        json.dumps({"stats_enabled": False, "context_tokens": 4096}),
+        encoding="utf-8",
+    )
+    ready1 = tmp_path / "ready1.flag"
+    ready2 = tmp_path / "ready2.flag"
+    go_flag = tmp_path / "go.flag"
+    repo_root = Path(__file__).resolve().parents[1]
 
-    locked_targets: list[Path | None] = []
-    orig_file_lock = config.file_lock
+    worker_code = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from w1x import config\n"
+        "cfg_path, ready_path, go_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
+        "key, val = sys.argv[4], json.loads(sys.argv[5])\n"
+        "config.CONFIG_FILE_PATH = cfg_path\n"
+        "ready_path.write_text('ready', encoding='utf-8')\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not go_path.exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise TimeoutError('Timed out waiting for go flag')\n"
+        "    time.sleep(0.01)\n"
+        "def slow_load():\n"
+        "    loaded, ok = config.load_user_config_with_status()\n"
+        "    time.sleep(0.25)\n"
+        "    return loaded, ok\n"
+        "if not config.update_user_config({key: val}, load_fn=slow_load):\n"
+        "    raise RuntimeError(f'update_user_config failed for {key}')\n"
+    )
 
-    def spy_file_lock(target_path, *args, **kwargs):
-        locked_targets.append(target_path)
-        return orig_file_lock(target_path, *args, **kwargs)
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(cfg_file), str(ready1), str(go_flag), "stats_enabled", "true"],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(cfg_file), str(ready2), str(go_flag), "context_tokens", "16384"],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not (ready1.exists() and ready2.exists()):
+            assert time.monotonic() < deadline, "Worker processes did not become ready"
+            time.sleep(0.02)
+        go_flag.write_text("go", encoding="utf-8")
+        _out1, err1 = p1.communicate(timeout=15)
+        _out2, err2 = p2.communicate(timeout=15)
+        assert p1.returncode == 0, f"Worker 1 failed: {err1}"
+        assert p2.returncode == 0, f"Worker 2 failed: {err2}"
+    finally:
+        for proc in (p1, p2):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
-    monkeypatch.setattr(config, "file_lock", spy_file_lock)
-    assert config.update_user_config({"stats_enabled": True}) is True
-    assert locked_targets == [cfg_file]
-    assert json.loads(cfg_file.read_text(encoding="utf-8"))["stats_enabled"] is True
+    final_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert final_cfg["stats_enabled"] is True
+    assert final_cfg["context_tokens"] == 16384
 
 
 def test_retry_on_unanswered_saved_user_message_preserves_question_on_failure(monkeypatch):
