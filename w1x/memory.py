@@ -6,11 +6,28 @@ import secrets
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from . import config
+from .context_budget import _trim_memory_block
 from .types import ChatMessage, MemoryFact
+
+
+@dataclass(frozen=True)
+class MemoryLimits:
+    """Централизованные лимиты хранения и включения постоянной памяти в контекст."""
+
+    max_stored_facts: int = 200
+    max_fact_chars: int = 500
+    prompt_max_facts: int = 30
+    recall_general_limit: int = 20
+    recall_ranked_limit: int = 8
+    default_prompt_token_budget: int = 1200
+
+
+DEFAULT_MEMORY_LIMITS = MemoryLimits()
 
 _MEMORY_LOCK = threading.Lock()
 _FACTS_LOCK_DEPTH = threading.local()
@@ -131,7 +148,7 @@ def save_facts(facts: Sequence[MemoryFact]) -> bool:
         return False
 
 
-def remember_fact(fact: str) -> str:
+def remember_fact(fact: str, *, limits: MemoryLimits = DEFAULT_MEMORY_LIMITS) -> str:
     """Запомнить пользовательский факт между диалогами.
 
     Args:
@@ -143,8 +160,8 @@ def remember_fact(fact: str) -> str:
     fact = " ".join(str("" if fact is None else fact).split()).strip(" .")
     if not fact:
         return "Ошибка: нечего запоминать."
-    if len(fact) > 500:
-        return "Ошибка: один факт не должен быть длиннее 500 символов."
+    if len(fact) > limits.max_fact_chars:
+        return f"Ошибка: один факт не должен быть длиннее {limits.max_fact_chars} символов."
 
     with _MEMORY_LOCK:
         try:
@@ -163,7 +180,7 @@ def remember_fact(fact: str) -> str:
                         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                     }
                 )
-                if not save_facts(facts[-200:]):
+                if not save_facts(facts[-limits.max_stored_facts:]):
                     return "Ошибка: не удалось сохранить память."
         except (OSError, TimeoutError) as exc:
             logger.warning("Failed to lock memory facts for remember_fact: %s", exc)
@@ -217,12 +234,17 @@ def _word_matches_fact(qw: str, fact_words: set[str]) -> bool:
     )
 
 
-def _rank_facts(facts: Sequence[MemoryFact], safe_query: str) -> list[str]:
+def _rank_facts(
+    facts: Sequence[MemoryFact],
+    safe_query: str,
+    *,
+    limits: MemoryLimits = DEFAULT_MEMORY_LIMITS,
+) -> list[str]:
     """Ранжировать факты по релевантности запросу."""
     if not facts:
         return []
     if _is_general_query(safe_query):
-        return [item["fact"] for item in facts[-20:]]
+        return [item["fact"] for item in facts[-limits.recall_general_limit:]]
 
     query_words = _memory_words(safe_query)
     ranked = []
@@ -236,7 +258,7 @@ def _rank_facts(facts: Sequence[MemoryFact], safe_query: str) -> list[str]:
         return []
 
     ranked.sort(reverse=True)
-    return [fact for _, _, fact in ranked[:8]]
+    return [fact for _, _, fact in ranked[: limits.recall_ranked_limit]]
 
 
 def recall_facts(query: str = "") -> str:
@@ -350,28 +372,37 @@ def memory(action: str, text: str = "") -> str:
     return "Ошибка: action должен быть remember, recall или forget."
 
 
-def relevant_memory_block(query: str = "") -> str:
+def relevant_memory_block(
+    query: str = "",
+    *,
+    max_tokens: int | None = None,
+    limits: MemoryLimits = DEFAULT_MEMORY_LIMITS,
+) -> str:
+    """Сформировать блок постоянной памяти с едиными лимитами и учётом токенного бюджета."""
     facts = load_facts()
     if not facts:
         return ""
-    # Если сохранено до 30 фактов — подмешиваем их ВСЕ в контекст системного промпта!
-    if len(facts) <= 30:
-        return "Факты из постоянной памяти о пользователе:\n" + "\n".join(
-            f"- {item['fact']}" for item in facts
-        )
-    safe_query = "" if query is None else str(query)
-    selected = _rank_facts(facts, safe_query)
-    seen = set(selected)
-    if len(selected) < 20:
-        recent_tail = [
-            item["fact"]
-            for item in reversed(facts)
-            if item["fact"] not in seen
-        ][: 20 - len(selected)]
-        selected.extend(reversed(recent_tail))
-    return "Факты из постоянной памяти о пользователе:\n" + "\n".join(
-        f"- {fact}" for fact in selected[:20]
+    if len(facts) <= limits.prompt_max_facts:
+        candidates = [item["fact"] for item in facts]
+    else:
+        safe_query = "" if query is None else str(query)
+        selected = _rank_facts(facts, safe_query, limits=limits)
+        seen = set(selected)
+        if len(selected) < limits.prompt_max_facts:
+            recent_tail = [
+                item["fact"]
+                for item in reversed(facts)
+                if item["fact"] not in seen
+            ][: limits.prompt_max_facts - len(selected)]
+            selected.extend(reversed(recent_tail))
+        candidates = selected[: limits.prompt_max_facts]
+    raw_block = "Факты из постоянной памяти о пользователе:\n" + "\n".join(
+        f"- {fact}" for fact in candidates
     )
+    token_budget = (
+        limits.default_prompt_token_budget if max_tokens is None else max_tokens
+    )
+    return _trim_memory_block(raw_block, token_budget)
 
 
 def _clean_extracted_memory_payload(raw_text: str, extracted: str) -> str:
@@ -430,7 +461,11 @@ def set_memory_migrated() -> bool:
     return config.update_user_config({"memory_migrated": True})
 
 
-def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
+def migrate_explicit_memory(
+    messages: Sequence[ChatMessage],
+    *,
+    limits: MemoryLimits = DEFAULT_MEMORY_LIMITS,
+) -> int:
     """Один раз подобрать старые фразы «запомни» из сохранённого диалога с учётом последующих «забудь»."""
     with _MEMORY_LOCK:
         try:
@@ -463,7 +498,7 @@ def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
 
                     fact = extract_remember_request(content)
                     cleaned = " ".join(fact.split()).strip(" .")
-                    if not cleaned or len(cleaned) > 500:
+                    if not cleaned or len(cleaned) > limits.max_fact_chars:
                         continue
                     normalized = cleaned.casefold()
                     if normalized in existing or any(
@@ -479,7 +514,7 @@ def migrate_explicit_memory(messages: Sequence[ChatMessage]) -> int:
                     )
                 if pending_facts:
                     facts.extend(pending_facts)
-                    if not save_facts(facts[-200:]):
+                    if not save_facts(facts[-limits.max_stored_facts:]):
                         return 0
                 if not set_memory_migrated():
                     logger.warning("Failed to persist memory_migrated flag in config.json")
