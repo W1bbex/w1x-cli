@@ -204,15 +204,24 @@ def calculate_datetime(
     )
 
 
+_TIME_UNIT_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("week", ("неделя", "недели", "неделю", "недель", "нед")),
+    ("day", ("день", "дня", "дней", "дн")),
+    ("hour", ("час", "часа", "часов", "ч")),
+    ("minute", ("минута", "минуты", "минуту", "минут", "мин", "м")),
+    ("second", ("секунда", "секунды", "секунду", "секунд", "сек")),
+)
+_UNIT_KIND_BY_FORM: dict[str, str] = {
+    form: kind
+    for kind, forms in _TIME_UNIT_SPECS
+    for form in forms
+}
+_TIME_UNIT_PATTERN = "|".join(
+    re.escape(form) for form in sorted(_UNIT_KIND_BY_FORM, key=len, reverse=True)
+)
 _TIME_VALUE_RE = re.compile(
-    r"(?<![\d:\w.,])(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*"
-    r"(?P<unit>"
-    r"недел(?:я|и|ю|ь)|нед|"
-    r"д(?:ень|ня|ней)|дн(?:я|ей)?|"
-    r"час(?:а|ов)?|ч|"
-    r"минут(?:а|ы|у)?|мин|м|"
-    r"секунд(?:а|ы|у)?|сек"
-    r")(?=\s|$|[,.!?])",
+    rf"(?<![\d:\w.,])(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*"
+    rf"(?P<unit>{_TIME_UNIT_PATTERN})(?=\s|$|[,.!?;])",
     re.IGNORECASE,
 )
 _UNSUPPORTED_DURATION_UNIT_RE = re.compile(
@@ -220,35 +229,37 @@ _UNSUPPORTED_DURATION_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 _MONTH_NUMBER_RU = {name: index + 1 for index, name in enumerate(MONTHS_RU)}
+_MONTH_PATTERN = "|".join(_MONTH_NUMBER_RU)
+_TIME_CLOCK_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b")
+_TEXT_DATE_RE = re.compile(rf"\b(\d{{1,2}})\s+({_MONTH_PATTERN})(?:\s+(\d{{4}}))?\b")
+_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4}|\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_FORWARD_RE = re.compile(r"\b(вперед|через|прибав\w*|добав\w*|плюс)\b")
+_BACKWARD_RE = re.compile(r"\b(назад|отмот\w*|вычт\w*|минус)\b")
+_CLAUSE_SEP_RE = re.compile(r"(?:[,;]|\b(?:и|а)\b)")
 _INVALID_BASE_DATETIME = "__INVALID_BASE_DATETIME__"
+_INVALID_BASE_DATETIME_ERROR = "Ошибка: указана несуществующая календарная дата или время."
 
 
 def _extract_base_datetime(text: str) -> str:
     normalized = text.lower().replace("ё", "е")
-    any_time_match = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", normalized)
-    if any_time_match:
-        h_val = int(any_time_match.group(1))
-        m_val = int(any_time_match.group(2))
-        s_val = int(any_time_match.group(3) or 0)
+    parsed_time: tuple[int, int, int] | None = None
+    for time_match in _TIME_CLOCK_RE.finditer(normalized):
+        h_val = int(time_match.group(1))
+        m_val = int(time_match.group(2))
+        s_val = int(time_match.group(3) or 0)
         if h_val > 23 or m_val > 59 or s_val > 59:
             return _INVALID_BASE_DATETIME
-    time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", normalized)
-    month_pattern = "|".join(_MONTH_NUMBER_RU)
-    date_match = re.search(
-        rf"\b([0-3]?\d)\s+({month_pattern})(?:\s+(\d{{4}}))?\b",
-        normalized,
-    )
-    numeric_date_match = re.search(
-        r"\b([0-3]?\d)[./]([01]?\d)[./](\d{4}|\d{2})\b",
-        normalized,
-    )
-    iso_date_match = re.search(
-        r"\b(\d{4})-([01]\d)-([0-3]\d)\b",
-        normalized,
-    )
+        if parsed_time is None:
+            parsed_time = (h_val, m_val, s_val)
+
+    date_match = _TEXT_DATE_RE.search(normalized)
+    numeric_date_match = _NUMERIC_DATE_RE.search(normalized)
+    iso_date_match = _ISO_DATE_RE.search(normalized)
     has_any_date = bool(date_match or numeric_date_match or iso_date_match)
-    if not time_match and not has_any_date:
+    if parsed_time is None and not has_any_date:
         return ""
+
     tz_name = os.environ.get("TZ", "").strip()
     current = datetime.now().astimezone().replace(microsecond=0)
     if tz_name:
@@ -273,9 +284,7 @@ def _extract_base_datetime(text: str) -> str:
         day = current.day
         month = current.month
         year = current.year
-    hour = int(time_match.group(1)) if time_match else 0
-    minute = int(time_match.group(2)) if time_match else 0
-    second = int(time_match.group(3) or 0) if time_match else 0
+    hour, minute, second = parsed_time if parsed_time is not None else (0, 0, 0)
     try:
         base = datetime(year, month, day, hour, minute, second)
     except ValueError:
@@ -287,16 +296,14 @@ def _extract_base_datetime(text: str) -> str:
 
 _DIRECT_TIME_WORDS = {
     *_MONTH_NUMBER_RU.keys(),
+    *_UNIT_KIND_BY_FORM.keys(),
     "а", "будет", "будут", "будущий", "бы", "был", "была", "было", "были",
-    "в", "вперед", "времени", "время", "вычти", "дата", "дату", "день",
-    "дней", "дня", "добавь", "если", "и", "какая", "какой", "какое", "какие",
-    "который", "год", "месяц", "м", "мин", "минус", "минута", "минут",
-    "минуты", "минуту", "на", "назад", "недели", "неделя", "от", "отмотай",
-    "отмотать", "плюс", "пожалуйста", "покажи", "посчитай", "прибавь",
-    "привет", "скажи", "сколько", "сейчас", "сек", "секунда", "секунд",
-    "секунды", "секунду", "сегодня", "тому", "теперь", "точно", "точное",
-    "точный", "ровно", "ответь", "назови", "ч", "час", "часа", "часов",
-    "через", "число", "что",
+    "в", "вперед", "времени", "время", "вычти", "дата", "дату", "добавь",
+    "если", "и", "какая", "какой", "какое", "какие", "который", "год",
+    "месяц", "минус", "на", "назад", "от", "отмотай", "отмотать", "плюс",
+    "пожалуйста", "покажи", "посчитай", "прибавь", "привет", "скажи",
+    "сколько", "сейчас", "сегодня", "тому", "теперь", "точно", "точное",
+    "точный", "ровно", "ответь", "назови", "через", "число", "что",
 }
 
 
@@ -311,20 +318,21 @@ def _add_scaled_unit(
     signed_amount: float,
 ) -> None:
     """Преобразовать целочисленную или дробную длительность в целые (days, hours, minutes, seconds)."""
-    if unit.startswith("нед"):
+    kind = _UNIT_KIND_BY_FORM[unit.lower()]
+    if kind == "week":
         days_float = signed_amount * 7.0
         whole_days = int(days_float)
         rem_secs = round((days_float - whole_days) * 86400)
         values["days"] += whole_days
         values["seconds"] += rem_secs
         return
-    if unit.startswith("д"):
+    if kind == "day":
         whole_days = int(signed_amount)
         rem_secs = round((signed_amount - whole_days) * 86400)
         values["days"] += whole_days
         values["seconds"] += rem_secs
         return
-    if unit.startswith("ч") or unit.startswith("час"):
+    if kind == "hour":
         whole_hours = int(signed_amount)
         rem_secs = round((signed_amount - whole_hours) * 3600)
         rem_mins = int(rem_secs // 60) if rem_secs >= 0 else -int((-rem_secs) // 60)
@@ -333,13 +341,75 @@ def _add_scaled_unit(
         values["minutes"] += rem_mins
         values["seconds"] += rem_secs_left
         return
-    if unit.startswith("м"):
+    if kind == "minute":
         whole_mins = int(signed_amount)
         rem_secs = round((signed_amount - whole_mins) * 60)
         values["minutes"] += whole_mins
         values["seconds"] += rem_secs
         return
     values["seconds"] += int(round(signed_amount))
+
+
+def _last_direction(text: str) -> int | None:
+    fwd_matches = list(_FORWARD_RE.finditer(text))
+    bwd_matches = list(_BACKWARD_RE.finditer(text))
+    if not fwd_matches and not bwd_matches:
+        return None
+    last_fwd = fwd_matches[-1].end() if fwd_matches else -1
+    last_bwd = bwd_matches[-1].end() if bwd_matches else -1
+    return 1 if last_fwd > last_bwd else -1
+
+
+def _first_direction(text: str) -> int | None:
+    fwd_match = _FORWARD_RE.search(text)
+    bwd_match = _BACKWARD_RE.search(text)
+    if fwd_match and bwd_match:
+        return 1 if fwd_match.start() < bwd_match.start() else -1
+    if fwd_match:
+        return 1
+    if bwd_match:
+        return -1
+    return None
+
+
+def _resolve_match_direction(
+    normalized: str,
+    match: re.Match[str],
+    default_direction: int,
+) -> int:
+    prefix = normalized[:match.start()]
+    last_sep_before = None
+    for sep in _CLAUSE_SEP_RE.finditer(prefix):
+        last_sep_before = sep.end()
+    clause_prefix = prefix[last_sep_before:] if last_sep_before is not None else prefix
+    dir_before = _last_direction(clause_prefix)
+    if dir_before is not None:
+        return dir_before
+
+    suffix = normalized[match.end():]
+    sep_after = _CLAUSE_SEP_RE.search(suffix)
+    clause_suffix = suffix[:sep_after.start()] if sep_after is not None else suffix
+    dir_after = _first_direction(clause_suffix)
+    if dir_after is not None:
+        return dir_after
+
+    prior_dir = _last_direction(prefix)
+    return prior_dir if prior_dir is not None else default_direction
+
+
+def _has_timezone_or_city(normalized: str) -> bool:
+    return bool(
+        re.search(r"\b(?:времени|время|час|дата|день)\s+(?:в|во|по|для|на)\s+[a-zа-яё-]{2,}", normalized)
+        or re.search(r"\bпо\s+(?:utc|gmt|мск|гринвич\w*)\b", normalized)
+    )
+
+
+def _split_sentences(text: str) -> list[str]:
+    return [
+        piece.strip()
+        for piece in re.findall(r"(?:[^?!;.]|\.(?=\d))+[?!;.]*", text)
+        if piece.strip()
+    ]
 
 
 def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, Any] | None:
@@ -350,76 +420,34 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
     if require_pure and not _is_pure_datetime_request(normalized):
         return None
     if require_pure and (
-        ";" in normalized
-        or len([p for p in normalized.split("?") if p.strip()]) > 1
+        len([part for part in normalized.split(";") if part.strip()]) > 1
+        or len(_split_sentences(normalized)) > 1
     ):
         return None
     if _UNSUPPORTED_DURATION_UNIT_RE.search(normalized):
         return None
 
     matches = list(_TIME_VALUE_RE.finditer(normalized))
-    forward_re = re.compile(r"\b(вперед|через|прибав\w*|добав\w*|плюс)\b")
-    backward_re = re.compile(r"\b(назад|отмот\w*|вычт\w*|минус)\b")
-    forward = bool(forward_re.search(normalized))
-    backward = bool(backward_re.search(normalized))
+    forward = bool(_FORWARD_RE.search(normalized))
+    backward = bool(_BACKWARD_RE.search(normalized))
 
     if matches and (forward or backward or any(
         match.group("value").startswith(("+", "-")) for match in matches
     )):
         default_direction = 1 if forward else -1 if backward else 1
         values: dict[str, Any] = {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}
-        clause_sep_re = re.compile(r"(?:[,;]|\b(?:и|а)\b)")
         for match in matches:
             raw_str = match.group("value")
             raw_value = float(raw_str.replace(",", "."))
             if raw_str.startswith(("+", "-")):
                 value = raw_value
             else:
-                prefix = normalized[:match.start()]
-                last_sep_before = None
-                for sep in clause_sep_re.finditer(prefix):
-                    last_sep_before = sep.end()
-                clause_prefix = prefix[last_sep_before:] if last_sep_before is not None else prefix
-                fwd_before = list(forward_re.finditer(clause_prefix))
-                bwd_before = list(backward_re.finditer(clause_prefix))
-                dir_before: int | None = None
-                if fwd_before or bwd_before:
-                    last_fwd_end = fwd_before[-1].end() if fwd_before else -1
-                    last_bwd_end = bwd_before[-1].end() if bwd_before else -1
-                    dir_before = 1 if last_fwd_end > last_bwd_end else -1
-
-                suffix = normalized[match.end():]
-                sep_after = clause_sep_re.search(suffix)
-                clause_suffix = suffix[:sep_after.start()] if sep_after is not None else suffix
-                fwd_after = forward_re.search(clause_suffix)
-                bwd_after = backward_re.search(clause_suffix)
-                dir_after: int | None = None
-                if fwd_after and bwd_after:
-                    dir_after = 1 if fwd_after.start() < bwd_after.start() else -1
-                elif fwd_after:
-                    dir_after = 1
-                elif bwd_after:
-                    dir_after = -1
-
-                if dir_before is not None:
-                    comp_dir = dir_before
-                elif dir_after is not None:
-                    comp_dir = dir_after
-                else:
-                    all_fwd_before = list(forward_re.finditer(prefix))
-                    all_bwd_before = list(backward_re.finditer(prefix))
-                    if all_fwd_before or all_bwd_before:
-                        lf = all_fwd_before[-1].end() if all_fwd_before else -1
-                        lb = all_bwd_before[-1].end() if all_bwd_before else -1
-                        comp_dir = 1 if lf > lb else -1
-                    else:
-                        comp_dir = default_direction
+                comp_dir = _resolve_match_direction(normalized, match, default_direction)
                 value = abs(raw_value) * comp_dir
-            unit = match.group("unit")
-            _add_scaled_unit(values, unit, value)
+            _add_scaled_unit(values, match.group("unit"), value)
         base_datetime = _extract_base_datetime(text)
         if base_datetime == _INVALID_BASE_DATETIME:
-            return {"error": "Ошибка: указана несуществующая календарная дата или время."}
+            return {"error": _INVALID_BASE_DATETIME_ERROR}
         if base_datetime:
             values["base_datetime"] = base_datetime
         return values
@@ -436,15 +464,11 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
         result: dict[str, Any] = {"days": 0, "hours": hours, "minutes": 0, "seconds": 0}
         base_datetime = _extract_base_datetime(text)
         if base_datetime == _INVALID_BASE_DATETIME:
-            return {"error": "Ошибка: указана несуществующая календарная дата."}
+            return {"error": _INVALID_BASE_DATETIME_ERROR}
         if base_datetime:
             result["base_datetime"] = base_datetime
         return result
 
-    has_timezone_or_city = bool(
-        re.search(r"\b(?:времени|время|час|дата|день)\s+(?:в|во|по|для|на)\s+[a-zа-яё-]{2,}", normalized)
-        or re.search(r"\bпо\s+(?:utc|gmt|мск|гринвич\w*)\b", normalized)
-    )
     current_time_patterns = [
         r"\bкоторый\s+час\b",
         r"\bсколько\s+(?:сейчас\s+)?времени\b",
@@ -455,56 +479,68 @@ def parse_datetime_request(text: str, require_pure: bool = True) -> dict[str, An
         r"\bскажи\s+(?:сегодняшнюю\s+)?дату\b",
         r"\bсегодняшняя\s+дата\b",
     ]
-    if not has_timezone_or_city and any(re.search(pattern, normalized) for pattern in current_time_patterns):
+    if not _has_timezone_or_city(normalized) and any(
+        re.search(pattern, normalized) for pattern in current_time_patterns
+    ):
         return {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}
     return None
 
 
 def split_datetime_request(text: str) -> tuple[dict[str, Any] | None, str]:
-    """Отделить временной подзапрос от основного вопроса в комбинированном промпте."""
-    arguments = parse_datetime_request(text, require_pure=False)
-    if arguments is None:
-        return None, text
-    if parse_datetime_request(text, require_pure=True) is not None:
-        return arguments, ""
+    """Отделить единственный временной подзапрос от основного вопроса в комбинированном промпте."""
+    pure_arguments = parse_datetime_request(text, require_pure=True)
+    if pure_arguments is not None:
+        return pure_arguments, ""
 
-    remaining = []
-    removed_time_clause = False
-    previous_was_time = False
-    for piece in re.findall(r"[^?!]+[?!]*", text):
-        stripped = piece.strip()
-        if not stripped:
-            continue
-        piece_arguments = parse_datetime_request(stripped, require_pure=True)
-        normalized_piece = " ".join(
-            stripped.lower().replace("ё", "е").split()
-        )
-        is_time_format_tail = (
-            previous_was_time
-            and _is_pure_datetime_request(normalized_piece)
-        )
-        if piece_arguments is not None or is_time_format_tail:
-            removed_time_clause = True
-            previous_was_time = True
-            continue
-        remaining.append(stripped)
+    pieces = _split_sentences(text)
+    if len(pieces) > 1:
+        matched_args: list[dict[str, Any]] = []
+        remaining: list[str] = []
         previous_was_time = False
+        for piece in pieces:
+            piece_arguments = parse_datetime_request(piece, require_pure=True)
+            if piece_arguments is not None:
+                matched_args.append(piece_arguments)
+                previous_was_time = True
+                continue
+            normalized_piece = " ".join(piece.lower().replace("ё", "е").split())
+            is_time_format_tail = (
+                previous_was_time
+                and _is_pure_datetime_request(normalized_piece)
+                and not re.search(r"\d", normalized_piece)
+                and not _FORWARD_RE.search(normalized_piece)
+                and not _BACKWARD_RE.search(normalized_piece)
+            )
+            if is_time_format_tail:
+                continue
+            if parse_datetime_request(piece, require_pure=False) is not None:
+                return None, text
+            remaining.append(piece)
+            previous_was_time = False
 
-    if not removed_time_clause:
-        cleanup_patterns = [
-            r"\bкакая\s+сегодня\s+дата\b",
-            r"\bкакое\s+сейчас\s+время\b",
-            r"\bсколько\s+сейчас\s+времени\b",
-            r"\bскажи\s+(?:сегодняшнюю\s+)?дату\b",
-        ]
-        cleaned = text
-        for pattern in cleanup_patterns:
-            cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"^\s*[,;:-]?\s*(?:и\s+)?", "", cleaned).strip()
-        if cleaned != text.strip():
-            return arguments, cleaned
+        if len(matched_args) != 1:
+            return None, text
+        return matched_args[0], " ".join(remaining).strip()
+
+    normalized_text = " ".join(text.lower().replace("ё", "е").split())
+    if _has_timezone_or_city(normalized_text):
         return None, text
-    return arguments, " ".join(remaining).strip()
+
+    cleanup_patterns = [
+        r"\bкакая\s+сегодня\s+дата\b",
+        r"\bкакое\s+сейчас\s+время\b",
+        r"\bсколько\s+сейчас\s+времени\b",
+        r"\bскажи\s+(?:сегодняшнюю\s+)?дату\b",
+    ]
+    cleaned = text
+    for pattern in cleanup_patterns:
+        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*[,;:-]?\s*(?:и\s+)?", "", cleaned).strip()
+    if cleaned != text.strip():
+        if parse_datetime_request(cleaned, require_pure=False) is not None:
+            return None, text
+        return {"days": 0, "hours": 0, "minutes": 0, "seconds": 0}, cleaned
+    return None, text
 
 
 def datetime_answer(arguments: dict[str, Any]) -> str:

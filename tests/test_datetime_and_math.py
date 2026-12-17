@@ -1,9 +1,17 @@
 import json
 from datetime import datetime
 
+import pytest
+
+from w1x.prompt_prep import prepare_turn_or_shortcut
 from w1x.tools import datetime_tool as w1x_datetime
 from w1x.tools import math_tool as w1x_math
-from w1x.tools.datetime_tool import _extract_base_datetime, calculate_datetime, parse_datetime_request
+from w1x.tools.datetime_tool import (
+    _INVALID_BASE_DATETIME,
+    _extract_base_datetime,
+    calculate_datetime,
+    parse_datetime_request,
+)
 from w1x.tools.math_tool import calculate_expression
 
 
@@ -206,3 +214,92 @@ def test_math_tool_marks_approximations_and_preserves_exact_rationals():
     assert calculate_expression("1/3").startswith("1/3 (≈ 0.333333")
     assert calculate_expression("1/2**10") == "0.0009765625"
     assert calculate_expression("4**0.5") == "2"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "через 2 часа? через 3 часа?",
+        "через 2 часа; через 3 часа",
+        "через 2 часа. через 3 часа.",
+        "Сколько сейчас времени? А через 2 часа?",
+        "через 2 часа? через 3 часа? И напиши стих",
+    ],
+)
+def test_multiple_time_questions_are_not_merged(text):
+    assert parse_datetime_request(text) is None
+    assert w1x_datetime.split_datetime_request(text) == (None, text)
+
+
+def test_multiple_time_questions_bypass_shortcut_reply():
+    shortcut, _working = prepare_turn_or_shortcut(
+        "qwen3",
+        [{"role": "user", "content": "через 2 часа? через 3 часа?"}],
+        "через 2 часа? через 3 часа?",
+        request_started_ns=1,
+    )
+    assert shortcut is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_hours", "expected_remaining"),
+    [
+        ("через 2 часа?", 2, ""),
+        ("Через 2 часа сколько будет? И объясни ООП", 2, "И объясни ООП"),
+        ("Какая сегодня дата, расскажи про Python", 0, "расскажи про Python"),
+    ],
+)
+def test_single_and_combined_time_requests_still_split_cleanly(
+    text, expected_hours, expected_remaining,
+):
+    args, remaining = w1x_datetime.split_datetime_request(text)
+    assert args is not None
+    assert args["hours"] == expected_hours
+    assert remaining == expected_remaining
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "через 1 час от 31.02.2026",
+        "через 1 час от 45.12.2026",
+        "через 1 час от 17.22.2026",
+        "через 1 час от 2026-22-17",
+        "через 1 час от 45 января 2026",
+        "через 1 час от 00.01.2026",
+    ],
+)
+def test_invalid_calendar_dates_return_error_instead_of_fallback(text):
+    assert _extract_base_datetime(text) == _INVALID_BASE_DATETIME
+    parsed = parse_datetime_request(text)
+    assert isinstance(parsed, dict) and "error" in parsed
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("через 1 неделю", {"days": 7, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 2 недели", {"days": 14, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 5 недель", {"days": 35, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 1 нед", {"days": 7, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 1 день", {"days": 1, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 2 дня", {"days": 2, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 5 дней", {"days": 5, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 3 дн", {"days": 3, "hours": 0, "minutes": 0, "seconds": 0}),
+        ("через 1 час", {"days": 0, "hours": 1, "minutes": 0, "seconds": 0}),
+        ("через 2 часа", {"days": 0, "hours": 2, "minutes": 0, "seconds": 0}),
+        ("через 5 часов", {"days": 0, "hours": 5, "minutes": 0, "seconds": 0}),
+        ("через 2 ч", {"days": 0, "hours": 2, "minutes": 0, "seconds": 0}),
+        ("через 1 минуту", {"days": 0, "hours": 0, "minutes": 1, "seconds": 0}),
+        ("через 2 минуты", {"days": 0, "hours": 0, "minutes": 2, "seconds": 0}),
+        ("через 5 минут", {"days": 0, "hours": 0, "minutes": 5, "seconds": 0}),
+        ("через 10 мин", {"days": 0, "hours": 0, "minutes": 10, "seconds": 0}),
+        ("через 10 м", {"days": 0, "hours": 0, "minutes": 10, "seconds": 0}),
+        ("через 1 секунду", {"days": 0, "hours": 0, "minutes": 0, "seconds": 1}),
+        ("через 2 секунды", {"days": 0, "hours": 0, "minutes": 0, "seconds": 2}),
+        ("через 5 секунд", {"days": 0, "hours": 0, "minutes": 0, "seconds": 5}),
+        ("через 10 сек", {"days": 0, "hours": 0, "minutes": 0, "seconds": 10}),
+    ],
+)
+def test_datetime_unit_declensions_and_abbreviations(text, expected):
+    assert parse_datetime_request(text) == expected
