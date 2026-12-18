@@ -64,13 +64,20 @@ ANSI_SEQUENCES["\x1b[27;2;13~"] = Keys.ControlJ
 ANSI_SEQUENCES["\x1b[27;5;13~"] = Keys.ControlJ
 ANSI_SEQUENCES["\x1b[3;5~"] = Keys.ControlDelete
 
-if os.name == "nt":
+_win32_patch_installed = False
+
+
+def install_win32_key_bindings() -> None:
+    """Идемпотентно установить исправление Ctrl+Backspace / Shift+Enter для Windows-консоли."""
+    global _win32_patch_installed
+    if os.name != "nt" or _win32_patch_installed:
+        return
     try:
         import prompt_toolkit.input.win32 as win32_input
 
         win32_mod: Any = win32_input
-        ConsoleInputReader = win32_mod.ConsoleInputReader
-        _original_event_to_key_presses = ConsoleInputReader._event_to_key_presses
+        console_input_reader = win32_mod.ConsoleInputReader
+        original_event_to_key_presses = console_input_reader._event_to_key_presses
 
         def _event_to_key_presses_with_ctrl_backspace(
             self: Any, event: Any
@@ -85,11 +92,12 @@ if os.name == "nt":
                 return [KeyPress(Keys.ControlW, "")]
             if event.VirtualKeyCode == 13 and shift_pressed:
                 return [KeyPress(Keys.ControlJ, "\n")]
-            return cast(list[KeyPress], _original_event_to_key_presses(self, event))
+            return cast(list[KeyPress], original_event_to_key_presses(self, event))
 
-        cast(Any, ConsoleInputReader)._event_to_key_presses = (
+        cast(Any, console_input_reader)._event_to_key_presses = (
             _event_to_key_presses_with_ctrl_backspace
         )
+        _win32_patch_installed = True
     except Exception:
         pass
 

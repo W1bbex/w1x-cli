@@ -45,6 +45,7 @@ from .models import (
 from .models_ui import choose_model, interactive_config_menu, print_models
 from .prompts import (
     bind_session_state,
+    install_win32_key_bindings,
     read_input,
     secondary_session,
 )
@@ -577,6 +578,7 @@ def main() -> None:
     setup_logging(debug=parsed.debug)
 
     configure_utf8_console()
+    install_win32_key_bindings()
     register_console_ctrl_handler()
 
     if parsed.action != "interactive":
