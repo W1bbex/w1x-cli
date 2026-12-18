@@ -1,6 +1,5 @@
 """Движок генерации ответов модели, стриминг и оркестрация инструментов."""
 import contextvars
-import inspect
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -13,7 +12,6 @@ from ollama import chat
 from . import config as config_mod
 from .config import (
     MAX_TOOL_ROUNDS,
-    get_context_tokens,
     get_keep_alive,
 )
 from .prompt_prep import (
@@ -34,7 +32,7 @@ from .terminal import (
     render_shortcut_reply,
     run_with_spinner,
 )
-from .tools.antigravity import agy_cancellation_scope, ask_antigravity
+from .tools.antigravity import AgyResult, agy_cancellation_scope, ask_antigravity, run_agy_task
 from .tools.datetime_tool import calculate_datetime
 from .tools.math_tool import calculate_expression
 from .tools.registry import (
@@ -43,8 +41,6 @@ from .tools.registry import (
     execute_tool_call,
 )
 from .types import ChatMessage, StatsRecord
-
-_DEFAULT_GET_CONTEXT_TOKENS = get_context_tokens
 
 _ALLOW_ANTIGRAVITY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "w1x_allow_antigravity", default=False
@@ -151,47 +147,6 @@ class _TurnState:
             self.presenter.notice(message)
 
 
-def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
-    """Проверить через inspect.signature, принимает ли вызываемый объект именованный аргумент."""
-    try:
-        sig = inspect.signature(fn)
-    except (ValueError, TypeError):
-        return False
-    return name in sig.parameters or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in sig.parameters.values()
-    )
-
-
-def _call_with_supported_kwargs(
-    fn: Callable[..., Any],
-    *args: Any,
-    **kwargs: Any,
-) -> Any:
-    """Вызвать fn, отфильтровав неподдерживаемые опциональные kwargs по его сигнатуре."""
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        has_var_kw = any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in params.values()
-        )
-        accepted_kwargs = (
-            kwargs
-            if has_var_kw
-            else {k: v for k, v in kwargs.items() if k in params}
-        )
-    except (ValueError, TypeError):
-        accepted_kwargs = {}
-    return fn(*args, **accepted_kwargs)
-
-
-def _resolve_context_tokens() -> int:
-    if get_context_tokens is not _DEFAULT_GET_CONTEXT_TOKENS:
-        return get_context_tokens()
-    return config_mod.get_context_tokens()
-
-
 def _available_tools_for_turn(allow_antigravity: bool) -> list[Callable[..., Any]]:
     if allow_antigravity:
         return list(TOOL_FUNCTIONS)
@@ -230,7 +185,7 @@ def _stream_model_turn(
     on_chunk: Callable[[str, str], None] | None = None,
     *,
     presenter: EnginePresenter | None = None,
-) -> tuple[str, str, list[Any], Any, bool, bool]:
+) -> _StreamResult:
     """Выполнить один потоковый запрос к Ollama и вернуть результат и флаг повтора без tools."""
     active_presenter = presenter if presenter is not None else TerminalEnginePresenter()
     answer = ""
@@ -239,7 +194,7 @@ def _stream_model_turn(
     last_chunk = None
     interrupted = False
     stream = None
-    num_ctx = _resolve_context_tokens()
+    num_ctx = config_mod.get_context_tokens()
     active_chat_tools: list[Callable[..., Any]] | None = None
     if not force_final_answer:
         candidate_tools = _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get())
@@ -304,7 +259,14 @@ def _stream_model_turn(
                 or "tool_calls" in err_lower
             )
         ):
-            return "", "", [], None, False, True
+            return _StreamResult(
+                answer="",
+                thinking="",
+                tool_calls=[],
+                last_chunk=None,
+                interrupted=False,
+                retry_no_tools=True,
+            )
         raise error
     finally:
         if stream is not None:
@@ -315,7 +277,14 @@ def _stream_model_turn(
                 except Exception:
                     pass
 
-    return answer, thinking, tool_calls, last_chunk, interrupted, False
+    return _StreamResult(
+        answer=answer,
+        thinking=thinking,
+        tool_calls=tool_calls,
+        last_chunk=last_chunk,
+        interrupted=interrupted,
+        retry_no_tools=False,
+    )
 
 
 def _escalate_weak_answer(
@@ -340,9 +309,9 @@ def _escalate_weak_answer(
             escalated = active_presenter.run_with_spinner(
                 "Antigravity думает...",
                 lambda: (
-                    "ESCALATE_ERROR: Antigravity отменена пользователем."
+                    AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
                     if cancel_event.is_set()
-                    else ask_antigravity(
+                    else run_agy_task(
                         last_user_text,
                         "\n\n".join(compact_tool_results)[-1200:],
                     )
@@ -352,13 +321,13 @@ def _escalate_weak_answer(
     except KeyboardInterrupt:
         return answer, finalize_stats(aggregate_stats, request_started_ns), True
 
-    if escalated.startswith("ESCALATE_ERROR:"):
-        active_presenter.notice(escalated)
+    if not escalated.ok:
+        active_presenter.notice(escalated.to_tool_text())
         return "", finalize_stats(aggregate_stats, request_started_ns), False
 
     active_presenter.assistant_label("Antigravity ›")
-    active_presenter.assistant_message(escalated)
-    return escalated, finalize_stats(aggregate_stats, request_started_ns), False
+    active_presenter.assistant_message(escalated.text)
+    return escalated.text, finalize_stats(aggregate_stats, request_started_ns), False
 
 
 def _execute_tool_batch(
@@ -389,8 +358,7 @@ def _execute_tool_batch(
                 "Ответь на основе уже полученных данных."
             )
         else:
-            result = _call_with_supported_kwargs(
-                execute_tool_call,
+            result = execute_tool_call(
                 call,
                 allow_antigravity=allow_antigravity,
                 allowed_tools=allowed_tools,
@@ -533,10 +501,9 @@ def _prepare_turn_state(
     )
     initial_tools, tools_dropped = fit_tools_to_context(
         _available_tools_for_turn(allow_antigravity),
-        _resolve_context_tokens(),
+        config_mod.get_context_tokens(),
     )
-    shortcut_reply, working_messages = _call_with_supported_kwargs(
-        prepare_turn_or_shortcut,
+    shortcut_reply, working_messages = prepare_turn_or_shortcut(
         model,
         messages,
         raw_last_user_text,
@@ -584,7 +551,7 @@ def _prepare_turn_state(
 def _prepare_step_context(
     state: _TurnState,
 ) -> tuple[int, list[Callable[..., Any]] | None]:
-    step_num_ctx = _resolve_context_tokens()
+    step_num_ctx = config_mod.get_context_tokens()
     active_tools: list[Callable[..., Any]] | None = None
     if not (state.force_final_answer and not state.followup_tool_functions):
         candidate_active = (
@@ -595,8 +562,7 @@ def _prepare_step_context(
         fitted_active, _ = fit_tools_to_context(candidate_active, step_num_ctx)
         active_tools = fitted_active or None
 
-    state.working_messages, step_notices = _call_with_supported_kwargs(
-        fit_messages_to_budget,
+    state.working_messages, step_notices = fit_messages_to_budget(
         state.working_messages,
         tools=active_tools,
         num_ctx=step_num_ctx,
@@ -616,11 +582,8 @@ def _handle_retry_without_tools(state: _TurnState) -> None:
     )
     state.force_final_answer = True
     state.followup_tool_functions = None
-    if not state.tools_used and _supports_kwarg(
-        prepare_turn_or_shortcut, "include_tool_instructions"
-    ):
-        _, rebuilt = _call_with_supported_kwargs(
-            prepare_turn_or_shortcut,
+    if not state.tools_used:
+        _, rebuilt = prepare_turn_or_shortcut(
             state.model,
             state.messages,
             state.raw_last_user_text,
@@ -848,16 +811,13 @@ def generate_answer(
     try:
         for _attempt in range(max_loop_attempts):
             step_num_ctx, active_tools = _prepare_step_context(state)
-            step = _StreamResult(
-                *_call_with_supported_kwargs(
-                    _stream_model_turn,
-                    model,
-                    state.working_messages,
-                    think_mode,
-                    state.force_final_answer,
-                    state.followup_tool_functions,
-                    presenter=state.presenter,
-                )
+            step = _stream_model_turn(
+                model,
+                state.working_messages,
+                think_mode,
+                state.force_final_answer,
+                state.followup_tool_functions,
+                presenter=state.presenter,
             )
             if step.retry_no_tools:
                 _handle_retry_without_tools(state)

@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from w1x import chat_store, config, key_input, models, prompt_prep, prompts
+from w1x.tools import workspace
 
 
 @pytest.fixture(autouse=True)
@@ -28,10 +29,7 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(models, "ps", lambda: SimpleNamespace(models=[]))
     monkeypatch.setattr(models, "generate", lambda **kwargs: None)
 
-    config.ACTIVE_SESSION_DATA.clear()
-    config.ACTIVE_SESSION_DATA["messages"] = []
-    config.ACTIVE_SESSION_DATA["system_prompt"] = ""
-    config.ACTIVE_FILE_ROOT = None
+    workspace.clear_file_workspace()
     chat_store.reset_session_tracking()
     models.LAST_LIST_ERROR = None
     models._CURRENT_PRELOAD = None
@@ -42,5 +40,5 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     prompts._session = None
     prompts._secondary_session = None
     prompts._last_paste_burst_time = 0.0
-    prompts.set_undo_persist_callback(None)
+    prompts.bind_session_state(None)
     prompt_prep.clear_tool_schema_cache()

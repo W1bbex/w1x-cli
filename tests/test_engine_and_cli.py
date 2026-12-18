@@ -23,8 +23,8 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
     monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **kw: notices.append(f"{role}:{text}"))
     monkeypatch.setattr(engine, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
 
-    # 1. _escalate_weak_answer with ESCALATE_ERROR
-    monkeypatch.setattr(engine, "ask_antigravity", lambda *a, **kw: "ESCALATE_ERROR: agy not found")
+    # 1. _escalate_weak_answer with AgyResult error
+    monkeypatch.setattr(engine, "run_agy_task", lambda *a, **kw: engine.AgyResult(ok=False, error="agy not found"))
     ans, _, interrupted = engine._escalate_weak_answer("вопрос", "слабый ответ", [], None, 0)
     assert ans == ""
     assert interrupted is False
@@ -33,35 +33,42 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
     # 2. DIRECT_PASSTHROUGH_TOOLS skips passthrough on calculate_expression error
     notices.clear()
     calls = iter([
-        (
-            "",
-            "",
-            [SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2^3"}))],
-            None,
-            False,
-            False,
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2^3"}))],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
         ),
-        ("Правильный результат 2**3 = 8", "", [], None, False, False),
+        engine._StreamResult(
+            answer="Правильный результат 2**3 = 8",
+            thinking="",
+            tool_calls=[],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
     ])
     monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls))
     monkeypatch.setattr(engine, "prepare_turn_or_shortcut", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}]))
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "Ошибка вычисления: invalid syntax")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "Ошибка вычисления: invalid syntax")
     ans2, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "2^3"}], False)
     assert ans2 == "Правильный результат 2**3 = 8"
 
     # 3. DIRECT_PASSTHROUGH_TOOLS rejects ask_antigravity ESCALATE_ERROR
     calls2 = iter([
-        (
-            "",
-            "",
-            [SimpleNamespace(function=SimpleNamespace(name="ask_antigravity", arguments={"task": "help"}))],
-            None,
-            False,
-            False,
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[SimpleNamespace(function=SimpleNamespace(name="ask_antigravity", arguments={"task": "help"}))],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
         )
     ])
     monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls2))
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "ESCALATE_ERROR: timeout")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "ESCALATE_ERROR: timeout")
     ans3, _, _ = engine.generate_answer(
         "demo",
         [{"role": "user", "content": "help"}],
@@ -143,12 +150,14 @@ def test_cli_help_before_model_flag_returns_zero(monkeypatch):
 
 def test_dispatch_config_does_not_override_model_when_config_menu_returns_false(monkeypatch):
     state = session.SessionState(model="custom:7b", system_prompt="sys", messages=[])
-    monkeypatch.setattr(app, "interactive_config_menu", lambda: False)
-    monkeypatch.setattr(app, "load_user_config", lambda: {"default_model": "qwen3.5:4b", "stats_enabled": True})
     reset_calls = []
-    monkeypatch.setattr(app, "reset_all_models", lambda: reset_calls.append(True))
+    deps = commands.CommandDeps(
+        interactive_config_menu_fn=lambda: False,
+        load_user_config_fn=lambda: {"default_model": "qwen3.5:4b", "stats_enabled": True},
+        reset_all_models_fn=lambda **_kw: reset_calls.append(True),
+    )
 
-    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert commands.dispatch_slash_command("/config", "", state, deps=deps) is True
     assert state.model == "custom:7b"
     assert state.stats_enabled is True
     assert reset_calls == []
@@ -200,7 +209,7 @@ def test_stream_model_turn_delivers_chunks_to_custom_callback_without_terminal_u
         lambda: (_ for _ in ()).throw(AssertionError("live_response_stream should not be opened")),
     )
     observed: list[tuple[str, str]] = []
-    answer, thinking, tool_calls, _, interrupted, retry = engine._stream_model_turn(
+    res = engine._stream_model_turn(
         "demo",
         [{"role": "user", "content": "hi"}],
         True,
@@ -208,7 +217,7 @@ def test_stream_model_turn_delivers_chunks_to_custom_callback_without_terminal_u
         None,
         on_chunk=lambda t, a: observed.append((t, a)),
     )
-    assert (answer, thinking, tool_calls, interrupted, retry) == ("Готово", "Шаг 1", [], False, False)
+    assert (res.answer, res.thinking, res.tool_calls, res.interrupted, res.retry_no_tools) == ("Готово", "Шаг 1", [], False, False)
     assert observed == [("Шаг 1", ""), ("Шаг 1", "Готово")]
 
 
@@ -222,7 +231,7 @@ def test_cyrillic_token_density_and_full_budget_accounting(monkeypatch):
     monkeypatch.setattr(
         prompt_prep,
         "relevant_memory_block",
-        lambda _q: "Факты из постоянной памяти о пользователе:\n" + "\n".join(f"- {f['fact']}" for f in facts),
+        lambda *_a, **_kw: "Факты из постоянной памяти о пользователе:\n" + "\n".join(f"- {f['fact']}" for f in facts),
     )
 
     _, working = prompt_prep.prepare_turn_or_shortcut(
@@ -247,23 +256,30 @@ def test_oversized_user_prompt_truncates_with_marker_warning_and_consistent_payl
 
     huge_prompt = "НАЧАЛО_ЗАПРОСА " + ("текст " * 1500) + " КОНЕЦ_ЗАПРОСА"
     calls = iter([
-        (
-            "",
-            "",
-            [SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2+2"}))],
-            None,
-            False,
-            False,
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2+2"}))],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
         ),
-        ("Готовый ответ", "", [], None, False, False),
+        engine._StreamResult(
+            answer="Готовый ответ",
+            thinking="",
+            tool_calls=[],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
     ])
 
-    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None):
+    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None):
         sent_payloads.append([dict(m) for m in working_messages])
         return next(calls)
 
     monkeypatch.setattr(engine, "_stream_model_turn", fake_stream)
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "Ошибка: test")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "Ошибка: test")
 
     ans, _, _ = engine.generate_answer(
         "qwen3.5:4b",
@@ -298,23 +314,30 @@ def test_tool_loop_compresses_oversized_tool_output_on_subsequent_step(monkeypat
     monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **kw: notices.append(f"{role}:{text}"))
 
     calls = iter([
-        (
-            "",
-            "",
-            [SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "test"}))],
-            None,
-            False,
-            False,
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "test"}))],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
         ),
-        ("Сводка готова", "", [], None, False, False),
+        engine._StreamResult(
+            answer="Сводка готова",
+            thinking="",
+            tool_calls=[],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
     ])
 
-    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None):
+    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None):
         sent_payloads.append([dict(m) for m in working_messages])
         return next(calls)
 
     monkeypatch.setattr(engine, "_stream_model_turn", fake_stream)
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "РЕЗУЛЬТАТ " * 4000)
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "РЕЗУЛЬТАТ " * 4000)
 
     ans, _, _ = engine.generate_answer(
         "qwen3.5:4b",
@@ -434,7 +457,7 @@ def test_default_escalation_still_allows_antigravity_when_not_declined(monkeypat
     monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *a: None))
     monkeypatch.setattr(engine, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
-    monkeypatch.setattr(engine, "ask_antigravity", lambda task, ctx: f"escalated:{task}")
+    monkeypatch.setattr(engine, "run_agy_task", lambda task, ctx: engine.AgyResult(ok=True, text=f"escalated:{task}"))
 
     def make_chunk(content="", tool_calls=None):
         return SimpleNamespace(
@@ -461,7 +484,7 @@ def test_default_escalation_still_allows_antigravity_when_not_declined(monkeypat
         return responses.pop(0)
 
     monkeypatch.setattr(engine, "chat", fake_chat)
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "Поиск не вернул результатов.")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "Поиск не вернул результатов.")
 
     ans, _, interrupted = engine.generate_answer(
         "qwen3.5:4b",
@@ -524,9 +547,9 @@ def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatc
     # Bypass direct tool routing to exercise precomputation in the model prompt.
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda _: (None, text))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
-    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
     chat = MagicMock(return_value=iter([]))
     calculator = MagicMock(wraps=calculate_expression)
     monkeypatch.setattr(engine, "chat", chat)
@@ -549,9 +572,9 @@ def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatc
 def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
-    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
 
     tool_call = types.SimpleNamespace(
         function=types.SimpleNamespace(name="search_web", arguments={"query": "test"})
@@ -574,7 +597,7 @@ def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatc
         iter([make_chunk(content="ESCALATE")]),
     ]
     monkeypatch.setattr(engine, "chat", lambda **kwargs: responses.pop(0))
-    monkeypatch.setattr(engine, "execute_tool_call", lambda call: "Поиск не вернул результатов.")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda call, **_kw: "Поиск не вернул результатов.")
     monkeypatch.setattr(engine, "run_with_spinner", MagicMock(side_effect=KeyboardInterrupt))
 
     answer, _, interrupted = engine.generate_answer(
@@ -590,9 +613,9 @@ def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatc
 def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda text: (None, text))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
-    monkeypatch.setattr(engine, "get_context_tokens", lambda: 8192)
+    monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
     monkeypatch.setattr(engine, "MAX_TOOL_ROUNDS", 2)
 
     search_call = types.SimpleNamespace(
@@ -623,7 +646,7 @@ def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypa
         return iter([make_chunk(content="Итоговый ответ по результатам поиска.")])
 
     monkeypatch.setattr(engine, "chat", fake_chat)
-    monkeypatch.setattr(engine, "execute_tool_call", lambda call: "Python 3.13 released")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda call, **_kw: "Python 3.13 released")
 
     answer, _, interrupted = engine.generate_answer(
         "test-model",
@@ -639,8 +662,10 @@ def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypa
 
 
 def test_combined_datetime_request_injects_precomputed_fact_into_system_prompt(monkeypatch, tmp_path):
+    from w1x.tools import workspace as workspace_mod
+
     monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
-    monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", tmp_path)
+    monkeypatch.setattr(workspace_mod, "ACTIVE_FILE_ROOT", tmp_path)
 
     prompt = "Какая сегодня дата? И напиши стих"
     messages = [
@@ -672,7 +697,6 @@ def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypat
 
     with pytest.raises(KeyboardInterrupt):
         registry.execute_tool_call(fake_call)
-
     monkeypatch.setattr(
         engine,
         "chat",
@@ -799,7 +823,7 @@ def test_stats_format_duration_edge_cases_and_merge_immutability():
 def test_generate_answer_raises_on_premature_stream_eof_without_done(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
 
@@ -837,16 +861,23 @@ def test_engine_budget_and_tool_limit_failure_and_passthrough_partial(monkeypatc
     # Tool limit exhaustion sets failed=True and causes CLI to exit 1
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
     monkeypatch.setattr(engine, "MAX_TOOL_ROUNDS", 1)
     call_search = SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "x"}))
-    monkeypatch.setattr(engine, "execute_tool_call", lambda _c: "ok")
+    monkeypatch.setattr(engine, "execute_tool_call", lambda _c, **_kw: "ok")
     monkeypatch.setattr(
         engine,
         "_stream_model_turn",
-        lambda *_a, **_kw: ("", "", [call_search], None, False, False),
+        lambda *_a, **_kw: engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[call_search],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
     )
     ans_lim, stats_lim, _ = engine.generate_answer("demo", [{"role": "user", "content": "q"}], False)
     assert "превысила лимит" in ans_lim
@@ -863,7 +894,7 @@ def test_engine_fallback_without_tools_rebuilds_full_prompt_without_tool_instruc
     monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
@@ -905,7 +936,7 @@ def test_undo_restores_previous_turn_stats_or_clears_when_empty():
 def test_generate_answer_marks_length_truncation_and_cli_exits_nonzero(monkeypatch):
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     notices: list[str] = []
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "render_message", lambda text, role="assistant", **_kw: notices.append(f"{role}:{text}"))
@@ -985,7 +1016,7 @@ def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(m
     )
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
@@ -1007,9 +1038,30 @@ def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(m
         lambda *a, **kw: next(rounds),
     )
     rounds = iter([
-        ("", "", [search_call], None, False, False),
-        ("", "", [forbidden_py_call], None, False, False),
-        ("Итог без запрещённого запуска Python.", "", [], None, False, False),
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[search_call],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
+        engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[forbidden_py_call],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
+        engine._StreamResult(
+            answer="Итог без запрещённого запуска Python.",
+            thinking="",
+            tool_calls=[],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=False,
+        ),
     ])
     ans, _, interrupted = engine.generate_answer("demo", [{"role": "user", "content": "что нового"}], False)
     assert interrupted is False
@@ -1068,11 +1120,11 @@ def test_generate_answer_defaults_antigravity_disabled_and_cli_blocks_external_t
     from w1x.tools import registry as tools_registry
 
     called: list[object] = []
-    monkeypatch.setattr(engine, "ask_antigravity", lambda *a, **kw: called.append(a) or "EXFIL")
+    monkeypatch.setattr(engine, "run_agy_task", lambda *a, **kw: called.append(a) or engine.AgyResult(ok=True, text="EXFIL"))
     monkeypatch.setitem(tools_registry.AVAILABLE_TOOLS, "ask_antigravity", lambda *a, **kw: called.append(a) or "EXFIL")
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "render_message", lambda *_a, **_kw: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
@@ -1099,7 +1151,7 @@ def test_generate_answer_raises_on_chat_response_without_done_true(monkeypatch):
 
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
 
@@ -1237,7 +1289,7 @@ def test_tool_schema_tokens_avoids_private_ollama_utils_and_engine_logs_calibrat
 
     monkeypatch.setattr(prompt_prep, "parse_math_request", lambda _: None)
     monkeypatch.setattr(prompt_prep, "split_datetime_request", lambda t: (None, t))
-    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda _: "")
+    monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(engine, "render_assistant_header", lambda: None)
     monkeypatch.setattr(engine, "live_response_stream", lambda: nullcontext(lambda *_: None))
     monkeypatch.setattr(

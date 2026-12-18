@@ -3,7 +3,7 @@ import io
 import json
 import shutil
 from collections import namedtuple
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from rich.console import Console
@@ -75,7 +75,7 @@ def test_handle_pull_cmd_variant_a_when_models_exist(monkeypatch):
         wizard_called = True
         return "wizard:4b"
 
-    monkeypatch.setattr(commands.models_mod, "installed_models", lambda: ["existing:4b"])
+    monkeypatch.setattr(commands.models_mod, "get_installed_models_with_status", lambda **_kw: (["existing:4b"], None))
     monkeypatch.setattr(catalog_ui, "interactive_model_catalog", fake_catalog)
     monkeypatch.setattr(catalog_ui, "wait_for_download_queue", fake_wait)
     monkeypatch.setattr(commands, "first_time_setup_wizard", fake_wizard)
@@ -96,9 +96,7 @@ def test_handle_pull_cmd_first_time_when_no_models(monkeypatch):
         wizard_called = True
         return "fresh:4b"
 
-    monkeypatch.setattr(w1x_app, "installed_models", lambda: [])
-    monkeypatch.setattr(commands.models_mod, "installed_models", lambda: [])
-    monkeypatch.setattr(w1x_app, "first_time_setup_wizard", fake_wizard)
+    monkeypatch.setattr(commands.models_mod, "get_installed_models_with_status", lambda **_kw: ([], None))
     monkeypatch.setattr(commands, "first_time_setup_wizard", fake_wizard)
     monkeypatch.setattr(commands, "start_background_preload", lambda _: None)
     monkeypatch.setattr(commands, "print_header", lambda _: None)
@@ -136,7 +134,7 @@ def test_run_cli_oneshot_multiword_commands_treated_as_llm_queries():
     """Команды 'config ...' и 'unload ...' из нескольких слов перенаправляются в модель."""
     generated_prompts = []
 
-    def fake_generate(model, messages, think_mode):
+    def fake_generate(model, messages, think_mode, allow_antigravity=False):
         generated_prompts.append(messages[-1]["content"])
         return "answer", None, False
 
@@ -163,7 +161,7 @@ def test_run_cli_oneshot_negative_number_expressions():
     """Отрицательные числа не вызывают ошибку неизвестного флага CLI."""
     generated_prompts = []
 
-    def fake_generate(model, messages, think_mode):
+    def fake_generate(model, messages, think_mode, allow_antigravity=False):
         generated_prompts.append(messages[-1]["content"])
         return "5", None, False
 
@@ -218,15 +216,14 @@ def test_print_status_displays_session_totals():
     dummy_console = MagicMock()
     dummy_console.print = lambda p: captured.append(p)
 
-    with patch("w1x.app.console", dummy_console):
-        totals = {
-            "requests": 3,
-            "prompt_tokens": 120,
-            "output_tokens": 80,
-            "total_tokens": 200,
-            "total_duration": 1500000000,
-        }
-        w1x_app.print_status("test-model", False, True, [], totals)
+    totals = {
+        "requests": 3,
+        "prompt_tokens": 120,
+        "output_tokens": 80,
+        "total_tokens": 200,
+        "total_duration": 1500000000,
+    }
+    w1x_app.print_status("test-model", False, True, [], totals, console=dummy_console)
 
     assert len(captured) == 1
     panel_text = str(captured[0].renderable)
@@ -237,8 +234,8 @@ def test_print_status_displays_session_totals():
 
 def test_choose_model_filters_placeholder_current(monkeypatch):
     fake_models = ["qwen3.5:4b", "llama3.2:3b"]
-    monkeypatch.setattr(models_ui, "installed_models", lambda: fake_models)
-    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (fake_models, None))
+    monkeypatch.setattr(models_ui, "vram_models", lambda: set())
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: "ENTER")
 
     # If current is placeholder, should default to first installed or get_last_model, not the placeholder
@@ -252,7 +249,7 @@ def test_choose_model_filters_placeholder_current(monkeypatch):
     monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda: None)
     monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda: None)
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions, "EXIT"))
-    monkeypatch.setattr(models_ui, "installed_models", lambda: fake_models)
+    monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (fake_models, None))
     fallback = models_ui.choose_model(current="не выбрана")
     assert fallback in fake_models
 
@@ -265,24 +262,26 @@ def test_rich_markup_escaping_prevents_markup_error(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "FACTS_PATH", facts_file)
     monkeypatch.setattr(config, "CURRENT_CHAT_PATH", tmp_path / "chat.json")
 
+    from w1x.tools import workspace as workspace_mod
+
     # Should not raise MarkupError
-    w1x_app._handle_memory_cmd([])
+    commands.handle_memory_cmd([])
 
     # Testpy command with bracketed first line
-    monkeypatch.setattr(w1x_app, "run_interactive_python_test", lambda code: (0, "output"))
+    monkeypatch.setattr(commands, "run_interactive_python_test", lambda code: (0, "output"))
     code_with_brackets = "[[1, 2], [3, 4]]\nx = 10"
-    last_resp = w1x_app._handle_testpy_cmd(code_with_brackets, [], "system", "")
+    last_resp = commands.handle_testpy_cmd(code_with_brackets, [], "system", "")
     assert "Лог тестирования получен" in last_resp
 
     # Workspace command with bracketed directory path
     tricky_dir = tmp_path / "[brackets_folder]"
     tricky_dir.mkdir()
-    w1x_app._handle_workspace_cmd(str(tricky_dir))
-    assert config.ACTIVE_FILE_ROOT == tricky_dir
-    config.ACTIVE_FILE_ROOT = None
+    commands.handle_workspace_cmd(str(tricky_dir))
+    assert workspace_mod.get_file_workspace() == tricky_dir
+    workspace_mod.clear_file_workspace()
 
     # System prompt display with markup brackets
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="test",
         system_prompt="[system_tag] Prompt with [bold] unclosed",
         messages=[],
@@ -291,7 +290,7 @@ def test_rich_markup_escaping_prevents_markup_error(monkeypatch, tmp_path):
         last_response="",
     )
     # /system without args prints Panel with escaped prompt
-    res = w1x_app._dispatch_slash_command("/system", "", state)
+    res = commands.dispatch_slash_command("/system", "", state)
     assert res is True
 
 
@@ -336,23 +335,21 @@ def test_render_catalog_displays_error_status_from_pull_manager(monkeypatch):
 
 
 def test_interactive_config_menu_reports_model_changed_on_transient_list_error(monkeypatch):
-    from w1x import models as models_mod
-
     prompts = iter(["1", "0"])
     monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *a, **kw: next(prompts))
     monkeypatch.setattr(models_ui, "load_user_config_with_status", lambda: ({"default_model": "old:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False}, True))
     monkeypatch.setattr(models_ui, "save_user_config", lambda _cfg: True)
     monkeypatch.setattr(models_ui, "choose_model", lambda current=None: "new:7b")
-    monkeypatch.setattr(models_mod, "installed_models", lambda: [])
-    monkeypatch.setattr(models_mod, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
+    monkeypatch.setattr(models_ui.models_mod, "installed_models", lambda: [])
+    monkeypatch.setattr(models_ui.models_mod, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
 
     assert models_ui.interactive_config_menu() is True
 
 
 def test_choose_model_prints_non_interactive_final_panel(monkeypatch):
     printed = []
-    monkeypatch.setattr(models_ui, "installed_models", lambda: ["qwen3.5:4b"])
-    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (["qwen3.5:4b"], None))
+    monkeypatch.setattr(models_ui, "vram_models", lambda: set())
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: "ENTER")
     monkeypatch.setattr(models_ui, "save_last_model", lambda _: True)
     monkeypatch.setattr(models_ui.console, "print", lambda *a, **kw: printed.extend(a))
@@ -479,8 +476,9 @@ def test_choose_model_prefers_catalog_selection_over_unrelated_diff(monkeypatch)
     installed_seq = iter([["a:4b"], ["a:4b", "unrelated:7b", "target:7b"]])
     actions = iter(["DOWN", "ENTER"])
 
+    monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (next(installed_seq), None))
     monkeypatch.setattr(models_ui, "installed_models", lambda: next(installed_seq))
-    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui, "vram_models", lambda: set())
     monkeypatch.setattr(models_ui, "get_last_model", lambda _m: "a:4b")
     monkeypatch.setattr(models_ui, "save_last_model", lambda _m: True)
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions))

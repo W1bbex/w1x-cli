@@ -2,7 +2,18 @@
 import os
 from pathlib import Path
 
-from .. import config
+ACTIVE_FILE_ROOT: Path | None = None
+
+
+def get_file_workspace() -> Path | None:
+    """Вернуть текущую корневую директорию workspace."""
+    return ACTIVE_FILE_ROOT
+
+
+def clear_file_workspace() -> None:
+    """Сбросить выбранную корневую директорию workspace."""
+    global ACTIVE_FILE_ROOT
+    ACTIVE_FILE_ROOT = None
 
 _EXCLUDED_WORKSPACE_DIRS = {
     ".git",
@@ -41,19 +52,20 @@ def _is_path_allowed(path: Path, root: Path) -> bool:
 
 
 def set_file_workspace(path_text: str) -> Path:
-    """Установить корневую директорию workspace в config."""
+    """Установить корневую директорию workspace."""
+    global ACTIVE_FILE_ROOT
     cleaned = str("" if path_text is None else path_text).strip()
     if not cleaned:
         raise ValueError("Укажите путь к папке проекта.")
     path = Path(cleaned).expanduser().resolve(strict=True)
     if not path.is_dir():
         raise ValueError("Указанный путь не является папкой.")
-    config.ACTIVE_FILE_ROOT = path
+    ACTIVE_FILE_ROOT = path
     return path
 
 
 def _safe_workspace_path(relative_path: str) -> Path:
-    root = config.ACTIVE_FILE_ROOT
+    root = ACTIVE_FILE_ROOT
     if root is None:
         raise ValueError("Папка проекта не выбрана. Используй /workspace ПУТЬ.")
     raw_path = Path(str(relative_path or "."))
@@ -73,7 +85,7 @@ def _safe_workspace_path(relative_path: str) -> Path:
 
 def list_project_files(relative_path: str = ".") -> str:
     """Вывести список файлов внутри выбранного workspace (до 200 записей)."""
-    root = config.ACTIVE_FILE_ROOT
+    root = ACTIVE_FILE_ROOT
     try:
         directory = _safe_workspace_path(relative_path)
     except Exception as error:
@@ -136,7 +148,7 @@ def list_project_files(relative_path: str = ".") -> str:
 
 def read_project_file(relative_path: str) -> str:
     """Прочитать текстовый файл из workspace (до 2 МБ и до 16000 символов)."""
-    root = config.ACTIVE_FILE_ROOT
+    root = ACTIVE_FILE_ROOT
     try:
         path = _safe_workspace_path(relative_path)
     except Exception as error:

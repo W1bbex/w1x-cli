@@ -1,20 +1,18 @@
 """Диспетчер и обработчики слэш-команд интерактивного чата W1x."""
-import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
-from . import config
+from . import chat_store, config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
     SaveChatResult,
-    consume_conflict_notice,
     get_active_chat_path,
     save_chat,
-    save_current_chat,
 )
 from .clipboard import copy_to_clipboard
 from .config import is_stats_enabled, load_user_config
@@ -38,48 +36,46 @@ from .session import (
 from .terminal import console, print_stats, render_message
 from .testpy import inspect_latest_python_code, run_interactive_python_test
 from .tools.antigravity import redact_secrets
-from .tools.workspace import set_file_workspace
+from .tools.workspace import clear_file_workspace, get_file_workspace, set_file_workspace
 from .types import ChatMessage
 
-_DEFAULT_SAVE_CURRENT_CHAT = save_current_chat
-_DEFAULT_CONSUME_CONFLICT_NOTICE = consume_conflict_notice
 
+@dataclass(frozen=True)
+class CommandDeps:
+    """Явные зависимости обработчиков слэш-команд (None берётся из модуля-владельца)."""
 
-def _app_attr(name: str, fallback: Any) -> Any:
-    app_mod = sys.modules.get("w1x.app")
-    if app_mod is not None and hasattr(app_mod, name):
-        return getattr(app_mod, name)
-    return fallback
+    console: Any | None = None
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None
+    load_user_config_fn: Callable[[], Any] | None = None
+    interactive_config_menu_fn: Callable[[], Any] | None = None
+    installed_models_fn: Callable[[], list[str]] | None = None
+    reset_all_models_fn: Callable[..., Any] | None = None
+    start_background_preload_fn: Callable[[str], Any] | None = None
+    print_header_fn: Callable[[str], Any] | None = None
+    print_help_fn: Callable[[], Any] | None = None
+    print_models_fn: Callable[[Sequence[str]], Any] | None = None
+    print_status_fn: Callable[..., Any] | None = None
+    print_tools_panel_fn: Callable[[], Any] | None = None
+    copy_to_clipboard_fn: Callable[[str], Any] | None = None
+    run_testpy_fn: Callable[[str], tuple[int, str]] | None = None
+    wizard_fn: Callable[[], str | None] | None = None
+    pull_manager: Any | None = None
+    choose_model_fn: Callable[..., str | None] | None = None
 
 
 def _persist_chat_in_cmd(
     system_prompt: str,
     messages: Sequence[ChatMessage],
     save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
+    *,
+    target_console: Any | None = None,
 ) -> bool:
-    if save_chat_fn is not None:
-        return persist_session_chat(
-            system_prompt,
-            messages,
-            save_fn=save_chat_fn,
-            consume_notice_fn=consume_conflict_notice,
-            console=console,
-        )
-    save_fn = (
-        save_current_chat
-        if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
-        else _app_attr("save_current_chat", save_current_chat)
-    )
-    use_default = (
-        save_fn is _DEFAULT_SAVE_CURRENT_CHAT
-        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
-    )
     return persist_session_chat(
         system_prompt,
         messages,
-        save_fn=None if use_default else save_fn,
-        consume_notice_fn=consume_conflict_notice,
-        console=console,
+        save_fn=save_chat_fn,
+        consume_notice_fn=chat_store.consume_conflict_notice,
+        console=console if target_console is None else target_console,
     )
 
 
@@ -120,15 +116,16 @@ def print_tools_panel() -> None:
 
 
 def handle_workspace_cmd(argument: str) -> None:
+    current_root = get_file_workspace()
     if not argument:
         console.print(
-            f"[dim]Текущая папка: {escape_markup(str(config.ACTIVE_FILE_ROOT)) if config.ACTIVE_FILE_ROOT else 'не выбрана'}[/dim]\n"
+            f"[dim]Текущая папка: {escape_markup(str(current_root)) if current_root else 'не выбрана'}[/dim]\n"
             "Используй: [cyan]/workspace C:\\путь\\к\\проекту[/cyan] "
             "или [cyan]/workspace off[/cyan]"
         )
         return
     if argument.casefold() in {"off", "none", "выкл"}:
-        config.ACTIVE_FILE_ROOT = None
+        clear_file_workspace()
         console.print("[green]Доступ к папке проекта отключён.[/green]")
         return
     try:
@@ -217,6 +214,7 @@ def handle_testpy_cmd(
     *,
     can_persist: bool = True,
     save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
+    run_testpy_fn: Callable[[str], tuple[int, str]] | None = None,
 ) -> str:
     if argument:
         code_to_test = argument
@@ -238,7 +236,7 @@ def handle_testpy_cmd(
     first_line = code_to_test.splitlines()[0][:60]
     console.print(f"[dim]Тестирую Python-код ({lines_count} строк: '{escape_markup(first_line)}')...[/dim]")
 
-    test_runner = _app_attr("run_interactive_python_test", run_interactive_python_test)
+    test_runner = run_testpy_fn or run_interactive_python_test
     exit_code, log_content = test_runner(code_to_test)
     if exit_code == 0:
         console.print("[green]✓ Тестирование завершено (код 0). Результат сохранён в диалог.[/green]")
@@ -270,32 +268,37 @@ def handle_testpy_cmd(
     return messages[-1]["content"]
 
 
-def handle_pull_cmd(argument: str, model: str) -> str:
+def handle_pull_cmd(
+    argument: str,
+    model: str,
+    *,
+    installed_models_fn: Callable[[], list[str]] | None = None,
+    wizard_fn: Callable[[], str | None] | None = None,
+    start_background_preload_fn: Callable[[str], Any] | None = None,
+    print_header_fn: Callable[[str], Any] | None = None,
+    pull_manager: Any | None = None,
+) -> str:
     models_to_pull = argument.split()
     if not models_to_pull:
-        inst_fn = _app_attr("installed_models", models_mod.installed_models)
-        if inst_fn is models_mod.installed_models and models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
-            installed, list_err = models_mod.get_installed_models_with_status()
-        else:
-            installed = inst_fn()
+        if installed_models_fn is not None:
+            installed = installed_models_fn()
             list_err = None if installed else models_mod.LAST_LIST_ERROR
+        else:
+            installed, list_err = models_mod.get_installed_models_with_status()
         if not installed:
             if list_err is not None:
                 return model
-            wizard_fn = _app_attr("first_time_setup_wizard", first_time_setup_wizard)
-            downloaded = wizard_fn()
+            downloaded = (wizard_fn or first_time_setup_wizard)()
             if downloaded:
                 model = downloaded
-                preload_fn = _app_attr("start_background_preload", start_background_preload)
-                preload_fn(model)
-                header_fn = _app_attr("print_header", print_header)
-                header_fn(model)
+                (start_background_preload_fn or start_background_preload)(model)
+                (print_header_fn or print_header)(model)
         else:
             from .catalog_ui import interactive_model_catalog, wait_for_download_queue
             interactive_model_catalog()
             wait_for_download_queue()
     else:
-        pull_mgr = _app_attr("GLOBAL_PULL_MANAGER", GLOBAL_PULL_MANAGER)
+        pull_mgr = pull_manager if pull_manager is not None else GLOBAL_PULL_MANAGER
         pull_mgr.run_cli_pull(models_to_pull)
     return model
 
@@ -307,14 +310,33 @@ def dispatch_slash_command(
     run_agy_turn_fn: Callable[[str, str, SessionState], None] | None = None,
     *,
     save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
+    deps: CommandDeps | None = None,
 ) -> bool:
     """Обработать встроенную слэш-команду и вернуть True, если ход завершён."""
+    d = deps or CommandDeps()
+    out = d.console if d.console is not None else console
+    eff_save_chat = save_chat_fn if save_chat_fn is not None else d.save_chat_fn
+    eff_load_cfg = d.load_user_config_fn or load_user_config
+    eff_cfg_menu = d.interactive_config_menu_fn or interactive_config_menu
+    eff_installed = d.installed_models_fn or models_mod.installed_models
+    eff_reset_models = d.reset_all_models_fn or reset_all_models
+    eff_preload = d.start_background_preload_fn or start_background_preload
+    eff_header = d.print_header_fn or print_header
+    eff_help = d.print_help_fn or (lambda: print_help(console=out))
+    eff_print_models = d.print_models_fn or print_models
+    eff_print_status = d.print_status_fn or (
+        lambda model, think, stats, msgs, totals: print_status(
+            model, think, stats, msgs, totals, console=out
+        )
+    )
+    eff_tools_panel = d.print_tools_panel_fn or print_tools_panel
+    eff_copy = d.copy_to_clipboard_fn or copy_to_clipboard
+    eff_choose_model = d.choose_model_fn or choose_model
+
     def _run_config_and_sync() -> None:
-        load_cfg = _app_attr("load_user_config", load_user_config)
-        before_stats = is_stats_enabled(load_cfg())
-        cfg_menu = _app_attr("interactive_config_menu", interactive_config_menu)
-        model_explicitly_changed = cfg_menu()
-        updated_cfg = load_cfg()
+        before_stats = is_stats_enabled(eff_load_cfg())
+        model_explicitly_changed = eff_cfg_menu()
+        updated_cfg = eff_load_cfg()
         after_stats = is_stats_enabled(updated_cfg)
         if after_stats != before_stats or not state.stats_session_override:
             state.stats_enabled = after_stats
@@ -326,29 +348,24 @@ def dispatch_slash_command(
             and configured_model != state.model
             and model_explicitly_changed is not False
         ):
-            reset_fn = _app_attr("reset_all_models", reset_all_models)
-            reset_fn()
+            eff_reset_models()
             state.model = configured_model
-            preload_fn = _app_attr("start_background_preload", start_background_preload)
-            preload_fn(state.model)
-            header_fn = _app_attr("print_header", print_header)
-            header_fn(state.model)
+            eff_preload(state.model)
+            eff_header(state.model)
 
     simple_commands: dict[str, Callable[[], object]] = {
-        "/help": lambda: _app_attr("print_help", print_help)(),
-        "/?": lambda: _app_attr("print_help", print_help)(),
+        "/help": eff_help,
+        "/?": eff_help,
         "/config": _run_config_and_sync,
         "/settings": _run_config_and_sync,
         "/настройки": _run_config_and_sync,
-        "/unload": lambda: reset_all_models(show_message=True),
-        "/free": lambda: reset_all_models(show_message=True),
-        "/models": lambda: _app_attr("print_models", print_models)(
-            _app_attr("installed_models", models_mod.installed_models)()
-        ),
-        "/tools": lambda: _app_attr("print_tools_panel", print_tools_panel)(),
+        "/unload": lambda: eff_reset_models(show_message=True),
+        "/free": lambda: eff_reset_models(show_message=True),
+        "/models": lambda: eff_print_models(eff_installed()),
+        "/tools": eff_tools_panel,
         "/workspace": lambda: handle_workspace_cmd(argument),
         "/memory": lambda: handle_memory_cmd(state.messages, argument),
-        "/status": lambda: _app_attr("print_status", print_status)(
+        "/status": lambda: eff_print_status(
             state.model,
             state.think_mode,
             state.stats_enabled,
@@ -361,50 +378,58 @@ def dispatch_slash_command(
         return True
 
     if command in {"/pull", "/download", "/скачать"}:
-        state.model = handle_pull_cmd(argument, state.model)
+        state.model = handle_pull_cmd(
+            argument,
+            state.model,
+            installed_models_fn=d.installed_models_fn,
+            wizard_fn=d.wizard_fn,
+            start_background_preload_fn=d.start_background_preload_fn,
+            print_header_fn=d.print_header_fn,
+            pull_manager=d.pull_manager,
+        )
         return True
 
     if command == "/model":
-        selected = choose_model(current=state.model)
+        selected = eff_choose_model(current=state.model)
         if selected is not None and selected != state.model:
-            reset_all_models()
+            eff_reset_models()
             state.model = selected
-            start_background_preload(state.model)
-            print_header(state.model)
+            eff_preload(state.model)
+            eff_header(state.model)
         return True
 
     if command in {"/new", "/clear"}:
         state.reset_context()
         saved = True
         if state.chat_loaded_ok:
-            saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
+            saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
         if saved:
-            console.print("[green]Новый диалог начат.[/green]")
+            out.print("[green]Новый диалог начат.[/green]")
         else:
-            console.print("[yellow]Новый диалог начат только в памяти текущей сессии.[/yellow]")
+            out.print("[yellow]Новый диалог начат только в памяти текущей сессии.[/yellow]")
         return True
 
     if command == "/cls":
-        console.clear()
-        print_header(state.model)
+        out.clear()
+        eff_header(state.model)
         return True
 
     if command == "/stats":
         state.stats_enabled = not state.stats_enabled
         state.stats_session_override = True
         label = "включена" if state.stats_enabled else "выключена"
-        console.print(f"[green]Статистика {label}.[/green]")
+        out.print(f"[green]Статистика {label}.[/green]")
         if state.stats_enabled:
             print_stats(state.last_stats)
         return True
 
     if command == "/agy":
         if not argument:
-            console.print("[dim]Используй: /agy задача для старшей модели[/dim]")
+            out.print("[dim]Используй: /agy задача для старшей модели[/dim]")
         elif run_agy_turn_fn is not None:
             run_agy_turn_fn(argument, argument, state)
         else:
-            console.print("[yellow]Эскалация Antigravity недоступна в текущем контексте.[/yellow]")
+            out.print("[yellow]Эскалация Antigravity недоступна в текущем контексте.[/yellow]")
         return True
 
     if command == "/think":
@@ -418,21 +443,20 @@ def dispatch_slash_command(
 
     if command == "/system":
         if not argument:
-            console.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
+            out.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
         else:
             state.system_prompt = argument
             if state.messages and state.messages[0].get("role") == "system":
                 state.messages[0] = {"role": "system", "content": state.system_prompt}
             else:
                 state.messages.insert(0, {"role": "system", "content": state.system_prompt})
-            state.sync_active_data()
             saved = True
             if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
             if saved:
-                console.print("[green]Системная инструкция обновлена.[/green]")
+                out.print("[green]Системная инструкция обновлена.[/green]")
             else:
-                console.print("[yellow]Системная инструкция обновлена только в памяти сессии.[/yellow]")
+                out.print("[yellow]Системная инструкция обновлена только в памяти сессии.[/yellow]")
         return True
 
     if command == "/copy":
@@ -441,14 +465,13 @@ def dispatch_slash_command(
             state.last_response,
         )
         if not resp_to_copy:
-            console.print("[dim]Ответа для копирования пока нет.[/dim]")
+            out.print("[dim]Ответа для копирования пока нет.[/dim]")
             return True
         try:
-            copy_fn = _app_attr("copy_to_clipboard", copy_to_clipboard)
-            copy_fn(resp_to_copy)
-            console.print("[green]Последний ответ скопирован.[/green]")
+            eff_copy(resp_to_copy)
+            out.print("[green]Последний ответ скопирован.[/green]")
         except Exception as error:
-            console.print(f"[red]Не удалось скопировать: {escape_markup(str(error))}[/red]")
+            out.print(f"[red]Не удалось скопировать: {escape_markup(str(error))}[/red]")
         return True
 
     if command == "/testpy":
@@ -458,29 +481,30 @@ def dispatch_slash_command(
             state.system_prompt,
             state.last_response,
             can_persist=state.chat_loaded_ok,
-            save_chat_fn=save_chat_fn,
+            save_chat_fn=eff_save_chat,
+            run_testpy_fn=d.run_testpy_fn,
         )
         return True
 
     if command == "/save":
         try:
             path = save_chat(state.messages, argument)
-            console.print(f"[green]Диалог сохранён:[/green] {escape_markup(str(path))}")
+            out.print(f"[green]Диалог сохранён:[/green] {escape_markup(str(path))}")
         except Exception as error:
-            console.print(f"[red]Не удалось сохранить: {escape_markup(str(error))}[/red]")
+            out.print(f"[red]Не удалось сохранить: {escape_markup(str(error))}[/red]")
         return True
 
     if command == "/undo":
         if state.undo_turn():
             saved = True
             if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn=save_chat_fn)
+                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
             if saved:
-                console.print("[green]Последний ход удалён.[/green]")
+                out.print("[green]Последний ход удалён.[/green]")
             else:
-                console.print("[yellow]Последний ход удалён только в памяти сессии.[/yellow]")
+                out.print("[yellow]Последний ход удалён только в памяти сессии.[/yellow]")
         else:
-            console.print("[dim]Удалять нечего.[/dim]")
+            out.print("[dim]Удалять нечего.[/dim]")
         return True
 
     return False

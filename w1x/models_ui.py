@@ -29,9 +29,7 @@ from .models import (
     normalize_model_tag,
     reset_all_models,
     resolve_installed_model,
-    running_models,
     save_last_model,
-    unload_all_models,
     vram_models,
 )
 from .prompts import secondary_session
@@ -44,16 +42,10 @@ def installed_models() -> list[str]:
     return models_mod.installed_models()
 
 
-_DEFAULT_UI_INSTALLED_MODELS = installed_models
-_DEFAULT_UI_RUNNING_MODELS = running_models
-
-
 def _get_active_vram_models() -> set[str]:
-    """Вернуть активные в VRAM модели с поддержкой подмены running_models в тестах."""
+    """Вернуть активные в VRAM модели."""
     try:
-        if running_models is _DEFAULT_UI_RUNNING_MODELS:
-            return vram_models()
-        return set(running_models())
+        return vram_models()
     except Exception:
         return set()
 
@@ -140,11 +132,7 @@ def print_models(models: Sequence[str], default_model: str | None = None) -> Non
 
 def choose_model(current: str | None = None) -> str | None:
     """Интерактивно выбрать активную модель или запустить загрузку новой."""
-    if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS and installed_models is _DEFAULT_UI_INSTALLED_MODELS:
-        models, list_err = models_mod.get_installed_models_with_status()
-    else:
-        models = installed_models()
-        list_err = None if models else models_mod.LAST_LIST_ERROR
+    models, list_err = models_mod.get_installed_models_with_status()
 
     if not models:
         if list_err is not None:
@@ -320,11 +308,7 @@ def interactive_config_menu() -> bool:
             console.print()
             new_m = choose_model(current=current_m if current_m != "не выбрана" else None)
             if new_m:
-                if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
-                    inst_list, inst_err = models_mod.get_installed_models_with_status(show_error=False)
-                else:
-                    inst_list = models_mod.installed_models()
-                    inst_err = None if inst_list else models_mod.LAST_LIST_ERROR
+                inst_list, inst_err = models_mod.get_installed_models_with_status(show_error=False)
                 if resolve_installed_model(new_m, inst_list) is not None or (inst_err is not None and new_m != current_m):
                     if _persist_setting({"default_model": new_m}):
                         model_changed = True
@@ -365,11 +349,7 @@ def interactive_config_menu() -> bool:
                 console.print(f"[green]✓ Статистика {state}.[/green]")
 
         elif choice == "5":
-            if models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS:
-                installed, list_err = models_mod.get_installed_models_with_status()
-            else:
-                installed = models_mod.installed_models()
-                list_err = None if installed else models_mod.LAST_LIST_ERROR
+            installed, list_err = models_mod.get_installed_models_with_status()
             if not installed:
                 if list_err is not None:
                     continue
@@ -381,11 +361,6 @@ def interactive_config_menu() -> bool:
                 wait_for_download_queue()
 
         elif choice == "6":
-            if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
-                reset_all_models(show_message=True, wait_timeout=5.0)
-            else:
-                unloaded = unload_all_models()
-                msg = escape_markup(", ".join(unloaded)) if unloaded else "нет активных моделей"
-                console.print(f"[green]✓ Модели выгружены из VRAM ({msg}).[/green]")
+            reset_all_models(show_message=True, wait_timeout=5.0)
 
     return model_changed

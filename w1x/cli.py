@@ -1,7 +1,5 @@
 """Обработка аргументов командной строки и одиночных (oneshot) запросов W1x."""
-import inspect
 import re
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -16,7 +14,6 @@ from .models import (
     get_last_model,
     installed_models,
     resolve_installed_model,
-    unload_all_models,
     unload_all_models_with_status,
     wait_for_model_ready,
 )
@@ -220,7 +217,20 @@ def parse_cli_args(raw_args: Sequence[str]) -> ParsedCliArgs:
 
 
 @dataclass(frozen=True)
-class _CliDeps:
+class CliDeps:
+    """Явные зависимости CLI-обработчиков (None разрешается из модуля-владельца)."""
+
+    installed_models_fn: Callable[..., list[str]] | None = None
+    wait_for_model_ready_fn: Callable[[str], Any] | None = None
+    generate_answer_fn: Callable[..., Any] | None = None
+    run_interactive_fn: Callable[[str], int] | None = None
+    first_time_setup_wizard_fn: Callable[..., Any] | None = None
+    interactive_config_menu_fn: Callable[..., Any] | None = None
+    pull_manager: Any | None = None
+
+
+@dataclass(frozen=True)
+class _ResolvedCliDeps:
     installed_models_fn: Callable[..., list[str]]
     explicit_installed_fn: bool
     wait_for_model_ready_fn: Callable[[str], Any]
@@ -231,15 +241,9 @@ class _CliDeps:
     pull_manager: Any
 
 
-def _app_attr(name: str, fallback: Any) -> Any:
-    app_mod = sys.modules.get("w1x.app")
-    if app_mod is not None and hasattr(app_mod, name):
-        return getattr(app_mod, name)
-    return fallback
-
-
 def _resolve_cli_deps(
     *,
+    deps: CliDeps | None = None,
     installed_models_fn: Callable[..., list[str]] | None,
     wait_for_model_ready_fn: Callable[[str], Any] | None,
     generate_answer_fn: Callable[..., Any] | None,
@@ -247,43 +251,36 @@ def _resolve_cli_deps(
     first_time_setup_wizard_fn: Callable[..., Any] | None,
     interactive_config_menu_fn: Callable[..., Any] | None,
     pull_manager: Any | None,
-) -> _CliDeps:
-    return _CliDeps(
-        installed_models_fn=installed_models_fn or _app_attr("installed_models", installed_models),
-        explicit_installed_fn=installed_models_fn is not None,
-        wait_for_model_ready_fn=wait_for_model_ready_fn or _app_attr("wait_for_model_ready", wait_for_model_ready),
-        generate_answer_fn=generate_answer_fn or _app_attr("generate_answer", generate_answer),
-        run_interactive_fn=run_interactive_fn or _app_attr("_run_interactive_chat", None),
-        wizard_fn=(
-            first_time_setup_wizard_fn
-            if first_time_setup_wizard_fn is not None
-            else _app_attr("first_time_setup_wizard", first_time_setup_wizard)
-        ),
-        config_menu_fn=(
-            interactive_config_menu_fn
-            if interactive_config_menu_fn is not None
-            else _app_attr("interactive_config_menu", interactive_config_menu)
-        ),
-        pull_manager=pull_manager if pull_manager is not None else _app_attr("GLOBAL_PULL_MANAGER", GLOBAL_PULL_MANAGER),
+) -> _ResolvedCliDeps:
+    base = deps or CliDeps()
+    eff_installed = installed_models_fn if installed_models_fn is not None else base.installed_models_fn
+    eff_wait = wait_for_model_ready_fn if wait_for_model_ready_fn is not None else base.wait_for_model_ready_fn
+    eff_gen = generate_answer_fn if generate_answer_fn is not None else base.generate_answer_fn
+    eff_interactive = run_interactive_fn if run_interactive_fn is not None else base.run_interactive_fn
+    eff_wizard = first_time_setup_wizard_fn if first_time_setup_wizard_fn is not None else base.first_time_setup_wizard_fn
+    eff_cfg_menu = interactive_config_menu_fn if interactive_config_menu_fn is not None else base.interactive_config_menu_fn
+    eff_pull = pull_manager if pull_manager is not None else base.pull_manager
+    return _ResolvedCliDeps(
+        installed_models_fn=eff_installed or installed_models,
+        explicit_installed_fn=eff_installed is not None,
+        wait_for_model_ready_fn=eff_wait or wait_for_model_ready,
+        generate_answer_fn=eff_gen or generate_answer,
+        run_interactive_fn=eff_interactive,
+        wizard_fn=eff_wizard if eff_wizard is not None else first_time_setup_wizard,
+        config_menu_fn=eff_cfg_menu if eff_cfg_menu is not None else interactive_config_menu,
+        pull_manager=eff_pull if eff_pull is not None else GLOBAL_PULL_MANAGER,
     )
 
 
-def _fetch_models(deps: _CliDeps) -> tuple[list[str], Exception | None]:
-    if (
-        not deps.explicit_installed_fn
-        and deps.installed_models_fn is installed_models
-        and models_mod.installed_models is models_mod._DEFAULT_INSTALLED_MODELS
-    ):
+def _fetch_models(deps: _ResolvedCliDeps) -> tuple[list[str], Exception | None]:
+    if not deps.explicit_installed_fn:
         return models_mod.get_installed_models_with_status()
     res = deps.installed_models_fn()
     return res, (None if res else models_mod.LAST_LIST_ERROR)
 
 
 def _run_unload_action() -> int:
-    if unload_all_models is models_mod._DEFAULT_UNLOAD_ALL_MODELS:
-        unloaded, err = unload_all_models_with_status()
-    else:
-        unloaded, err = unload_all_models(), None
+    unloaded, err = unload_all_models_with_status()
     if err is not None:
         console.print(f"[red]Не удалось связаться с Ollama для выгрузки VRAM: {escape_markup(str(err))}[/red]")
         return 1
@@ -292,7 +289,7 @@ def _run_unload_action() -> int:
     return 0
 
 
-def _run_pull_action(pull_models: list[str], deps: _CliDeps) -> int:
+def _run_pull_action(pull_models: list[str], deps: _ResolvedCliDeps) -> int:
     if not pull_models:
         models, list_err = _fetch_models(deps)
         if not models:
@@ -312,7 +309,7 @@ def _run_pull_action(pull_models: list[str], deps: _CliDeps) -> int:
     return 0 if deps.pull_manager.run_cli_pull(pull_models) else 1
 
 
-def _resolve_target_model(requested_model: str | None, deps: _CliDeps) -> str | None:
+def _resolve_target_model(requested_model: str | None, deps: _ResolvedCliDeps) -> str | None:
     models, list_err = _fetch_models(deps)
     if not models:
         if list_err is not None:
@@ -341,7 +338,7 @@ def _resolve_target_model(requested_model: str | None, deps: _CliDeps) -> str | 
 def _execute_oneshot_query(
     target_model: str,
     question_parts: list[str],
-    deps: _CliDeps,
+    deps: _ResolvedCliDeps,
 ) -> int:
     question = " ".join(question_parts).strip() or "Привет!"
     messages: list[ChatMessage] = [
@@ -350,18 +347,11 @@ def _execute_oneshot_query(
     ]
     try:
         deps.wait_for_model_ready_fn(target_model)
-        gen_kwargs: dict[str, Any] = {"think_mode": False}
-        try:
-            sig = inspect.signature(deps.generate_answer_fn)
-            if "allow_antigravity" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            ):
-                gen_kwargs["allow_antigravity"] = False
-        except (TypeError, ValueError):
-            pass
         response, response_stats, interrupted = deps.generate_answer_fn(
-            target_model, messages, **gen_kwargs
+            target_model,
+            messages,
+            think_mode=False,
+            allow_antigravity=False,
         )
         if interrupted:
             console.print("\n[yellow]Прервано пользователем.[/yellow]")
@@ -395,6 +385,7 @@ def run_cli_oneshot(
     interactive_config_menu_fn: Callable[..., Any] | None = None,
     pull_manager: Any | None = None,
     parsed_args: ParsedCliArgs | None = None,
+    deps: CliDeps | None = None,
 ) -> int:
     """Обработать одиночные CLI-аргументы и флаги без входа в интерактивный цикл."""
     if not cli_args and parsed_args is None:
@@ -414,7 +405,8 @@ def run_cli_oneshot(
     if parsed.action == "unload":
         return _run_unload_action()
 
-    deps = _resolve_cli_deps(
+    resolved_deps = _resolve_cli_deps(
+        deps=deps,
         installed_models_fn=installed_models_fn,
         wait_for_model_ready_fn=wait_for_model_ready_fn,
         generate_answer_fn=generate_answer_fn,
@@ -424,19 +416,19 @@ def run_cli_oneshot(
         pull_manager=pull_manager,
     )
     if parsed.action == "config":
-        deps.config_menu_fn()
+        resolved_deps.config_menu_fn()
         return 0
     if parsed.action == "pull":
-        return _run_pull_action(parsed.pull_models, deps)
+        return _run_pull_action(parsed.pull_models, resolved_deps)
 
-    target_model = _resolve_target_model(parsed.requested_model, deps)
+    target_model = _resolve_target_model(parsed.requested_model, resolved_deps)
     if target_model is None:
         return 1
 
     if not parsed.question_parts and parsed.requested_model is not None:
         show_terminal_emoji_hint()
-        if deps.run_interactive_fn is None:
+        if resolved_deps.run_interactive_fn is None:
             raise RuntimeError("run_interactive_fn не передан для запуска интерактивного чата.")
-        return int(deps.run_interactive_fn(target_model))
+        return int(resolved_deps.run_interactive_fn(target_model))
 
-    return _execute_oneshot_query(target_model, parsed.question_parts, deps)
+    return _execute_oneshot_query(target_model, parsed.question_parts, resolved_deps)

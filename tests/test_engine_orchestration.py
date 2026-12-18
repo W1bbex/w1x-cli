@@ -117,44 +117,19 @@ def test_retry_without_tools_propagates_internal_type_error_during_rebuild(monke
     monkeypatch.setattr(
         engine,
         "_stream_model_turn",
-        lambda *_a, **_kw: ("", "", [], None, False, True),
+        lambda *_a, **_kw: engine._StreamResult(
+            answer="",
+            thinking="",
+            tool_calls=[],
+            last_chunk=None,
+            interrupted=False,
+            retry_no_tools=True,
+        ),
     )
 
     with pytest.raises(TypeError, match="internal rebuild boom"):
         engine.generate_answer("demo", [{"role": "user", "content": "hi"}], False, presenter=presenter)
     assert prep_calls == 2
-
-
-def test_legacy_stub_without_new_kwargs_is_called_once(monkeypatch):
-    presenter = RecordingPresenter()
-    prep_calls = 0
-    fit_calls = 0
-
-    def legacy_prepare(model, messages, text, started_ns):
-        nonlocal prep_calls
-        prep_calls += 1
-        return None, [{"role": "system", "content": "sys"}, {"role": "user", "content": text}]
-
-    def legacy_fit(working_messages):
-        nonlocal fit_calls
-        fit_calls += 1
-        return list(working_messages), []
-
-    monkeypatch.setattr(engine, "prepare_turn_or_shortcut", legacy_prepare)
-    monkeypatch.setattr(engine, "fit_messages_to_budget", legacy_fit)
-    monkeypatch.setattr(
-        engine,
-        "_stream_model_turn",
-        lambda *_a, **_kw: ("Ответ", "", [], SimpleNamespace(done=True, done_reason="stop"), False, False),
-    )
-
-    ans, _, interrupted = engine.generate_answer(
-        "demo", [{"role": "user", "content": "привет"}], False, presenter=presenter
-    )
-    assert ans == "Ответ"
-    assert interrupted is False
-    assert prep_calls == 1
-    assert fit_calls == 1
 
 
 def test_engine_presenter_fully_isolates_terminal_ui(monkeypatch):

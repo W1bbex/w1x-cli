@@ -90,17 +90,21 @@ def test_interactive_config_menu_handles_ctrl_c_in_subprompts(monkeypatch):
 
 
 def test_run_cli_oneshot_flags_and_exit_codes(monkeypatch):
-    printed = []
-    monkeypatch.setattr(w1x_app.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
-    monkeypatch.setattr(w1x_app, "installed_models", lambda: ["qwen3.5:4b"])
+    from w1x import cli
 
-    assert w1x_app._run_cli_oneshot(["--help"]) == 0
-    assert w1x_app._run_cli_oneshot(["--version"]) == 0
-    assert w1x_app._run_cli_oneshot(["--unknown-flag"]) == 2
-    assert w1x_app._run_cli_oneshot(["-m", "missing:tag", "привет"]) == 1
+    printed = []
+    monkeypatch.setattr(cli.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
+    monkeypatch.setattr(cli.models_mod, "get_installed_models_with_status", lambda **_kw: (["qwen3.5:4b"], None))
+
+    assert cli.run_cli_oneshot(["--help"]) == 0
+    assert cli.run_cli_oneshot(["--version"]) == 0
+    assert cli.run_cli_oneshot(["--unknown-flag"]) == 2
+    assert cli.run_cli_oneshot(["-m", "missing:tag", "привет"]) == 1
 
 
 def test_first_run_wizard_skipped_on_ollama_offline(monkeypatch):
+    from w1x import cli
+
     wizard_called = False
 
     def fake_wizard():
@@ -109,14 +113,17 @@ def test_first_run_wizard_skipped_on_ollama_offline(monkeypatch):
         return "qwen3.5:4b"
 
     monkeypatch.setattr(w1x_models_ui, "first_time_setup_wizard", fake_wizard)
-    monkeypatch.setattr(w1x_app, "first_time_setup_wizard", fake_wizard)
-    monkeypatch.setattr(w1x_models, "LAST_LIST_ERROR", ConnectionRefusedError("Offline"))
-    monkeypatch.setattr(w1x_models, "installed_models", lambda: [])
+    monkeypatch.setattr(cli, "first_time_setup_wizard", fake_wizard)
+    monkeypatch.setattr(
+        w1x_models,
+        "get_installed_models_with_status",
+        lambda **_kw: ([], ConnectionRefusedError("Offline")),
+    )
 
     assert w1x_models_ui.choose_model() is None
     assert wizard_called is False
 
-    code = w1x_app._run_cli_oneshot(["Привет"])
+    code = cli.run_cli_oneshot(["Привет"])
     assert code == 1
     assert wizard_called is False
 
@@ -130,23 +137,24 @@ def test_first_run_simulator_integration_with_dynamic_model_resolution(monkeypat
 
 
 def test_run_cli_oneshot_pull_exit_code_on_failure(monkeypatch):
-    monkeypatch.setattr(w1x_app.GLOBAL_PULL_MANAGER, "run_cli_pull", lambda _: False)
-    code = w1x_app._run_cli_oneshot(["pull", "nonexistent-model"])
+    from w1x import cli
+
+    monkeypatch.setattr(cli.GLOBAL_PULL_MANAGER, "run_cli_pull", lambda _: False)
+    code = cli.run_cli_oneshot(["pull", "nonexistent-model"])
     assert code == 1
 
 
 def test_run_cli_oneshot_returns_130_when_generation_interrupted(monkeypatch, tmp_path):
+    from w1x import cli
+
     monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
     monkeypatch.setattr(config, "CHAT_DIR", tmp_path / "chats")
-    monkeypatch.setattr(w1x_app, "installed_models", lambda: ["test-model:latest"])
-    monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
-    monkeypatch.setattr(
-        w1x_app,
-        "generate_answer",
-        lambda *args, **kwargs: ("Partial answer", None, True),
+    code = cli.run_cli_oneshot(
+        ["Скажи что-нибудь"],
+        installed_models_fn=lambda: ["test-model:latest"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda *args, **kwargs: ("Partial answer", None, True),
     )
-
-    code = w1x_app._run_cli_oneshot(["Скажи что-нибудь"])
     assert code == 130
 
 
@@ -171,7 +179,9 @@ def test_interactive_config_menu_handles_malformed_types(monkeypatch):
 
 
 def test_dispatch_slash_command_syncs_session_state_after_config(monkeypatch):
-    state = w1x_app._SessionState(
+    from w1x import commands
+
+    state = w1x_app.SessionState(
         model="old-model",
         system_prompt="sys",
         messages=[],
@@ -184,20 +194,22 @@ def test_dispatch_slash_command_syncs_session_state_after_config(monkeypatch):
         "stats_enabled": True,
     }
 
-    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: None)
-    monkeypatch.setattr(w1x_app, "load_user_config", lambda: new_cfg)
-    monkeypatch.setattr(w1x_app, "reset_all_models", lambda: None)
-    monkeypatch.setattr(w1x_app, "start_background_preload", lambda _: None)
-    monkeypatch.setattr(w1x_app, "print_header", lambda _: None)
+    deps = commands.CommandDeps(
+        interactive_config_menu_fn=lambda: None,
+        load_user_config_fn=lambda: new_cfg,
+        reset_all_models_fn=lambda **_kw: None,
+        start_background_preload_fn=lambda _: None,
+        print_header_fn=lambda _: None,
+    )
 
-    handled = w1x_app._dispatch_slash_command("/config", "", state)
+    handled = commands.dispatch_slash_command("/config", "", state, deps=deps)
     assert handled is True
     assert state.model == "new-configured-model"
     assert state.stats_enabled is True
 
 
 def test_execute_chat_turn_handles_keyboard_interrupt(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="test-model",
         system_prompt="sys",
         messages=[{"role": "system", "content": "sys"}],
@@ -216,14 +228,16 @@ def test_execute_chat_turn_handles_keyboard_interrupt(monkeypatch):
 
     assert len(state.messages) == 1
     assert state.messages[0]["role"] == "system"
-    assert config.ACTIVE_SESSION_DATA.get("cancelled_prompt") == "cancelled prompt text"
+    assert state.cancelled_prompt == "cancelled prompt text"
 
 
 def test_copy_command_syncs_with_messages_after_undo(monkeypatch):
-    copied = []
-    monkeypatch.setattr(w1x_app, "copy_to_clipboard", lambda text: copied.append(text))
+    from w1x import commands
 
-    state = w1x_app._SessionState(
+    copied = []
+    deps = commands.CommandDeps(copy_to_clipboard_fn=lambda text: copied.append(text))
+
+    state = w1x_app.SessionState(
         model="test",
         system_prompt="sys",
         messages=[
@@ -238,7 +252,7 @@ def test_copy_command_syncs_with_messages_after_undo(monkeypatch):
     )
 
     # Initial copy should copy a2
-    w1x_app._dispatch_slash_command("/copy", "", state)
+    commands.dispatch_slash_command("/copy", "", state, deps=deps)
     assert copied[-1] == "a2"
 
     # Simulate undo removing q2 and a2
@@ -246,22 +260,26 @@ def test_copy_command_syncs_with_messages_after_undo(monkeypatch):
     state.messages.pop()
 
     # Now copy should dynamically copy remaining assistant message a1
-    w1x_app._dispatch_slash_command("/copy", "", state)
+    commands.dispatch_slash_command("/copy", "", state, deps=deps)
     assert copied[-1] == "a1"
 
 
 def test_run_cli_oneshot_model_flag_combinations(monkeypatch):
+    from w1x import cli
+
     printed = []
-    monkeypatch.setattr(w1x_app.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
-    monkeypatch.setattr(w1x_app, "installed_models", lambda **kwargs: ["qwen3.5:4b"])
+    monkeypatch.setattr(cli.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
 
     # w1x -m <model> --help should show help (exit 0)
-    assert w1x_app._run_cli_oneshot(["-m", "qwen3.5:4b", "--help"]) == 0
+    assert cli.run_cli_oneshot(["-m", "qwen3.5:4b", "--help"]) == 0
 
     # w1x --model=qwen3.5:4b without question should delegate to interactive chat
     launched_model = []
-    monkeypatch.setattr(w1x_app, "_run_interactive_chat", lambda m: launched_model.append(m) or 0)
-    res = w1x_app._run_cli_oneshot(["--model=qwen3.5:4b"])
+    res = cli.run_cli_oneshot(
+        ["--model=qwen3.5:4b"],
+        installed_models_fn=lambda: ["qwen3.5:4b"],
+        run_interactive_fn=lambda m: launched_model.append(m) or 0,
+    )
     assert res == 0
     assert launched_model == ["qwen3.5:4b"]
 
@@ -276,38 +294,35 @@ def test_get_context_tokens_validates_bool_and_lower_bound(monkeypatch):
     assert config.get_context_tokens() == 512
 
 
-def test_session_state_encapsulation_and_active_data_sync():
-    state = w1x_app._SessionState(
+def test_session_state_encapsulation():
+    state = w1x_app.SessionState(
         model="demo-model",
         system_prompt="system instruction",
         messages=[{"role": "system", "content": "system instruction"}],
     )
 
-    # Verify auto-sync on init
-    assert config.ACTIVE_SESSION_DATA["messages"] == state.messages
-    assert config.ACTIVE_SESSION_DATA["system_prompt"] == "system instruction"
+    assert state.system_prompt == "system instruction"
 
     # User turn and cancelled prompt handling
     state.set_cancelled_prompt("draft query")
-    assert config.ACTIVE_SESSION_DATA.get("cancelled_prompt") == "draft query"
+    assert state.cancelled_prompt == "draft query"
     assert state.pop_cancelled_prompt() == "draft query"
-    assert config.ACTIVE_SESSION_DATA.get("cancelled_prompt") is None
+    assert state.cancelled_prompt == ""
 
     # Adding messages through state methods
     state.append_user_message("Test user question")
     assert len(state.messages) == 2
-    assert config.ACTIVE_SESSION_DATA["messages"][-1]["content"] == "Test user question"
+    assert state.messages[-1]["content"] == "Test user question"
 
     state.append_assistant_reply("Assistant answer", None)
     assert len(state.messages) == 3
     assert state.last_response == "Assistant answer"
-    assert config.ACTIVE_SESSION_DATA["messages"][-1]["content"] == "Assistant answer"
+    assert state.messages[-1]["content"] == "Assistant answer"
 
     # Undo turn
     assert state.undo_turn() is True
     assert len(state.messages) == 1
     assert state.last_response == ""
-    assert config.ACTIVE_SESSION_DATA["messages"] == state.messages
 
     # Reset context
     state.append_user_message("Another turn")
@@ -317,7 +332,7 @@ def test_session_state_encapsulation_and_active_data_sync():
 
 
 def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[
@@ -340,7 +355,7 @@ def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
     assert state.messages[2]["content"] == "первый ответ"
     assert state.last_response == "первый ответ"
 
-    state_unanswered = w1x_app._SessionState(
+    state_unanswered = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[
@@ -363,17 +378,15 @@ def test_execute_chat_turn_retry_interrupt_resilience(monkeypatch):
     assert state_unanswered.messages[2]["content"] == "новый ответ"
 
 
-def test_session_state_pop_cancelled_prompt_syncs():
-    state = w1x_app._SessionState(model="demo", system_prompt="sys", messages=[])
+def test_session_state_pop_cancelled_prompt():
+    state = w1x_app.SessionState(model="demo", system_prompt="sys", messages=[])
     state.set_cancelled_prompt("prompt to restore")
-    assert config.ACTIVE_SESSION_DATA["cancelled_prompt"] == "prompt to restore"
+    assert state.cancelled_prompt == "prompt to restore"
 
     popped = state.pop_cancelled_prompt()
     assert popped == "prompt to restore"
-    assert "cancelled_prompt" not in config.ACTIVE_SESSION_DATA
-
-    state.sync_active_data()
-    assert "cancelled_prompt" not in config.ACTIVE_SESSION_DATA
+    assert state.cancelled_prompt == ""
+    assert state.pop_cancelled_prompt() == ""
 
 
 def test_looks_like_launch_command_allows_code_questions():
@@ -549,10 +562,12 @@ def test_dispatch_slash_command_config_parses_stats_enabled_strictly(monkeypatch
             {"default_model": "m", "stats_enabled": "false"},
         ]
     )
-    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: False)
-    monkeypatch.setattr(w1x_app, "load_user_config", lambda: next(cfgs))
+    deps = commands.CommandDeps(
+        interactive_config_menu_fn=lambda: False,
+        load_user_config_fn=lambda: next(cfgs),
+    )
 
-    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert commands.dispatch_slash_command("/config", "", state, deps=deps) is True
     assert state.stats_enabled is False
 
 
@@ -561,13 +576,13 @@ def test_run_cli_oneshot_config_and_unload_accept_extra_flags(monkeypatch):
 
     opened_config: list[bool] = []
     unloaded_calls: list[bool] = []
-    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: opened_config.append(True) or False)
-    monkeypatch.setattr(cli, "unload_all_models", lambda: unloaded_calls.append(True) or ["qwen:4b"])
+    deps = cli.CliDeps(interactive_config_menu_fn=lambda: opened_config.append(True) or False)
+    monkeypatch.setattr(cli, "unload_all_models_with_status", lambda: (unloaded_calls.append(True) or ["qwen:4b"], None))
 
-    assert cli.run_cli_oneshot(["--config", "--debug"]) == 0
-    assert cli.run_cli_oneshot(["--debug", "-c"]) == 0
-    assert cli.run_cli_oneshot(["--unload", "--debug"]) == 0
-    assert cli.run_cli_oneshot(["--debug", "-q"]) == 0
+    assert cli.run_cli_oneshot(["--config", "--debug"], deps=deps) == 0
+    assert cli.run_cli_oneshot(["--debug", "-c"], deps=deps) == 0
+    assert cli.run_cli_oneshot(["--unload", "--debug"], deps=deps) == 0
+    assert cli.run_cli_oneshot(["--debug", "-q"], deps=deps) == 0
     assert len(opened_config) == 2
     assert len(unloaded_calls) == 2
 
@@ -588,7 +603,7 @@ def test_execute_chat_turn_retry_preserves_saved_pair_on_exception(tmp_path, mon
     assert chat_store.save_current_chat("sys", initial_messages) is True
     saved_before = chat_file.read_text(encoding="utf-8")
 
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=list(initial_messages),
@@ -620,7 +635,7 @@ def test_execute_chat_turn_retry_preserves_saved_pair_on_empty_response(tmp_path
     ]
     assert chat_store.save_current_chat("sys", initial_messages) is True
 
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=list(initial_messages),
@@ -649,7 +664,7 @@ def test_execute_chat_turn_retry_replaces_pair_only_after_success(tmp_path, monk
     ]
     assert chat_store.save_current_chat("sys", initial_messages) is True
 
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=list(initial_messages),
@@ -689,12 +704,24 @@ def test_main_enables_debug_logging_after_model_flag(monkeypatch):
     monkeypatch.setattr(w1x_app, "setup_logging", lambda *, debug=False: debug_flags.append(debug))
     monkeypatch.setattr(w1x_app, "configure_utf8_console", lambda: None)
     monkeypatch.setattr(w1x_app, "register_console_ctrl_handler", lambda: None)
-    monkeypatch.setattr(w1x_app, "installed_models", lambda: ["qwen3.5:4b"])
+    monkeypatch.setattr(w1x_models, "get_installed_models_with_status", lambda **_kw: (["qwen3.5:4b"], None))
     monkeypatch.setattr(w1x_app, "wait_for_model_ready", lambda _: None)
     monkeypatch.setattr(
         w1x_app,
         "generate_answer",
         lambda _m, msgs, **_kw: (seen_prompts.append(msgs[-1]["content"]) or "ok", None, False),
+    )
+
+    orig_run_oneshot = w1x_app.run_cli_oneshot
+    monkeypatch.setattr(
+        w1x_app,
+        "run_cli_oneshot",
+        lambda args, **kw: orig_run_oneshot(
+            args,
+            wait_for_model_ready_fn=w1x_app.wait_for_model_ready,
+            generate_answer_fn=w1x_app.generate_answer,
+            **kw,
+        ),
     )
 
     w1x_app.main()
@@ -721,7 +748,7 @@ def test_run_cli_oneshot_returns_nonzero_on_empty_generation(monkeypatch):
 
 
 def test_retry_prioritizes_cancelled_prompt_over_previous_completed_turn(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[
@@ -779,7 +806,7 @@ def test_retry_prioritizes_cancelled_prompt_over_previous_completed_turn(monkeyp
 
 
 def test_retry_preserves_declined_antigravity_after_undo_and_cancelled_turn(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[{"role": "system", "content": "sys"}],
@@ -803,7 +830,7 @@ def test_retry_preserves_declined_antigravity_after_undo_and_cancelled_turn(monk
     assert allow_flags == [False, True, False]
 
     # Confirmed Turn 1 with allow_antigravity=True must ALSO survive /undo of Turn 2
-    state_allowed = w1x_app._SessionState(
+    state_allowed = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[{"role": "system", "content": "sys"}],
@@ -861,16 +888,25 @@ def test_slash_commands_report_save_failure_and_conflict_notice(tmp_path, monkey
         ],
     )
 
-    monkeypatch.setattr(commands, "save_current_chat", lambda *_a: False)
-    monkeypatch.setattr(commands, "consume_conflict_notice", lambda: None)
+    monkeypatch.setattr(
+        commands.chat_store,
+        "save_current_chat_with_result",
+        lambda *_a, **_kw: commands.chat_store.SaveChatResult(saved=False, active_path=tmp_path / "current-chat.json"),
+    )
     commands.dispatch_slash_command("/undo", "", state)
     assert "Не удалось сохранить изменения диалога" in buf.getvalue()
 
     buf.seek(0)
     buf.truncate(0)
-    notices = iter([fork_file])
-    monkeypatch.setattr(commands, "save_current_chat", lambda *_a: True)
-    monkeypatch.setattr(commands, "consume_conflict_notice", lambda: next(notices, None))
+    monkeypatch.setattr(
+        commands.chat_store,
+        "save_current_chat_with_result",
+        lambda *_a, **_kw: commands.chat_store.SaveChatResult(
+            saved=True,
+            active_path=fork_file,
+            conflict_path=fork_file,
+        ),
+    )
     commands.dispatch_slash_command("/new", "", state)
     assert fork_file.name in buf.getvalue()
 
@@ -943,7 +979,7 @@ def test_update_user_config_preserves_concurrent_multiprocess_updates(tmp_path):
 
 
 def test_retry_on_unanswered_saved_user_message_preserves_question_on_failure(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo",
         system_prompt="sys",
         messages=[
@@ -990,15 +1026,17 @@ def test_dispatch_slash_command_config_preserves_session_stats_if_unchanged(monk
     assert state.stats_enabled is True
     assert state.stats_session_override is True
 
-    monkeypatch.setattr(w1x_app, "interactive_config_menu", lambda: False)
-    monkeypatch.setattr(w1x_app, "load_user_config", lambda: {"default_model": "m", "stats_enabled": False})
+    deps = commands.CommandDeps(
+        interactive_config_menu_fn=lambda: False,
+        load_user_config_fn=lambda: {"default_model": "m", "stats_enabled": False},
+    )
 
-    assert commands.dispatch_slash_command("/config", "", state) is True
+    assert commands.dispatch_slash_command("/config", "", state, deps=deps) is True
     assert state.stats_enabled is True
 
 
 def test_interrupted_retry_keeps_saved_unanswered_question(monkeypatch):
-    state = w1x_app._SessionState(
+    state = w1x_app.SessionState(
         model="demo", system_prompt="sys",
         messages=[{"role": "user", "content": "pending", "allow_antigravity": False}],
     )
@@ -1017,7 +1055,7 @@ def test_interrupted_retry_keeps_saved_unanswered_question(monkeypatch):
 
 
 def test_retry_then_undo_restores_stats_for_remaining_reply(monkeypatch):
-    state = w1x_app._SessionState(model="demo", system_prompt="sys", messages=[])
+    state = w1x_app.SessionState(model="demo", system_prompt="sys", messages=[])
     prior, original, replacement = ({"output_tokens": n} for n in (1, 2, 3))
     state.append_user_message("first")
     state.append_assistant_reply("A", prior)
@@ -1205,10 +1243,12 @@ def test_confirm_agy_transfer_previews_redacted_text_and_defaults_to_task_only(m
     assert w1x_app._confirm_agy_transfer("задача", msgs) == "cancel"
 
     forwarded: list[bool] = []
+    from w1x.tools import antigravity as agy_mod
+
     monkeypatch.setattr(
         w1x_app,
         "run_agy_for_user",
-        lambda _task, _msgs, *, include_context=False: forwarded.append(include_context) or "ok",
+        lambda _task, _msgs, *, include_context=False: forwarded.append(include_context) or agy_mod.AgyResult(ok=True, text="ok"),
     )
     monkeypatch.setattr(w1x_app, "_persist_session_chat", lambda _st: True)
     monkeypatch.setattr(w1x_app, "print_stats", lambda _st: None)

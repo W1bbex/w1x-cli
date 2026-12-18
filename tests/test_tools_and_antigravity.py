@@ -2,19 +2,18 @@
 import shutil
 import subprocess
 
-from w1x import config
 from w1x.tools import antigravity, math_tool, python_runner, registry, search, workspace
 
 
-def test_set_file_workspace_syncs_globals(tmp_path):
-    """Verify set_file_workspace updates config.ACTIVE_FILE_ROOT as single source of truth."""
-    orig = getattr(config, "ACTIVE_FILE_ROOT", None)
+def test_set_file_workspace_updates_owner_state(tmp_path):
+    """Verify set_file_workspace updates workspace.ACTIVE_FILE_ROOT as single source of truth."""
+    orig = workspace.get_file_workspace()
     try:
         workspace.set_file_workspace(str(tmp_path))
-        assert config.ACTIVE_FILE_ROOT == tmp_path.resolve()
+        assert workspace.get_file_workspace() == tmp_path.resolve()
         assert workspace._safe_workspace_path(".") == tmp_path.resolve()
     finally:
-        config.ACTIVE_FILE_ROOT = orig
+        workspace.ACTIVE_FILE_ROOT = orig
 
 
 def test_ask_antigravity_kills_process_before_tempdir_cleanup_on_timeout(tmp_path, monkeypatch):
@@ -73,7 +72,7 @@ def test_workspace_list_files_ignores_system_and_hidden_dirs(tmp_path, monkeypat
     (root / "main.py").write_text("print('hello')", encoding="utf-8")
     (root / "utils.py").write_text("def helper(): pass", encoding="utf-8")
 
-    monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", root)
+    monkeypatch.setattr(workspace, "ACTIVE_FILE_ROOT", root)
     listing = workspace.list_project_files(".")
     assert "main.py" in listing
     assert "utils.py" in listing
@@ -254,7 +253,8 @@ def test_ask_antigravity_early_cancel_during_which_prevents_popen(monkeypatch):
     monkeypatch.setattr(antigravity, "run_with_spinner", simulated_spinner)
 
     res = antigravity.run_agy_for_user("analyze project", [])
-    assert res == "ESCALATE_ERROR: Antigravity отменена пользователем."
+    assert not res.ok and res.cancelled is True
+    assert res.to_tool_text() == "ESCALATE_ERROR: Antigravity отменена пользователем."
     assert popen_calls == []
 
 
@@ -266,7 +266,7 @@ def test_workspace_list_reports_oserror_instead_of_silent_omission(tmp_path, mon
     broken_file = root / "locked.py"
     broken_file.write_text("print(2)\n", encoding="utf-8")
 
-    monkeypatch.setattr(config, "ACTIVE_FILE_ROOT", root)
+    monkeypatch.setattr(workspace, "ACTIVE_FILE_ROOT", root)
     orig_resolve = workspace.Path.resolve
 
     def flaky_resolve(self, *args, **kwargs):
@@ -308,8 +308,8 @@ def test_prepare_agy_payload_redacts_and_run_agy_for_user_defaults_to_task_only(
     captured: list[tuple[str, str]] = []
     monkeypatch.setattr(
         antigravity,
-        "ask_antigravity",
-        lambda task, context="": captured.append((task, context)) or "ответ agy",
+        "run_agy_task",
+        lambda task, context="": captured.append((task, context)) or antigravity.AgyResult(ok=True, text="ответ agy"),
     )
     monkeypatch.setattr(antigravity, "render_message", lambda *_a, **_kw: None)
     monkeypatch.setattr(antigravity, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
@@ -318,8 +318,8 @@ def test_prepare_agy_payload_redacts_and_run_agy_for_user_defaults_to_task_only(
         {"role": "user", "content": "прошлый диалог"},
         {"role": "assistant", "content": "прошлый ответ"},
     ]
-    assert antigravity.run_agy_for_user("текущая задача", msgs) == "ответ agy"
-    assert antigravity.run_agy_for_user("текущая задача", msgs, include_context=True) == "ответ agy"
+    assert antigravity.run_agy_for_user("текущая задача", msgs) == antigravity.AgyResult(ok=True, text="ответ agy")
+    assert antigravity.run_agy_for_user("текущая задача", msgs, include_context=True) == antigravity.AgyResult(ok=True, text="ответ agy")
     assert captured[0] == ("текущая задача", "")
     assert captured[1][0] == "текущая задача"
     assert "прошлый диалог" in captured[1][1]

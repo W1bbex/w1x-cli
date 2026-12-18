@@ -13,8 +13,6 @@ from ._testpy_runner import has_explicit_top_call as has_explicit_top_call
 from .terminal import console, render_message
 from .types import ChatMessage
 
-_DEFAULT_SUBPROCESS_RUN = subprocess.run
-
 
 def is_valid_python(code_str: str) -> bool:
     """Проверить, является ли строка валидным и осмысленным Python-кодом."""
@@ -162,19 +160,11 @@ def run_interactive_python_test(code: str) -> tuple[int, str]:
         proc_returncode = 0
         child_proc: subprocess.Popen[bytes] | None = None
         try:
-            if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
-                completed = subprocess.run(
-                    [sys.executable, str(runner_file)],
-                    creationflags=creation_flags,
-                    check=False,
-                )
-                proc_returncode = completed.returncode
-            else:
-                child_proc = subprocess.Popen(
-                    [sys.executable, str(runner_file)],
-                    creationflags=creation_flags,
-                )
-                proc_returncode = child_proc.wait()
+            child_proc = subprocess.Popen(
+                [sys.executable, str(runner_file)],
+                creationflags=creation_flags,
+            )
+            proc_returncode = child_proc.wait()
         except KeyboardInterrupt:
             if child_proc is not None and child_proc.poll() is None:
                 try:

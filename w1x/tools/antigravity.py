@@ -33,19 +33,37 @@ def redact_secrets(text: str) -> str:
     return redacted
 
 
+_AGY_LOCK = threading.Lock()
+_ACTIVE_AGY_PROCESS: subprocess.Popen[str] | None = None
 _AGY_CANCELLED = False
 _AGY_ACTIVE_CANCEL_EVENT: threading.Event | None = None
+
+
+@dataclass(frozen=True)
+class AgyResult:
+    """Типизированный результат обращения к старшей модели Antigravity."""
+
+    ok: bool
+    text: str = ""
+    error: str = ""
+    cancelled: bool = False
+
+    def to_tool_text(self) -> str:
+        """Сериализовать результат в строковый формат инструмента Ollama."""
+        if self.ok:
+            return self.text
+        return f"ESCALATE_ERROR: {self.error}"
 
 
 @contextmanager
 def agy_cancellation_scope() -> Iterator[tuple[threading.Event, Callable[[], None]]]:
     """Открыть изолированную область отмены одного запуска Antigravity."""
-    global _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
+    global _ACTIVE_AGY_PROCESS, _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
     cancel_event = threading.Event()
-    with config.ACTIVE_AGY_LOCK:
+    with _AGY_LOCK:
         _AGY_CANCELLED = False
         _AGY_ACTIVE_CANCEL_EVENT = cancel_event
-        config.ACTIVE_AGY_PROCESS = None
+        _ACTIVE_AGY_PROCESS = None
 
     def _cancel_this_run() -> None:
         cancel_event.set()
@@ -54,7 +72,7 @@ def agy_cancellation_scope() -> Iterator[tuple[threading.Event, Callable[[], Non
     try:
         yield cancel_event, _cancel_this_run
     finally:
-        with config.ACTIVE_AGY_LOCK:
+        with _AGY_LOCK:
             if _AGY_ACTIVE_CANCEL_EVENT is cancel_event:
                 _AGY_ACTIVE_CANCEL_EVENT = None
 
@@ -92,11 +110,11 @@ def _kill_process_tree(process: Any) -> None:
 def cancel_active_agy() -> None:
     """Немедленно завершить активный процесс agy, если он ещё выполняется."""
     global _AGY_CANCELLED
-    with config.ACTIVE_AGY_LOCK:
+    with _AGY_LOCK:
         _AGY_CANCELLED = True
         if _AGY_ACTIVE_CANCEL_EVENT is not None:
             _AGY_ACTIVE_CANCEL_EVENT.set()
-        process = config.ACTIVE_AGY_PROCESS
+        process = _ACTIVE_AGY_PROCESS
     if process is not None and process.poll() is None:
         _kill_process_tree(process)
 
@@ -163,10 +181,10 @@ def prepare_agy_payload(task: str, context: str = "") -> PreparedAgyPayload:
     )
 
 
-def ask_antigravity(task: str, context: str = "") -> str:
+def run_agy_task(task: str, context: str = "") -> AgyResult:
     """Передать сложную задачу в headless CLI agy с фильтрацией секретов."""
-    global _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
-    with config.ACTIVE_AGY_LOCK:
+    global _ACTIVE_AGY_PROCESS, _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
+    with _AGY_LOCK:
         if _AGY_ACTIVE_CANCEL_EVENT is not None:
             cancel_event = _AGY_ACTIVE_CANCEL_EVENT
             owns_scope = False
@@ -174,31 +192,34 @@ def ask_antigravity(task: str, context: str = "") -> str:
             cancel_event = threading.Event()
             _AGY_CANCELLED = False
             _AGY_ACTIVE_CANCEL_EVENT = cancel_event
-            config.ACTIVE_AGY_PROCESS = None
+            _ACTIVE_AGY_PROCESS = None
             owns_scope = True
 
     try:
         if cancel_event.is_set():
-            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+            return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
 
         prepared = prepare_agy_payload(task, context)
         if not prepared.task:
-            return "ESCALATE_ERROR: задача для Antigravity пуста."
+            return AgyResult(ok=False, error="задача для Antigravity пуста.")
         executable = shutil.which("agy")
         if cancel_event.is_set():
-            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+            return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
         if not executable:
-            return "ESCALATE_ERROR: команда agy не найдена в PATH."
+            return AgyResult(ok=False, error="команда agy не найдена в PATH.")
         if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
             native_exe = shutil.which("agy.exe")
             if cancel_event.is_set():
-                return "ESCALATE_ERROR: Antigravity отменена пользователем."
+                return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
             if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
                 executable = native_exe
             else:
-                return (
-                    "ESCALATE_ERROR: пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
-                    "соображениям безопасности; используйте нативный agy.exe."
+                return AgyResult(
+                    ok=False,
+                    error=(
+                        "пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
+                        "соображениям безопасности; используйте нативный agy.exe."
+                    ),
                 )
         if prepared.trimmed:
             render_message(
@@ -231,17 +252,17 @@ def ask_antigravity(task: str, context: str = "") -> str:
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
             try:
-                with config.ACTIVE_AGY_LOCK:
+                with _AGY_LOCK:
                     if cancel_event.is_set() or _AGY_CANCELLED:
-                        return "ESCALATE_ERROR: Antigravity отменена пользователем."
+                        return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
                     process = subprocess.Popen(
                         [executable, "-p", prompt],
                         **popen_kwargs,
                     )
                     if cancel_event.is_set() or _AGY_CANCELLED:
                         _kill_process_tree(process)
-                        return "ESCALATE_ERROR: Antigravity отменена пользователем."
-                    config.ACTIVE_AGY_PROCESS = process
+                        return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+                    _ACTIVE_AGY_PROCESS = process
                 stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
                 return_code = process.returncode
             except subprocess.TimeoutExpired:
@@ -251,9 +272,12 @@ def ask_antigravity(task: str, context: str = "") -> str:
                         process.communicate(timeout=2)
                     except Exception:
                         pass
-                return f"ESCALATE_ERROR: Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд."
+                return AgyResult(
+                    ok=False,
+                    error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.",
+                )
             except (OSError, PermissionError) as error:
-                return f"ESCALATE_ERROR: не удалось запустить agy: {error}"
+                return AgyResult(ok=False, error=f"не удалось запустить agy: {error}")
             finally:
                 if process is not None and process.poll() is None:
                     try:
@@ -261,24 +285,27 @@ def ask_antigravity(task: str, context: str = "") -> str:
                         process.communicate(timeout=2)
                     except Exception:
                         pass
-                with config.ACTIVE_AGY_LOCK:
-                    if process is not None and config.ACTIVE_AGY_PROCESS is process:
-                        config.ACTIVE_AGY_PROCESS = None
+                with _AGY_LOCK:
+                    if process is not None and _ACTIVE_AGY_PROCESS is process:
+                        _ACTIVE_AGY_PROCESS = None
 
         output = (stdout or "").strip()
         error_text = (stderr or "").strip()
-        with config.ACTIVE_AGY_LOCK:
+        with _AGY_LOCK:
             was_cancelled = cancel_event.is_set() or _AGY_CANCELLED
         if was_cancelled:
-            return "ESCALATE_ERROR: Antigravity отменена пользователем."
+            return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
         if return_code != 0:
             combined_error = f"{error_text}\n{output}".lower()
             if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
-                return "ESCALATE_ERROR: Antigravity запросила запрещённое действие; доступ не выдан."
+                return AgyResult(
+                    ok=False,
+                    error="Antigravity запросила запрещённое действие; доступ не выдан.",
+                )
             details = redact_secrets((error_text or output or "без описания")[-1200:])
-            return f"ESCALATE_ERROR: agy завершилась с кодом {return_code}: {details}"
+            return AgyResult(ok=False, error=f"agy завершилась с кодом {return_code}: {details}")
         if not output:
-            return "ESCALATE_ERROR: Antigravity не вернула текст."
+            return AgyResult(ok=False, error="Antigravity не вернула текст.")
         ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
         output = ansi_escape.sub("", output)
         if len(output) > config.AGY_MAX_OUTPUT_CHARS:
@@ -286,12 +313,17 @@ def ask_antigravity(task: str, context: str = "") -> str:
             if output.count("```") % 2:
                 output += "\n```"
             output += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
-        return output
+        return AgyResult(ok=True, text=output)
     finally:
         if owns_scope:
-            with config.ACTIVE_AGY_LOCK:
+            with _AGY_LOCK:
                 if _AGY_ACTIVE_CANCEL_EVENT is cancel_event:
                     _AGY_ACTIVE_CANCEL_EVENT = None
+
+
+def ask_antigravity(task: str, context: str = "") -> str:
+    """Обёртка инструмента Ollama: возвращает текст ответа или ESCALATE_ERROR."""
+    return run_agy_task(task, context).to_tool_text()
 
 
 _AGY_TARGET_PATTERN = (
@@ -390,23 +422,23 @@ def run_agy_for_user(
     messages: Sequence[ChatMessage],
     *,
     include_context: bool = False,
-) -> str:
+) -> AgyResult:
     """Выполнить эскалацию в Antigravity со спиннером и вывести результат."""
     render_message("Передаю задачу старшей модели Antigravity", role="tool")
     ctx_payload = recent_context_for_agy(messages) if include_context else ""
     with agy_cancellation_scope() as (cancel_event, cancel_agy):
-        result = run_with_spinner(
+        result: AgyResult = run_with_spinner(
             "Antigravity думает...",
             lambda: (
-                "ESCALATE_ERROR: Antigravity отменена пользователем."
+                AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
                 if cancel_event.is_set()
-                else ask_antigravity(task, ctx_payload)
+                else run_agy_task(task, ctx_payload)
             ),
             on_interrupt=cancel_agy,
         )
-    if result.startswith("ESCALATE_ERROR:"):
-        render_message(result, role="notice")
+    if not result.ok:
+        render_message(result.to_tool_text(), role="notice")
     else:
         render_message("Antigravity ›", role="assistant_label")
-        render_message(result, role="assistant")
+        render_message(result.text, role="assistant")
     return result

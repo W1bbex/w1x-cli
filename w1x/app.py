@@ -1,7 +1,6 @@
 """Главный интерфейс приложения W1x и цикл интерактивного диалога."""
 import sys
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -13,7 +12,6 @@ from . import config
 from . import models as models_mod
 from .catalog_ui import first_time_setup_wizard
 from .chat_store import (
-    SaveChatResult,
     consume_conflict_notice,
     load_current_chat_with_status,
     save_current_chat,
@@ -23,15 +21,9 @@ from .cli import parse_cli_args, run_cli_oneshot
 from .clipboard import copy_to_clipboard
 from .commands import (
     dispatch_slash_command,
-    handle_memory_cmd,
-    handle_pull_cmd,
-    handle_testpy_cmd,
-    handle_think_cmd,
-    handle_workspace_cmd,
     looks_like_launch_command,
-    print_tools_panel,
 )
-from .config import ACTIVE_SESSION_DATA, EXIT_COMMANDS, is_stats_enabled, load_user_config
+from .config import EXIT_COMMANDS, is_stats_enabled, load_user_config
 from .engine import generate_answer
 from .logging_setup import setup_logging
 from .memory import (
@@ -52,9 +44,9 @@ from .models import (
 )
 from .models_ui import choose_model, interactive_config_menu, print_models
 from .prompts import (
+    bind_session_state,
     read_input,
     secondary_session,
-    set_undo_persist_callback,
 )
 from .pull_manager import GLOBAL_PULL_MANAGER
 from .session import (
@@ -94,17 +86,6 @@ __all__ = [
     "run_interactive_python_test",
 ]
 
-# Обратная совместимость для тестов и внешних вызовов
-_SessionState = SessionState
-_run_cli_oneshot = run_cli_oneshot
-_dispatch_slash_command = dispatch_slash_command
-_handle_memory_cmd = handle_memory_cmd
-_handle_testpy_cmd = handle_testpy_cmd
-_handle_pull_cmd = handle_pull_cmd
-_handle_think_cmd = handle_think_cmd
-_handle_workspace_cmd = handle_workspace_cmd
-_print_tools_panel = print_tools_panel
-
 
 def installed_models() -> list[str]:
     """Вернуть установленные модели через текущую ссылку модуля models."""
@@ -121,38 +102,16 @@ def shutdown() -> None:
         console.print("[dim]Сессия завершена.[/dim]")
 
 
-_DEFAULT_SAVE_CURRENT_CHAT = save_current_chat
-_DEFAULT_CONSUME_CONFLICT_NOTICE = consume_conflict_notice
-
-
 def _persist_session_chat(state: SessionState) -> bool:
     """Сохранить текущий диалог на диск только если загрузка сессии прошла без ошибок."""
     if not state.chat_loaded_ok:
         return False
-    use_default = (
-        save_current_chat is _DEFAULT_SAVE_CURRENT_CHAT
-        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
-    )
     return persist_session_chat(
         state.system_prompt,
         state.messages,
-        save_fn=None if use_default else save_current_chat,
         consume_notice_fn=consume_conflict_notice,
         console=console,
     )
-
-
-def _save_chat_for_commands(
-    system_prompt: str,
-    messages: Sequence[ChatMessage],
-) -> bool | SaveChatResult:
-    """Адаптер сохранения истории для обработчиков слэш-команд."""
-    if (
-        save_current_chat is _DEFAULT_SAVE_CURRENT_CHAT
-        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
-    ):
-        return save_current_chat_with_result(system_prompt, messages, consume_notice=True)
-    return save_current_chat(system_prompt, list(messages))
 
 
 def _record_direct_reply(
@@ -235,20 +194,17 @@ def _run_agy_turn(
         effective_include_context = decision == "with_context"
     started_ns = time.perf_counter_ns()
     try:
-        try:
-            result = run_agy_for_user(
-                task_text,
-                state.messages,
-                include_context=effective_include_context,
-            )
-        except TypeError:
-            result = run_agy_for_user(task_text, state.messages)
+        result = run_agy_for_user(
+            task_text,
+            state.messages,
+            include_context=effective_include_context,
+        )
     except KeyboardInterrupt:
         console.print("\n[yellow]Antigravity остановлена пользователем.[/yellow]")
         return
-    if result.startswith("ESCALATE_ERROR:"):
+    if not result.ok:
         return
-    _record_direct_reply(user_text, result, "Antigravity", started_ns, state)
+    _record_direct_reply(user_text, result.text, "Antigravity", started_ns, state)
 
 
 def _emit_memory_reply(prompt: str, reply_text: str, state: SessionState) -> bool:
@@ -498,8 +454,6 @@ def _run_interactive_chat(model: str) -> int:
     start_background_preload(model)
 
     system_prompt, messages, chat_loaded_ok = load_current_chat_with_status()
-    ACTIVE_SESSION_DATA["messages"] = messages
-    ACTIVE_SESSION_DATA["system_prompt"] = system_prompt
     migrated_facts = migrate_explicit_memory(messages) if chat_loaded_ok else 0
 
     last_response = next(
@@ -519,6 +473,7 @@ def _run_interactive_chat(model: str) -> int:
         last_response=last_response,
         chat_loaded_ok=chat_loaded_ok,
     )
+    bind_session_state(state, persist_fn=save_current_chat)
     print_header(state.model)
     if not state.chat_loaded_ok:
         console.print(
@@ -570,7 +525,7 @@ def _run_interactive_chat(model: str) -> int:
                     argument,
                     state,
                     run_agy_turn_fn=_run_agy_turn,
-                    save_chat_fn=_save_chat_for_commands,
+                    save_chat_fn=save_current_chat_with_result,
                 ):
                     continue
 
@@ -610,6 +565,7 @@ def _run_interactive_chat(model: str) -> int:
                 console.print("\n[dim]Действие прервано. Для выхода введи q или /exit.[/dim]")
                 continue
     finally:
+        bind_session_state(None)
         shutdown()
 
 
@@ -622,7 +578,6 @@ def main() -> None:
 
     configure_utf8_console()
     register_console_ctrl_handler()
-    set_undo_persist_callback(lambda sp, msgs: save_current_chat(sp, msgs))
 
     if parsed.action != "interactive":
         exit_code = run_cli_oneshot(

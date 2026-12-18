@@ -19,10 +19,9 @@ def main() -> None:
 
     path_names = ("DATA_DIR", "CHAT_DIR", "CURRENT_CHAT_PATH", "FACTS_PATH", "CONFIG_FILE_PATH")
     original_paths = {name: getattr(config, name) for name in path_names}
-    original_session_data = dict(config.ACTIVE_SESSION_DATA)
+    original_session_binding = prompts_mod.get_session_binding()
     installed_models = models.installed_models
     previous_last_error = models.LAST_LIST_ERROR
-    previous_undo_callback = prompts_mod._undo_persist_callback
     w1x_logger = logging.getLogger("w1x")
     original_handlers = list(w1x_logger.handlers)
     original_level = w1x_logger.level
@@ -58,9 +57,7 @@ def main() -> None:
                             pass
                 w1x_logger.handlers[:] = original_handlers
                 w1x_logger.setLevel(original_level)
-                prompts_mod.set_undo_persist_callback(previous_undo_callback)
-                config.ACTIVE_SESSION_DATA.clear()
-                config.ACTIVE_SESSION_DATA.update(original_session_data)
+                prompts_mod.restore_session_binding(original_session_binding)
                 for name, path in original_paths.items():
                     setattr(config, name, path)
                 models.installed_models = installed_models

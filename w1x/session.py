@@ -1,5 +1,4 @@
 """Управление состоянием интерактивной сессии W1x и заголовками интерфейса."""
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,19 +7,13 @@ from typing import Any
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
-from . import config
-from .chat_store import SaveChatResult, new_context, save_current_chat_with_result
+from . import chat_store
+from .chat_store import SaveChatResult, new_context
 from .config import APP_VERSION
 from .stats import add_to_totals, empty_totals
 from .terminal import console as _default_console
+from .tools.workspace import get_file_workspace
 from .types import ChatMessage, SessionTotals, StatsRecord
-
-
-def _get_console() -> Any:
-    app_mod = sys.modules.get("w1x.app")
-    if app_mod is not None and hasattr(app_mod, "console"):
-        return app_mod.console
-    return _default_console
 
 
 @dataclass
@@ -40,9 +33,7 @@ class SessionState:
     cancelled_prompt: str = ""
     cancelled_allow_antigravity: bool = False
     chat_loaded_ok: bool = True
-
-    def __post_init__(self) -> None:
-        self.sync_active_data()
+    last_persist_error: bool = False
 
     @property
     def allow_antigravity_for_last_turn(self) -> bool:
@@ -53,35 +44,13 @@ class SessionState:
                 return msg.get("allow_antigravity") is True
         return False
 
-    def sync_active_data(self) -> None:
-        """Синхронизировать состояние с глобальным фасадом для обратной совместимости."""
-        config.ACTIVE_SESSION_DATA["session_state"] = self
-        config.ACTIVE_SESSION_DATA["messages"] = self.messages
-        config.ACTIVE_SESSION_DATA["system_prompt"] = self.system_prompt
-        config.ACTIVE_SESSION_DATA["chat_loaded_ok"] = self.chat_loaded_ok
-        if self.cancelled_prompt:
-            config.ACTIVE_SESSION_DATA["cancelled_prompt"] = self.cancelled_prompt
-            config.ACTIVE_SESSION_DATA["cancelled_allow_antigravity"] = self.cancelled_allow_antigravity
-        else:
-            config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
-            config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", None)
-
     def set_cancelled_prompt(self, prompt: str, *, allow_antigravity: bool = False) -> None:
         self.cancelled_prompt = prompt
         self.cancelled_allow_antigravity = allow_antigravity
-        config.ACTIVE_SESSION_DATA["cancelled_prompt"] = prompt
-        config.ACTIVE_SESSION_DATA["cancelled_allow_antigravity"] = allow_antigravity
 
     def pop_cancelled_turn(self) -> tuple[str, bool]:
-        if self.cancelled_prompt:
-            res = self.cancelled_prompt
-            allow_agy = self.cancelled_allow_antigravity
-            config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", None)
-            config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", None)
-        else:
-            res = str(config.ACTIVE_SESSION_DATA.pop("cancelled_prompt", "") or "")
-            raw_allow = config.ACTIVE_SESSION_DATA.pop("cancelled_allow_antigravity", False)
-            allow_agy = raw_allow is True
+        res = self.cancelled_prompt
+        allow_agy = self.cancelled_allow_antigravity
         self.cancelled_prompt = ""
         self.cancelled_allow_antigravity = False
         return res, allow_agy
@@ -99,7 +68,6 @@ class SessionState:
         elif allow_antigravity is True:
             msg["allow_antigravity"] = True
         self.messages.append(msg)
-        self.sync_active_data()
 
     def append_assistant_reply(self, reply: str, stats: StatsRecord | None, *, replace_last: bool = False) -> None:
         if replace_last and self.messages and self.messages[-1].get("role") == "assistant":
@@ -113,7 +81,6 @@ class SessionState:
         self.stats_history.append(stats)
         if stats:
             add_to_totals(self.totals, stats)
-        self.sync_active_data()
 
     def reset_context(self) -> None:
         self.pop_cancelled_prompt()
@@ -122,7 +89,6 @@ class SessionState:
         self.last_response = ""
         self.totals = empty_totals()
         self.stats_history.clear()
-        self.sync_active_data()
 
     def undo_turn(self) -> bool:
         self.pop_cancelled_prompt()
@@ -144,7 +110,6 @@ class SessionState:
                 (item["content"] for item in reversed(self.messages) if item["role"] == "assistant"),
                 "",
             )
-            self.sync_active_data()
         return removed
 
     def rollback_last_turn(self) -> None:
@@ -154,7 +119,6 @@ class SessionState:
             (item["content"] for item in reversed(self.messages) if item.get("role") == "assistant"),
             "",
         )
-        self.sync_active_data()
 
 
 def persist_session_chat(
@@ -166,7 +130,7 @@ def persist_session_chat(
     console: Any | None = None,
 ) -> bool:
     """Сохранить текущий диалог и вывести предупреждения о конфликте или ошибке записи."""
-    target_console = console if console is not None else _get_console()
+    target_console = console if console is not None else _default_console
     if save_fn is not None:
         raw_result = save_fn(system_prompt, list(messages))
         if isinstance(raw_result, SaveChatResult):
@@ -176,7 +140,7 @@ def persist_session_chat(
             saved = bool(raw_result)
             conflict_path = consume_notice_fn() if consume_notice_fn is not None else None
     else:
-        result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+        result = chat_store.save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
         saved = result.saved
         conflict_path = result.conflict_path
 
@@ -202,9 +166,10 @@ def print_status(
     console: Any | None = None,
 ) -> None:
     """Вывести панель текущего состояния сессии и модели."""
-    target_console = console if console is not None else _get_console()
+    target_console = console if console is not None else _default_console
     think_text = "выключен" if not think_mode else str(think_mode)
     turns = sum(message["role"] == "user" for message in messages)
+    workspace_root = get_file_workspace()
     lines = [
         f"Модель: [bold]{escape_markup(model)}[/bold]",
         "ИИ: [bold]W1x[/bold]  •  разработчик: [bold]W1bbex[/bold]",
@@ -212,7 +177,7 @@ def print_status(
         f"Thinking: [bold]{think_text}[/bold]",
         "Инструменты: [bold]поиск, время, калькулятор, Python, память, "
         "файлы, Antigravity[/bold]",
-        f"Папка проекта: [bold]{escape_markup(str(config.ACTIVE_FILE_ROOT)) if config.ACTIVE_FILE_ROOT else 'не выбрана'}[/bold]",
+        f"Папка проекта: [bold]{escape_markup(str(workspace_root)) if workspace_root else 'не выбрана'}[/bold]",
         f"Статистика: [bold]{'включена' if stats_enabled else 'выключена'}[/bold]",
         f"Сообщений пользователя: [bold]{turns}[/bold]",
     ]
@@ -236,7 +201,7 @@ def print_status(
 
 def print_header(model: str, *, console: Any | None = None) -> None:
     """Вывести стартовый баннер с активной моделью."""
-    target_console = console if console is not None else _get_console()
+    target_console = console if console is not None else _default_console
     target_console.print(
         Panel(
             f"[bold green]{escape_markup(model)}[/bold green]\n"
@@ -251,7 +216,7 @@ def print_header(model: str, *, console: Any | None = None) -> None:
 
 def print_help(*, console: Any | None = None) -> None:
     """Вывести справку по горячим клавишам и слэш-командам."""
-    target_console = console if console is not None else _get_console()
+    target_console = console if console is not None else _default_console
     target_console.print(
         """
 [bold]Ввод[/bold]

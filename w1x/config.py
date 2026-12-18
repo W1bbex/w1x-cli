@@ -2,9 +2,7 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import tempfile
-import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -275,13 +273,4 @@ MAX_RESPONSE_TOKENS = 2048
 AGY_TIMEOUT_SECONDS = 240
 AGY_MAX_PROMPT_CHARS = 5500
 AGY_MAX_OUTPUT_CHARS = 30000
-
-ACTIVE_FILE_ROOT: Path | None = None
-ACTIVE_AGY_PROCESS: subprocess.Popen[str] | None = None
-ACTIVE_AGY_LOCK = threading.Lock()
-
-ACTIVE_SESSION_DATA: dict[str, Any] = {
-    "messages": [],
-    "system_prompt": "",
-}
 

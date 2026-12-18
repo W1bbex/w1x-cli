@@ -118,7 +118,7 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
     )
     monkeypatch.setattr(app, "migrate_explicit_memory", lambda _: 0)
     monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
-    monkeypatch.setattr(commands, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+    monkeypatch.setattr(commands.chat_store, "save_current_chat_with_result", lambda sp, msgs, **_kw: saved_calls.append((sp, list(msgs))))
     monkeypatch.setattr(app, "print_header", lambda _: None)
     monkeypatch.setattr(app, "shutdown", lambda: None)
     monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
@@ -140,7 +140,7 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
         "/new",
         "второй вопрос",
     ])
-    prompts.set_undo_persist_callback(lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+    monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
 
     def _next_input() -> str:
         try:
@@ -247,13 +247,13 @@ def test_antigravity_cancel_invokes_tree_kill(monkeypatch):
         lambda cmd, **kwargs: run_calls.append(cmd) or SimpleNamespace(returncode=0),
     )
 
-    with config.ACTIVE_AGY_LOCK:
-        config.ACTIVE_AGY_PROCESS = FakeProc()  # type: ignore[assignment]
+    with antigravity._AGY_LOCK:
+        antigravity._ACTIVE_AGY_PROCESS = FakeProc()  # type: ignore[assignment]
     try:
         antigravity.cancel_active_agy()
     finally:
-        with config.ACTIVE_AGY_LOCK:
-            config.ACTIVE_AGY_PROCESS = None
+        with antigravity._AGY_LOCK:
+            antigravity._ACTIVE_AGY_PROCESS = None
 
     assert 424242 in killed_pids
     if os.name == "nt":
@@ -448,7 +448,7 @@ def test_chat_store_persists_per_turn_declined_antigravity_across_restart(tmp_pa
     assert restored[3].get("allow_antigravity") is False
 
     seen_flags: list[bool] = []
-    state = app._SessionState(model="demo", system_prompt=sys_prompt, messages=restored)
+    state = app.SessionState(model="demo", system_prompt=sys_prompt, messages=restored)
     monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
     monkeypatch.setattr(
         app,

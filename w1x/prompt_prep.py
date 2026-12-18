@@ -1,5 +1,4 @@
 """Координатор подготовки контекста, системного промпта и shortcut-ответов."""
-import inspect
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -81,20 +80,6 @@ def _precompute_math_block(last_user_text: str) -> str:
     return precompute_math_block(last_user_text, calculate_fn=calculate_expression)
 
 
-def _invoke_relevant_memory_block(query: str, max_tokens: int) -> str:
-    try:
-        sig = inspect.signature(relevant_memory_block)
-        params = sig.parameters.values()
-        accepts_max_tokens = "max_tokens" in sig.parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in params
-        )
-    except (TypeError, ValueError):
-        accepts_max_tokens = False
-    if accepts_max_tokens:
-        return relevant_memory_block(query, max_tokens=max_tokens)
-    return relevant_memory_block(query)
-
-
 def _build_runtime_system_prompt(
     model: str,
     base_prompt: str,
@@ -169,7 +154,7 @@ def _build_runtime_system_prompt(
         base_only_tokens = estimate_tokens(base_only) + 4
 
     memory_budget = max(0, max_system_tokens - base_only_tokens)
-    memory_block = _invoke_relevant_memory_block(last_user_text, memory_budget)
+    memory_block = relevant_memory_block(last_user_text, max_tokens=memory_budget)
     trimmed_memory = trim_memory_block(memory_block, memory_budget) if memory_block else ""
     return _assemble(base_prompt, trimmed_memory, cur_tool_inst, cur_fmt_inst)
 

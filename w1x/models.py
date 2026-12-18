@@ -91,25 +91,11 @@ def installed_models(*, show_error: bool = True) -> list[str]:
     return names
 
 
-_DEFAULT_INSTALLED_MODELS = installed_models
-
-
 def get_installed_models_with_status(
     *, show_error: bool = True
 ) -> tuple[list[str], Exception | None]:
     """Получить список установленных в Ollama моделей и объект ошибки (если возникла)."""
-    global LAST_LIST_ERROR
-    if installed_models is _DEFAULT_INSTALLED_MODELS:
-        return _fetch_installed_models_unlocked(show_error=show_error)
-    try:
-        names = installed_models(show_error=show_error)
-    except TypeError:
-        names = installed_models()
-    if names:
-        return names, None
-    with _LIST_LOCK:
-        err = LAST_LIST_ERROR
-    return names, err
+    return _fetch_installed_models_unlocked(show_error=show_error)
 
 
 def running_models_with_status(*, gpu_only: bool = False) -> tuple[list[str], Exception | None]:
@@ -168,9 +154,6 @@ def unload_all_models() -> list[str]:
     """Выгрузить все активные модели из VRAM."""
     unloaded, _ = unload_all_models_with_status()
     return unloaded
-
-
-_DEFAULT_UNLOAD_ALL_MODELS = unload_all_models
 
 
 def register_console_ctrl_handler() -> None:
@@ -251,9 +234,7 @@ def reset_all_models(show_message: bool = False, *, wait_timeout: float = 0.0) -
             pending.event.wait(timeout=remaining)
 
     def _run_unload() -> tuple[list[str], Exception | None]:
-        if unload_all_models is _DEFAULT_UNLOAD_ALL_MODELS:
-            return unload_all_models_with_status()
-        return unload_all_models(), None
+        return unload_all_models_with_status()
 
     unloaded: list[str]
     error: Exception | None

@@ -30,6 +30,28 @@ from w1x.testpy import has_explicit_top_call, is_valid_python
 from w1x.tools import python_runner
 
 
+def _popen_via_run(run_fn):
+    real_popen = subprocess.Popen
+
+    class _FakePopen:
+        def __init__(self, arguments, **kwargs):
+            cur = subprocess.Popen
+            subprocess.Popen = real_popen
+            try:
+                completed = run_fn(arguments, **kwargs)
+            finally:
+                subprocess.Popen = cur
+            self.returncode = completed.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    return _FakePopen
+
+
 def test_ctrl_s_uses_session_state_undo_and_updates_last_response(monkeypatch):
     state = session.SessionState(
         model="demo",
@@ -42,7 +64,7 @@ def test_ctrl_s_uses_session_state_undo_and_updates_last_response(monkeypatch):
         last_response="ответ 1",
     )
     persisted = []
-    prompts.set_undo_persist_callback(lambda sp, msgs: persisted.append((sp, list(msgs))))
+    prompts.bind_session_state(state, persist_fn=lambda sp, msgs: persisted.append((sp, list(msgs))))
     buf = SimpleNamespace(text="", cursor_position=0)
     event = SimpleNamespace(app=SimpleNamespace(current_buffer=buf))
 
@@ -103,8 +125,8 @@ def test_models_ui_handles_unicode_digits_pgdn_and_non_interactive_empty(monkeyp
     assert any("целое неотрицательное" in p for p in printed)
 
     many = [f"m{i}:4b" for i in range(15)]
-    monkeypatch.setattr(models_ui, "installed_models", lambda: many)
-    monkeypatch.setattr(models_ui, "running_models", lambda: [])
+    monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (many, None))
+    monkeypatch.setattr(models_ui, "vram_models", lambda: set())
     monkeypatch.setattr(models_ui, "save_last_model", lambda _: True)
     nav = iter(["END", "UP", "ENTER"])
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(nav, "EXIT"))
@@ -206,7 +228,7 @@ def test_python_runner_forwards_stream_attributes_and_exit_codes(tmp_path, monke
         child_results.append(result)
         return result
 
-    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(run_without_window))
     code = (
         "import sys\n"
         "print('stream-encoding=' + sys.stdout.encoding)\n"
@@ -235,7 +257,7 @@ def test_terminal_runner_captures_subprocess_crash_returncode(tmp_path, monkeypa
     (session_dir / "exit_code.txt").write_text("0", encoding="utf-8")
 
     fake_proc = subprocess.CompletedProcess(args=["python", "runner.py"], returncode=42)
-    monkeypatch.setattr(testpy.subprocess, "run", lambda *args, **kwargs: fake_proc)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(lambda *args, **kwargs: fake_proc))
 
     exit_code, log = testpy.run_interactive_python_test("print('crash')")
     assert exit_code == 42
@@ -317,8 +339,8 @@ def test_secondary_session_isolated_from_repl_bindings(monkeypatch):
 
 def test_ctrl_s_keeps_lone_assistant_message(monkeypatch):
     messages = [{"role": "assistant", "content": "only assistant"}]
-    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "messages", messages)
-    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "cancelled_prompt", "")
+    state = session.SessionState(model="demo", system_prompt="sys", messages=messages)
+    prompts.bind_session_state(state)
     event = types.SimpleNamespace(
         app=types.SimpleNamespace(
             current_buffer=types.SimpleNamespace(text="", cursor_position=0)
@@ -378,21 +400,20 @@ def test_terminal_undo_uses_injected_callback(monkeypatch):
     def fake_save(system_prompt, messages):
         saved.append((system_prompt, list(messages)))
 
-    prompts.set_undo_persist_callback(fake_save)
     messages = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "hi"},
     ]
-    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "messages", messages)
-    monkeypatch.setitem(config.ACTIVE_SESSION_DATA, "system_prompt", "sys")
+    state = session.SessionState(model="demo", system_prompt="sys", messages=messages)
+    prompts.bind_session_state(state, persist_fn=fake_save)
     buf = types.SimpleNamespace(text="", cursor_position=0)
     event = types.SimpleNamespace(app=types.SimpleNamespace(current_buffer=buf))
 
     try:
         prompts.undo_and_restore_prompt(event)
     finally:
-        prompts.set_undo_persist_callback(None)
+        prompts.bind_session_state(None)
 
     assert buf.text == "hello"
     assert len(messages) == 1
@@ -425,7 +446,7 @@ if __name__ == "__main__":
             timeout=10,
         )
 
-    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(run_without_window))
     exit_code, log = testpy.run_interactive_python_test(code)
     assert count_file.exists()
     assert count_file.read_text(encoding="utf-8").strip().splitlines() == ["call"]
@@ -511,7 +532,7 @@ def test_run_interactive_python_test_handles_signals_and_errors(monkeypatch):
     def fake_interrupt(*args, **kwargs):
         raise KeyboardInterrupt()
 
-    monkeypatch.setattr(testpy.subprocess, "run", fake_interrupt)
+    monkeypatch.setattr(testpy.subprocess, "Popen", fake_interrupt)
     code, log = testpy.run_interactive_python_test("print('hello')")
     assert code == 130
     assert "прервано пользователем" in log
@@ -519,7 +540,7 @@ def test_run_interactive_python_test_handles_signals_and_errors(monkeypatch):
     def fake_oserror(*args, **kwargs):
         raise OSError("Permission denied")
 
-    monkeypatch.setattr(testpy.subprocess, "run", fake_oserror)
+    monkeypatch.setattr(testpy.subprocess, "Popen", fake_oserror)
     code_err, log_err = testpy.run_interactive_python_test("print('hello')")
     assert code_err == 1
     assert "Не удалось запустить процесс" in log_err
@@ -569,7 +590,7 @@ def test_testpy_runner_handles_utf8_symbols_and_records_input_prompts(tmp_path, 
         return run(arguments, input="Alice\nq\n", capture_output=True, text=True,
                    encoding="utf-8", errors="replace", env=env, timeout=10)
 
-    monkeypatch.setattr(testpy.subprocess, "run", run_cp866)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(run_cp866))
     exit_code, log = testpy.run_interactive_python_test("name = input('Введите имя: ')\nprint('Привет', name)")
     assert exit_code == 0
     assert "Введите имя: " in log
@@ -619,7 +640,7 @@ def test_testpy_runner_does_not_reinvoke_run_after_main_or_indirect_call(tmp_pat
             timeout=10,
         )
 
-    monkeypatch.setattr(testpy.subprocess, "run", run_without_window)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(run_without_window))
 
     count_file_1 = tmp_path / "run_calls.txt"
     code_with_run_helper = f"""
@@ -657,7 +678,7 @@ def test_testpy_keeps_latest_run_in_snippet_and_updates_log_on_restart(tmp_path,
     latest_run = "--- Запуск #2 (код 0) ---\nИТОГ_ВТОРОГО_ЗАПУСКА"
     full_log = f"{long_old_run}\n\n{latest_run}"
 
-    monkeypatch.setattr("w1x.app.run_interactive_python_test", lambda _code: (0, full_log))
+    monkeypatch.setattr(commands, "run_interactive_python_test", lambda _code: (0, full_log))
     msgs = [{"role": "assistant", "content": "```python\nprint(1)\n```"}]
     commands.handle_testpy_cmd("", msgs, "sys", "", can_persist=False)
     report_content = msgs[-2]["content"]
@@ -781,7 +802,7 @@ def test_testpy_prefers_python_fence_supports_unfenced_assign_and_masks_input(tm
             timeout=10,
         )
 
-    monkeypatch.setattr(testpy.subprocess, "run", run_secret)
+    monkeypatch.setattr(testpy.subprocess, "Popen", _popen_via_run(run_secret))
     rc, log = testpy.run_interactive_python_test("val = input('Token: ')\nprint('Done')")
     assert rc == 0
     assert "SUPER_SECRET_INPUT_123" not in log

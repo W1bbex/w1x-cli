@@ -252,8 +252,8 @@ def test_worker_lifecycle_via_public_queue_effects(monkeypatch):
 
 
 def test_reset_all_models_delegates_without_forwarding_display_option(monkeypatch):
-    unload = MagicMock(return_value=["test-model"])
-    monkeypatch.setattr(models, "unload_all_models", unload)
+    unload = MagicMock(return_value=(["test-model"], None))
+    monkeypatch.setattr(models, "unload_all_models_with_status", unload)
     res = models.reset_all_models(show_message=True)
     assert res == ["test-model"]
     unload.assert_called_once_with()
@@ -263,12 +263,12 @@ def test_pull_manager_lock_free_fetch_and_multilayer_none_chunks(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
     lock_states = []
 
-    def fake_installed_models():
+    def fake_installed_models(show_error=True):
         lock_states.append(mgr._lock.locked())
         models.LAST_LIST_ERROR = None
-        return ["existing:latest"]
+        return ["existing:latest"], None
 
-    monkeypatch.setattr(models, "installed_models", fake_installed_models)
+    monkeypatch.setattr(models, "get_installed_models_with_status", fake_installed_models)
 
     installed_copy = mgr.get_installed()
     assert installed_copy == {"existing:latest"}
@@ -312,7 +312,7 @@ def test_pull_manager_lock_free_fetch_and_multilayer_none_chunks(monkeypatch):
 
 
 def test_reset_all_models_and_exact_vram_tag_selection(monkeypatch):
-    monkeypatch.setattr(models, "unload_all_models", lambda: ["qwen2.5:14b"])
+    monkeypatch.setattr(models, "unload_all_models_with_status", lambda: (["qwen2.5:14b"], None))
     printed = []
     monkeypatch.setattr(models.console, "print", lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)))
 
@@ -338,12 +338,12 @@ def test_pull_manager_run_cli_pull_unified(monkeypatch):
         yield {"status": "downloading", "completed": 500, "total": 1000}
         yield {"status": "success", "completed": 1000, "total": 1000}
 
-    def fake_installed():
+    def fake_installed(show_error=True):
         models.LAST_LIST_ERROR = None
-        return list(pulled_models)
+        return list(pulled_models), None
 
     monkeypatch.setattr(pull_manager, "pull", fake_pull)
-    monkeypatch.setattr(models, "installed_models", fake_installed)
+    monkeypatch.setattr(models, "get_installed_models_with_status", fake_installed)
 
     mgr.run_cli_pull(["first:7b", "second:4b"])
     assert pulled_models == ["first:7b", "second:4b"]
@@ -353,13 +353,14 @@ def test_pull_manager_run_cli_pull_unified(monkeypatch):
 def test_pull_manager_cooldown_and_cli_pull_abort_on_offline(monkeypatch):
     call_count = 0
 
-    def fake_installed():
+    def fake_installed(show_error=True):
         nonlocal call_count
         call_count += 1
-        models.LAST_LIST_ERROR = ConnectionRefusedError("Server down")
-        return []
+        err = ConnectionRefusedError("Server down")
+        models.LAST_LIST_ERROR = err
+        return [], err
 
-    monkeypatch.setattr(models, "installed_models", fake_installed)
+    monkeypatch.setattr(models, "get_installed_models_with_status", fake_installed)
 
     mgr = AsyncPullManager()
     assert mgr.get_installed() == set()
@@ -389,7 +390,7 @@ def test_installed_models_show_error_suppression_and_lock(monkeypatch):
 
 def test_pull_manager_enqueue_normalizes_latest_and_evicts_on_force_refresh(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
-    monkeypatch.setattr(models, "installed_models", lambda **kwargs: ["llama3.2:latest"])
+    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **_kw: (["llama3.2:latest"], None))
 
     # Enqueueing without :latest should recognize it's already installed
     res = mgr.enqueue("llama3.2")
@@ -460,7 +461,7 @@ def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
     pull_started = threading.Event()
     poll_entered = threading.Event()
     gate = threading.Event()
-    monkeypatch.setattr(models, "installed_models", lambda **kwargs: [])
+    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **_kw: ([], None))
     monkeypatch.setattr(pull_manager.time, "sleep", lambda _sec: poll_entered.set())
 
     def fake_pull(name, stream=True):
@@ -636,7 +637,7 @@ def test_refresh_installed_non_force_prunes_externally_removed_model(monkeypatch
     mgr._installed_cache = {"stale-model:latest"}
 
     monkeypatch.setattr(models, "get_installed_models_with_status", lambda **kwargs: ([], None))
-    monkeypatch.setattr(models, "installed_models", lambda **kwargs: [])
+    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **_kw: ([], None))
     monkeypatch.setattr(models, "LAST_LIST_ERROR", None)
 
     installed = mgr.refresh_installed(force=False)
@@ -646,7 +647,7 @@ def test_refresh_installed_non_force_prunes_externally_removed_model(monkeypatch
 
 
 def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch):
-    from w1x import app, cli
+    from w1x import cli
 
     task = DownloadTask("bad:4b")
     task.status = "error"
@@ -677,8 +678,11 @@ def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch)
     assert ok is False
     assert "Ошибка загрузки bad:4b" in buf.getvalue()
 
-    monkeypatch.setattr(app, "first_time_setup_wizard", lambda: None)
-    assert cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: []) == 1
+    assert cli.run_cli_oneshot(
+        ["pull"],
+        installed_models_fn=lambda: [],
+        first_time_setup_wizard_fn=lambda: None,
+    ) == 1
 
     monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda: "bad:4b")
     monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: False)

@@ -18,10 +18,36 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.selection import SelectionType
 
 from .clipboard import copy_to_clipboard, read_clipboard_text
-from .config import ACTIVE_SESSION_DATA, COMMAND_HINTS
+from .config import COMMAND_HINTS
 from .types import ChatMessage
 
+_bound_session_state: Any | None = None
 _undo_persist_callback: Callable[[str, list[ChatMessage]], Any] | None = None
+
+
+def bind_session_state(
+    state: Any | None,
+    *,
+    persist_fn: Callable[[str, list[ChatMessage]], Any] | None = None,
+) -> None:
+    """Привязать активное состояние сессии (и опционально callback сохранения) для Ctrl+S."""
+    global _bound_session_state, _undo_persist_callback
+    _bound_session_state = state
+    if persist_fn is not None or state is None:
+        _undo_persist_callback = persist_fn
+
+
+def get_session_binding() -> tuple[Any | None, Callable[[str, list[ChatMessage]], Any] | None]:
+    """Вернуть текущую привязку сессии и callback сохранения."""
+    return _bound_session_state, _undo_persist_callback
+
+
+def restore_session_binding(
+    binding: tuple[Any | None, Callable[[str, list[ChatMessage]], Any] | None],
+) -> None:
+    """Восстановить ранее сохранённую привязку сессии и callback сохранения."""
+    global _bound_session_state, _undo_persist_callback
+    _bound_session_state, _undo_persist_callback = binding
 
 
 def set_undo_persist_callback(
@@ -247,65 +273,34 @@ def exit_app_ctrl_q(event: Any) -> None:
 
 @bindings.add("c-s")
 def undo_and_restore_prompt(event: Any) -> None:
-    session_state = ACTIVE_SESSION_DATA.get("session_state")
-    if session_state is not None and hasattr(session_state, "pop_cancelled_prompt"):
-        cancelled_prompt = session_state.pop_cancelled_prompt()
-    else:
-        cancelled_prompt = str(ACTIVE_SESSION_DATA.pop("cancelled_prompt", "") or "")
+    session_state = _bound_session_state
+    if session_state is None:
+        return
+    cancelled_prompt = session_state.pop_cancelled_prompt()
     if cancelled_prompt:
         buffer = event.app.current_buffer
         buffer.text = cancelled_prompt
         buffer.cursor_position = len(buffer.text)
         return
 
-    if session_state is not None and hasattr(session_state, "undo_turn"):
-        state_messages: list[ChatMessage] = session_state.messages
-        last_user_prompt = ""
-        if state_messages and state_messages[-1].get("role") == "user":
-            last_user_prompt = state_messages[-1].get("content", "")
-        elif (
-            len(state_messages) >= 2
-            and state_messages[-1].get("role") == "assistant"
-            and state_messages[-2].get("role") == "user"
-        ):
-            last_user_prompt = state_messages[-2].get("content", "")
-        if session_state.undo_turn():
-            if callable(_undo_persist_callback) and getattr(
-                session_state, "chat_loaded_ok", True
-            ):
-                saved = _undo_persist_callback(session_state.system_prompt, session_state.messages)
-                if saved is False:
-                    ACTIVE_SESSION_DATA["last_persist_error"] = True
-            if last_user_prompt:
-                buffer = event.app.current_buffer
-                buffer.text = last_user_prompt
-                buffer.cursor_position = len(buffer.text)
-        return
-
-    messages: list[ChatMessage] = ACTIVE_SESSION_DATA.get("messages", [])
-    system_prompt = str(ACTIVE_SESSION_DATA.get("system_prompt", "") or "")
-    last_user_prompt = ""
-    removed = False
-
-    if messages and messages[-1].get("role") == "user":
-        last_user_prompt = messages.pop().get("content", "")
-        removed = True
+    state_messages: list[ChatMessage] = session_state.messages
+    if state_messages and state_messages[-1].get("role") == "user":
+        last_user_prompt = state_messages[-1].get("content", "")
     elif (
-        len(messages) >= 2
-        and messages[-1].get("role") == "assistant"
-        and messages[-2].get("role") == "user"
+        len(state_messages) >= 2
+        and state_messages[-1].get("role") == "assistant"
+        and state_messages[-2].get("role") == "user"
     ):
-        messages.pop()
-        last_user_prompt = messages.pop().get("content", "")
-        removed = True
-
-    if removed:
-        if callable(_undo_persist_callback) and ACTIVE_SESSION_DATA.get(
-            "chat_loaded_ok", True
+        last_user_prompt = state_messages[-2].get("content", "")
+    else:
+        return
+    if session_state.undo_turn():
+        if callable(_undo_persist_callback) and getattr(
+            session_state, "chat_loaded_ok", True
         ):
-            saved = _undo_persist_callback(system_prompt, messages)
+            saved = _undo_persist_callback(session_state.system_prompt, session_state.messages)
             if saved is False:
-                ACTIVE_SESSION_DATA["last_persist_error"] = True
+                session_state.last_persist_error = True
         if last_user_prompt:
             buffer = event.app.current_buffer
             buffer.text = last_user_prompt
