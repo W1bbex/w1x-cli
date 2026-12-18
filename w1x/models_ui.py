@@ -130,28 +130,12 @@ def print_models(models: Sequence[str], default_model: str | None = None) -> Non
     console.print(render_models_panel(models, idx, active_in_vram, interactive=False))
 
 
-def choose_model(current: str | None = None) -> str | None:
-    """Интерактивно выбрать активную модель или запустить загрузку новой."""
-    models, list_err = models_mod.get_installed_models_with_status()
-
-    if not models:
-        if list_err is not None:
-            return None
-        new_model = first_time_setup_wizard()
-        if new_model:
-            models = installed_models()
-        if not models:
-            console.print("[yellow]Модель не выбрана.[/yellow]")
-            return None
-
-    valid_current = current if current and current not in {"не выбрана", "None"} else None
-    default_model = resolve_installed_model(valid_current, models) or get_last_model(models)
-    selected_idx = _find_model_index(models, default_model)
+def _run_model_picker_loop(
+    models: Sequence[str],
+    selected_idx: int,
+    active_in_vram: AbstractSet[str],
+) -> tuple[int | None, int]:
     total_items = len(models) + 1
-
-    active_in_vram = _get_active_vram_models()
-
-    console.print()
     term_height = shutil.get_terminal_size((80, 25)).lines
     page_size = max(4, min(12, term_height - 10))
     try:
@@ -167,6 +151,10 @@ def choose_model(current: str | None = None) -> str | None:
                     page_size = max(4, min(12, term_height - 10))
                     action = poll_key_crossplatform()
                     if action:
+                        if action == "ENTER":
+                            return selected_idx, page_size
+                        if action == "EXIT":
+                            return None, page_size
                         prev_idx = selected_idx
                         if action == "UP":
                             selected_idx = (selected_idx - 1) % total_items
@@ -180,15 +168,10 @@ def choose_model(current: str | None = None) -> str | None:
                             selected_idx = 0
                         elif action == "END":
                             selected_idx = total_items - 1
-                        elif action == "ENTER":
-                            break
-                        elif action == "EXIT":
-                            return None
                         elif action.isascii() and action.isdigit():
                             num = int(action)
                             if 1 <= num <= len(models):
-                                selected_idx = num - 1
-                                break
+                                return num - 1, page_size
                         if selected_idx != prev_idx:
                             live.update(
                                 render_models_panel(models, selected_idx, active_in_vram, page_size=page_size),
@@ -197,45 +180,66 @@ def choose_model(current: str | None = None) -> str | None:
                     if os.name == "nt":
                         time.sleep(0.04)
     except KeyboardInterrupt:
+        return None, page_size
+
+
+def _download_and_select_model(models: Sequence[str]) -> str | None:
+    selected_from_catalog = interactive_model_catalog()
+    session_enqueued = (
+        list(GLOBAL_PULL_MANAGER.get_session_enqueued())
+        if hasattr(GLOBAL_PULL_MANAGER, "get_session_enqueued")
+        else []
+    )
+    wait_for_download_queue()
+    new_models = installed_models()
+    diff = [m for m in new_models if resolve_installed_model(m, models) is None]
+    candidates: list[str] = []
+    for item in ([selected_from_catalog] if selected_from_catalog else []) + list(reversed(session_enqueued)):
+        if item and item not in candidates:
+            candidates.append(item)
+    for cand in candidates:
+        resolved = resolve_installed_model(cand, diff) or resolve_installed_model(cand, new_models)
+        if resolved is not None:
+            return resolved
+    return (diff[0] if diff else None) if not candidates else None
+
+
+def choose_model(current: str | None = None) -> str | None:
+    """Интерактивно выбрать активную модель или запустить загрузку новой."""
+    models, list_err = models_mod.get_installed_models_with_status()
+    if not models:
+        if list_err is not None:
+            return None
+        new_model = first_time_setup_wizard()
+        if new_model:
+            models = installed_models()
+        if not models:
+            console.print("[yellow]Модель не выбрана.[/yellow]")
+            return None
+
+    valid_current = current if current and current not in {"не выбрана", "None"} else None
+    default_model = resolve_installed_model(valid_current, models) or get_last_model(models)
+    selected_idx = _find_model_index(models, default_model)
+    active_in_vram = _get_active_vram_models()
+
+    console.print()
+    picked_idx, page_size = _run_model_picker_loop(models, selected_idx, active_in_vram)
+    if picked_idx is None:
         return None
 
-    if selected_idx == len(models):
-        if not models:
-            downloaded = first_time_setup_wizard()
-        else:
-            selected_from_catalog = interactive_model_catalog()
-            session_enqueued = (
-                list(GLOBAL_PULL_MANAGER.get_session_enqueued())
-                if hasattr(GLOBAL_PULL_MANAGER, "get_session_enqueued")
-                else []
-            )
-            wait_for_download_queue()
-            new_models = installed_models()
-            diff = [m for m in new_models if resolve_installed_model(m, models) is None]
-            candidates: list[str] = []
-            for item in ([selected_from_catalog] if selected_from_catalog else []) + list(reversed(session_enqueued)):
-                if item and item not in candidates:
-                    candidates.append(item)
-            downloaded = None
-            for cand in candidates:
-                resolved = resolve_installed_model(cand, diff) or resolve_installed_model(cand, new_models)
-                if resolved is not None:
-                    downloaded = resolved
-                    break
-            if downloaded is None and not candidates:
-                downloaded = diff[0] if diff else None
-
+    if picked_idx == len(models):
+        downloaded = _download_and_select_model(models)
         if downloaded:
             save_last_model(downloaded)
             return downloaded
         resolved_default = resolve_installed_model(default_model, models)
-        return resolved_default if resolved_default is not None else (models[0] if models else None)
+        return resolved_default if resolved_default is not None else models[0]
 
-    chosen = models[selected_idx]
+    chosen = models[picked_idx]
     save_last_model(chosen)
     console.print(
         render_models_panel(
-            models, selected_idx, active_in_vram, page_size=page_size, interactive=False
+            models, picked_idx, active_in_vram, page_size=page_size, interactive=False
         )
     )
     return chosen
@@ -250,18 +254,64 @@ def _safe_config_int(raw: Any, default: int) -> int:
         return default
 
 
+def _persist_menu_setting(updates: dict[str, Any]) -> bool:
+    if update_user_config(
+        updates,
+        load_fn=load_user_config_with_status,
+        save_fn=save_user_config,
+    ):
+        return True
+    console.print("[red]Ошибка: не удалось сохранить настройки на диск (config.json не перезаписан).[/red]")
+    return False
+
+
+def _prompt_menu_int(
+    prompt_label: str,
+    *,
+    key: str,
+    min_value: int,
+    invalid_msg: str,
+    success_fmt: str,
+) -> None:
+    try:
+        val = secondary_session.prompt(HTML(prompt_label)).strip()
+    except (KeyboardInterrupt, EOFError):
+        return
+    if val.isascii() and val.isdigit() and int(val) >= min_value:
+        num = int(val)
+        if _persist_menu_setting({key: num}):
+            console.print(success_fmt.format(num=num, chars=int(num * 3.5)))
+    elif val:
+        console.print(invalid_msg)
+
+
+def _menu_set_default_model(current_m: str) -> bool:
+    console.print()
+    new_m = choose_model(current=current_m if current_m != "не выбрана" else None)
+    if not new_m:
+        return False
+    inst_list, inst_err = models_mod.get_installed_models_with_status(show_error=False)
+    if resolve_installed_model(new_m, inst_list) is None and not (inst_err is not None and new_m != current_m):
+        return False
+    if _persist_menu_setting({"default_model": new_m}):
+        console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
+        return True
+    return False
+
+
+def _menu_open_catalog() -> bool:
+    installed, list_err = models_mod.get_installed_models_with_status()
+    if not installed:
+        if list_err is not None:
+            return False
+        return bool(first_time_setup_wizard())
+    interactive_model_catalog()
+    wait_for_download_queue()
+    return False
+
+
 def interactive_config_menu() -> bool:
     """Интерактивное меню настройки W1x CLI. Возвращает True, если модель по умолчанию менялась."""
-    def _persist_setting(updates: dict[str, Any]) -> bool:
-        if update_user_config(
-            updates,
-            load_fn=load_user_config_with_status,
-            save_fn=save_user_config,
-        ):
-            return True
-        console.print("[red]Ошибка: не удалось сохранить настройки на диск (config.json не перезаписан).[/red]")
-        return False
-
     model_changed = False
     while True:
         loaded_cfg, cfg_ok = load_user_config_with_status()
@@ -303,63 +353,32 @@ def interactive_config_menu() -> bool:
 
         if not choice or choice in ("0", "q", "exit"):
             break
-
         if choice == "1":
-            console.print()
-            new_m = choose_model(current=current_m if current_m != "не выбрана" else None)
-            if new_m:
-                inst_list, inst_err = models_mod.get_installed_models_with_status(show_error=False)
-                if resolve_installed_model(new_m, inst_list) is not None or (inst_err is not None and new_m != current_m):
-                    if _persist_setting({"default_model": new_m}):
-                        model_changed = True
-                        console.print(f"[green]✓ Модель по умолчанию изменена на {escape_markup(new_m)}[/green]")
-
+            model_changed = _menu_set_default_model(current_m) or model_changed
         elif choice == "2":
             console.print()
-            try:
-                val = secondary_session.prompt(
-                    HTML(f"<b><ansigreen>Минут удержания в VRAM [{keep_mins}] › </ansigreen></b>")
-                ).strip()
-            except (KeyboardInterrupt, EOFError):
-                continue
-            if val.isascii() and val.isdigit():
-                if _persist_setting({"keep_alive_minutes": int(val)}):
-                    console.print(f"[green]✓ Удержание в VRAM установлено: {val} мин.[/green]")
-            elif val:
-                console.print("[yellow]Введите целое неотрицательное число минут.[/yellow]")
-
+            _prompt_menu_int(
+                f"<b><ansigreen>Минут удержания в VRAM [{keep_mins}] › </ansigreen></b>",
+                key="keep_alive_minutes",
+                min_value=0,
+                invalid_msg="[yellow]Введите целое неотрицательное число минут.[/yellow]",
+                success_fmt="[green]✓ Удержание в VRAM установлено: {num} мин.[/green]",
+            )
         elif choice == "3":
             console.print()
             console.print("[dim]Популярные размеры: 2048 (минимум), 4096, 8192 (базовый), 16384 (большой), 32768 (макс)[/dim]")
-            try:
-                val = secondary_session.prompt(
-                    HTML(f"<b><ansigreen>Размер контекста (токенов) [{ctx_tokens}] › </ansigreen></b>")
-                ).strip()
-            except (KeyboardInterrupt, EOFError):
-                continue
-            if val.isascii() and val.isdigit() and int(val) >= 512:
-                if _persist_setting({"context_tokens": int(val)}):
-                    console.print(f"[green]✓ Размер контекста установлен: {val} токенов (~{int(int(val)*3.5)} симв.)[/green]")
-            elif val:
-                console.print("[yellow]Размер контекста должен быть числом не менее 512 токенов.[/yellow]")
-
+            _prompt_menu_int(
+                f"<b><ansigreen>Размер контекста (токенов) [{ctx_tokens}] › </ansigreen></b>",
+                key="context_tokens",
+                min_value=512,
+                invalid_msg="[yellow]Размер контекста должен быть числом не менее 512 токенов.[/yellow]",
+                success_fmt="[green]✓ Размер контекста установлен: {num} токенов (~{chars} симв.)[/green]",
+            )
         elif choice == "4":
-            if _persist_setting({"stats_enabled": not stats}):
-                state = "включена" if not stats else "выключена"
-                console.print(f"[green]✓ Статистика {state}.[/green]")
-
+            if _persist_menu_setting({"stats_enabled": not stats}):
+                console.print(f"[green]✓ Статистика {'включена' if not stats else 'выключена'}.[/green]")
         elif choice == "5":
-            installed, list_err = models_mod.get_installed_models_with_status()
-            if not installed:
-                if list_err is not None:
-                    continue
-                downloaded = first_time_setup_wizard()
-                if downloaded:
-                    model_changed = True
-            else:
-                interactive_model_catalog()
-                wait_for_download_queue()
-
+            model_changed = _menu_open_catalog() or model_changed
         elif choice == "6":
             reset_all_models(show_message=True, wait_timeout=5.0)
 
