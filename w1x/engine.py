@@ -25,6 +25,7 @@ from .prompt_prep import (
 )
 from .stats import collect_stats, finalize_stats, merge_stats
 from .terminal import (
+    console,
     live_response_stream,
     render_assistant_header,
     render_message,
@@ -54,6 +55,8 @@ class EnginePresenter(Protocol):
 
     def assistant_header(self) -> None: ...
 
+    def tool_label(self, label: str) -> None: ...
+
     def assistant_label(self, label: str) -> None: ...
 
     def assistant_message(self, text: str) -> None: ...
@@ -81,6 +84,10 @@ class TerminalEnginePresenter:
 
     def assistant_header(self) -> None:
         render_assistant_header()
+
+    def tool_label(self, label: str) -> None:
+        console.print()
+        render_message(label, role="tool")
 
     def assistant_label(self, label: str) -> None:
         render_message(label, role="assistant_label")
@@ -321,6 +328,10 @@ def _escalate_weak_answer(
     except KeyboardInterrupt:
         return answer, finalize_stats(aggregate_stats, request_started_ns), True
 
+    if escalated.trimmed:
+        active_presenter.notice(
+            "Передаётся усечённый запрос в Antigravity (превышен лимит длины)."
+        )
     if not escalated.ok:
         active_presenter.notice(escalated.to_tool_text())
         return "", finalize_stats(aggregate_stats, request_started_ns), False
@@ -337,6 +348,7 @@ def _execute_tool_batch(
     *,
     allow_antigravity: bool = True,
     allowed_tools: Sequence[Callable[..., Any]] | None = None,
+    presenter: EnginePresenter | None = None,
 ) -> list[tuple[str, str]]:
     """Выполнить пакет вызовов инструментов и зафиксировать результаты в истории."""
     allowed_names = (
@@ -358,10 +370,13 @@ def _execute_tool_batch(
                 "Ответь на основе уже полученных данных."
             )
         else:
+            active_presenter = presenter if presenter is not None else TerminalEnginePresenter()
             result = execute_tool_call(
                 call,
                 allow_antigravity=allow_antigravity,
                 allowed_tools=allowed_tools,
+                on_tool_label=active_presenter.tool_label,
+                spinner_fn=active_presenter.run_with_spinner,
             )
         round_tool_results.append((call.function.name, result))
         compact_tool_results.append(f"{call.function.name}: {result[:2200]}")
@@ -733,6 +748,7 @@ def _run_tool_round(
             state.compact_tool_results,
             allow_antigravity=state.allow_antigravity,
             allowed_tools=[] if active_tools is None else active_tools,
+            presenter=state.presenter,
         )
     except KeyboardInterrupt:
         return (

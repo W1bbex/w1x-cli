@@ -20,6 +20,9 @@ class RecordingPresenter:
     def assistant_header(self) -> None:
         self.events.append(("header",))
 
+    def tool_label(self, label: str) -> None:
+        self.events.append(("tool_label", label))
+
     def assistant_label(self, label: str) -> None:
         self.events.append(("label", label))
 

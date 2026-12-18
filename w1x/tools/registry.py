@@ -4,7 +4,6 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..memory import memory
-from ..terminal import console, render_message, run_with_spinner
 from .antigravity import agy_cancellation_scope, ask_antigravity
 from .datetime_tool import calculate_datetime
 from .math_tool import calculate_expression
@@ -40,6 +39,8 @@ def execute_tool_call(
     *,
     allow_antigravity: bool = True,
     allowed_tools: Sequence[Callable[..., Any] | str] | None = None,
+    on_tool_label: Callable[[str], None] | None = None,
+    spinner_fn: Callable[..., Any] | None = None,
 ) -> str:
     """Выполнить один tool-call модели с единой обработкой ошибок и отмены."""
     name = call.function.name
@@ -77,22 +78,25 @@ def execute_tool_call(
         "project_files": f"Файлы проекта, только чтение: {arguments.get('action', '')}",
         "ask_antigravity": "Передаю сложную задачу Antigravity",
     }
-    console.print()
-    render_message(labels.get(name, name), role="tool")
+    if on_tool_label is not None:
+        on_tool_label(labels.get(name, name))
     try:
         if name == "ask_antigravity":
             with agy_cancellation_scope() as (cancel_event, cancel_agy):
-                return str(
-                    run_with_spinner(
-                        "Antigravity думает...",
-                        lambda: (
-                            "ESCALATE_ERROR: Antigravity отменена пользователем."
-                            if cancel_event.is_set()
-                            else function(**arguments)
-                        ),
-                        on_interrupt=cancel_agy,
+                def _run_agy() -> str:
+                    if cancel_event.is_set():
+                        return "ESCALATE_ERROR: Antigravity отменена пользователем."
+                    return str(function(**arguments))
+
+                if spinner_fn is not None:
+                    return str(
+                        spinner_fn(
+                            "Antigravity думает...",
+                            _run_agy,
+                            on_interrupt=cancel_agy,
+                        )
                     )
-                )
+                return _run_agy()
         return str(function(**arguments))
     except KeyboardInterrupt:
         raise

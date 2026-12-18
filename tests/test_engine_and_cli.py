@@ -440,7 +440,6 @@ def test_registry_execute_tool_call_blocks_antigravity_when_disallowed(monkeypat
         return "agy-result"
 
     monkeypatch.setitem(registry.AVAILABLE_TOOLS, "ask_antigravity", fake_agy)
-    monkeypatch.setattr(registry, "run_with_spinner", lambda _msg, fn, on_interrupt=None: fn())
 
     call = SimpleNamespace(function=SimpleNamespace(name="ask_antigravity", arguments={"task": "audit"}))
     blocked = registry.execute_tool_call(call, allow_antigravity=False)
@@ -693,10 +692,10 @@ def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypat
     def fake_run_with_spinner(*args, **kwargs):
         raise KeyboardInterrupt()
 
-    monkeypatch.setattr(registry, "run_with_spinner", fake_run_with_spinner)
-
     with pytest.raises(KeyboardInterrupt):
-        registry.execute_tool_call(fake_call)
+        registry.execute_tool_call(fake_call, spinner_fn=fake_run_with_spinner)
+
+    monkeypatch.setattr(engine, "run_with_spinner", fake_run_with_spinner)
     monkeypatch.setattr(
         engine,
         "chat",

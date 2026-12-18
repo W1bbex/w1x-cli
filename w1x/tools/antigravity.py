@@ -47,6 +47,7 @@ class AgyResult:
     text: str = ""
     error: str = ""
     cancelled: bool = False
+    trimmed: bool = False
 
     def to_tool_text(self) -> str:
         """Сериализовать результат в строковый формат инструмента Ollama."""
@@ -221,11 +222,6 @@ def run_agy_task(task: str, context: str = "") -> AgyResult:
                         "соображениям безопасности; используйте нативный agy.exe."
                     ),
                 )
-        if prepared.trimmed:
-            render_message(
-                "Передаётся усечённый запрос в Antigravity (превышен лимит длины).",
-                role="notice",
-            )
         prompt = prepared.prompt
 
         allowed_env_names = {
@@ -313,7 +309,7 @@ def run_agy_task(task: str, context: str = "") -> AgyResult:
             if output.count("```") % 2:
                 output += "\n```"
             output += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
-        return AgyResult(ok=True, text=output)
+        return AgyResult(ok=True, text=output, trimmed=prepared.trimmed)
     finally:
         if owns_scope:
             with _AGY_LOCK:
@@ -435,6 +431,11 @@ def run_agy_for_user(
                 else run_agy_task(task, ctx_payload)
             ),
             on_interrupt=cancel_agy,
+        )
+    if result.trimmed:
+        render_message(
+            "Передаётся усечённый запрос в Antigravity (превышен лимит длины).",
+            role="notice",
         )
     if not result.ok:
         render_message(result.to_tool_text(), role="notice")
