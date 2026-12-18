@@ -309,6 +309,123 @@ def handle_pull_cmd(
     return model
 
 
+def _switch_active_model(
+    state: SessionState,
+    new_model: str,
+    *,
+    reset_fn: Callable[..., Any],
+    preload_fn: Callable[[str], Any],
+    header_fn: Callable[[str], Any],
+) -> None:
+    reset_fn()
+    state.model = new_model
+    preload_fn(state.model)
+    header_fn(state.model)
+
+
+def _persist_and_report(
+    state: SessionState,
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None,
+    out: Any,
+    *,
+    ok_msg: str,
+    mem_only_msg: str,
+) -> None:
+    saved = True
+    if state.chat_loaded_ok:
+        saved = _persist_chat_in_cmd(state.system_prompt, state.messages, save_chat_fn, target_console=out)
+    out.print(ok_msg if saved else mem_only_msg)
+
+
+def _handle_system_cmd(
+    argument: str,
+    state: SessionState,
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None,
+    out: Any,
+) -> None:
+    if not argument:
+        out.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
+        return
+    state.system_prompt = argument
+    if state.messages and state.messages[0].get("role") == "system":
+        state.messages[0] = {"role": "system", "content": state.system_prompt}
+    else:
+        state.messages.insert(0, {"role": "system", "content": state.system_prompt})
+    _persist_and_report(
+        state,
+        save_chat_fn,
+        out,
+        ok_msg="[green]Системная инструкция обновлена.[/green]",
+        mem_only_msg="[yellow]Системная инструкция обновлена только в памяти сессии.[/yellow]",
+    )
+
+
+def _handle_copy_cmd(
+    state: SessionState,
+    copy_fn: Callable[[str], Any],
+    out: Any,
+) -> None:
+    resp_to_copy = next(
+        (item["content"] for item in reversed(state.messages) if item.get("role") == "assistant"),
+        state.last_response,
+    )
+    if not resp_to_copy:
+        out.print("[dim]Ответа для копирования пока нет.[/dim]")
+        return
+    try:
+        copy_fn(resp_to_copy)
+        out.print("[green]Последний ответ скопирован.[/green]")
+    except Exception as error:
+        out.print(f"[red]Не удалось скопировать: {escape_markup(str(error))}[/red]")
+
+
+def _handle_save_cmd(argument: str, state: SessionState, out: Any) -> None:
+    try:
+        path = save_chat(state.messages, argument)
+        out.print(f"[green]Диалог сохранён:[/green] {escape_markup(str(path))}")
+    except Exception as error:
+        out.print(f"[red]Не удалось сохранить: {escape_markup(str(error))}[/red]")
+
+
+def _handle_undo_cmd(
+    state: SessionState,
+    save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None,
+    out: Any,
+) -> None:
+    if not state.undo_turn():
+        out.print("[dim]Удалять нечего.[/dim]")
+        return
+    _persist_and_report(
+        state,
+        save_chat_fn,
+        out,
+        ok_msg="[green]Последний ход удалён.[/green]",
+        mem_only_msg="[yellow]Последний ход удалён только в памяти сессии.[/yellow]",
+    )
+
+
+def _handle_agy_cmd(
+    argument: str,
+    state: SessionState,
+    run_agy_turn_fn: Callable[[str, str, SessionState], None] | None,
+    out: Any,
+) -> None:
+    if not argument:
+        out.print("[dim]Используй: /agy задача для старшей модели[/dim]")
+    elif run_agy_turn_fn is not None:
+        run_agy_turn_fn(argument, argument, state)
+    else:
+        out.print("[yellow]Эскалация Antigravity недоступна в текущем контексте.[/yellow]")
+
+
+def _handle_stats_cmd(state: SessionState, out: Any) -> None:
+    state.stats_enabled = not state.stats_enabled
+    state.stats_session_override = True
+    out.print(f"[green]Статистика {'включена' if state.stats_enabled else 'выключена'}.[/green]")
+    if state.stats_enabled:
+        print_stats(state.last_stats)
+
+
 def dispatch_slash_command(
     command: str,
     argument: str,
@@ -349,17 +466,64 @@ def dispatch_slash_command(
             if after_stats != before_stats:
                 state.stats_session_override = False
         configured_model = updated_cfg.get("default_model")
-        if (
-            configured_model
-            and configured_model != state.model
-            and model_explicitly_changed is not False
-        ):
-            eff_reset_models()
-            state.model = configured_model
-            eff_preload(state.model)
-            eff_header(state.model)
+        if configured_model and configured_model != state.model and model_explicitly_changed is not False:
+            _switch_active_model(
+                state,
+                configured_model,
+                reset_fn=eff_reset_models,
+                preload_fn=eff_preload,
+                header_fn=eff_header,
+            )
 
-    simple_commands: dict[str, Callable[[], object]] = {
+    def _handle_model() -> None:
+        selected = eff_choose_model(current=state.model)
+        if selected is not None and selected != state.model:
+            _switch_active_model(
+                state,
+                selected,
+                reset_fn=eff_reset_models,
+                preload_fn=eff_preload,
+                header_fn=eff_header,
+            )
+
+    def _handle_pull() -> None:
+        state.model = handle_pull_cmd(
+            argument,
+            state.model,
+            installed_models_fn=d.installed_models_fn,
+            wizard_fn=d.wizard_fn,
+            start_background_preload_fn=d.start_background_preload_fn,
+            print_header_fn=d.print_header_fn,
+            pull_manager=d.pull_manager,
+            run_cli_pull_fn=d.run_cli_pull_fn,
+        )
+
+    def _handle_new() -> None:
+        state.reset_context()
+        _persist_and_report(
+            state,
+            eff_save_chat,
+            out,
+            ok_msg="[green]Новый диалог начат.[/green]",
+            mem_only_msg="[yellow]Новый диалог начат только в памяти текущей сессии.[/yellow]",
+        )
+
+    def _handle_forget() -> None:
+        result = forget_facts(argument)
+        render_message(result, role="notice" if result.startswith("Ошибка") else "assistant")
+
+    def _handle_testpy() -> None:
+        state.last_response = handle_testpy_cmd(
+            argument,
+            state.messages,
+            state.system_prompt,
+            state.last_response,
+            can_persist=state.chat_loaded_ok,
+            save_chat_fn=eff_save_chat,
+            run_testpy_fn=d.run_testpy_fn,
+        )
+
+    handlers: dict[str, Callable[[], object]] = {
         "/help": eff_help,
         "/?": eff_help,
         "/config": _run_config_and_sync,
@@ -372,146 +536,27 @@ def dispatch_slash_command(
         "/workspace": lambda: handle_workspace_cmd(argument),
         "/memory": lambda: handle_memory_cmd(state.messages, argument),
         "/status": lambda: eff_print_status(
-            state.model,
-            state.think_mode,
-            state.stats_enabled,
-            state.messages,
-            state.totals,
+            state.model, state.think_mode, state.stats_enabled, state.messages, state.totals
         ),
+        "/pull": _handle_pull,
+        "/download": _handle_pull,
+        "/скачать": _handle_pull,
+        "/model": _handle_model,
+        "/new": _handle_new,
+        "/clear": _handle_new,
+        "/cls": lambda: (out.clear(), eff_header(state.model)),
+        "/stats": lambda: _handle_stats_cmd(state, out),
+        "/agy": lambda: _handle_agy_cmd(argument, state, run_agy_turn_fn, out),
+        "/think": lambda: setattr(state, "think_mode", handle_think_cmd(argument, state.think_mode)),
+        "/forget": _handle_forget,
+        "/system": lambda: _handle_system_cmd(argument, state, eff_save_chat, out),
+        "/copy": lambda: _handle_copy_cmd(state, eff_copy, out),
+        "/testpy": _handle_testpy,
+        "/save": lambda: _handle_save_cmd(argument, state, out),
+        "/undo": lambda: _handle_undo_cmd(state, eff_save_chat, out),
     }
-    if command in simple_commands:
-        simple_commands[command]()
-        return True
-
-    if command in {"/pull", "/download", "/скачать"}:
-        state.model = handle_pull_cmd(
-            argument,
-            state.model,
-            installed_models_fn=d.installed_models_fn,
-            wizard_fn=d.wizard_fn,
-            start_background_preload_fn=d.start_background_preload_fn,
-            print_header_fn=d.print_header_fn,
-            pull_manager=d.pull_manager,
-            run_cli_pull_fn=d.run_cli_pull_fn,
-        )
-        return True
-
-    if command == "/model":
-        selected = eff_choose_model(current=state.model)
-        if selected is not None and selected != state.model:
-            eff_reset_models()
-            state.model = selected
-            eff_preload(state.model)
-            eff_header(state.model)
-        return True
-
-    if command in {"/new", "/clear"}:
-        state.reset_context()
-        saved = True
-        if state.chat_loaded_ok:
-            saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
-        if saved:
-            out.print("[green]Новый диалог начат.[/green]")
-        else:
-            out.print("[yellow]Новый диалог начат только в памяти текущей сессии.[/yellow]")
-        return True
-
-    if command == "/cls":
-        out.clear()
-        eff_header(state.model)
-        return True
-
-    if command == "/stats":
-        state.stats_enabled = not state.stats_enabled
-        state.stats_session_override = True
-        label = "включена" if state.stats_enabled else "выключена"
-        out.print(f"[green]Статистика {label}.[/green]")
-        if state.stats_enabled:
-            print_stats(state.last_stats)
-        return True
-
-    if command == "/agy":
-        if not argument:
-            out.print("[dim]Используй: /agy задача для старшей модели[/dim]")
-        elif run_agy_turn_fn is not None:
-            run_agy_turn_fn(argument, argument, state)
-        else:
-            out.print("[yellow]Эскалация Antigravity недоступна в текущем контексте.[/yellow]")
-        return True
-
-    if command == "/think":
-        state.think_mode = handle_think_cmd(argument, state.think_mode)
-        return True
-
-    if command == "/forget":
-        result = forget_facts(argument)
-        render_message(result, role="notice" if result.startswith("Ошибка") else "assistant")
-        return True
-
-    if command == "/system":
-        if not argument:
-            out.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
-        else:
-            state.system_prompt = argument
-            if state.messages and state.messages[0].get("role") == "system":
-                state.messages[0] = {"role": "system", "content": state.system_prompt}
-            else:
-                state.messages.insert(0, {"role": "system", "content": state.system_prompt})
-            saved = True
-            if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
-            if saved:
-                out.print("[green]Системная инструкция обновлена.[/green]")
-            else:
-                out.print("[yellow]Системная инструкция обновлена только в памяти сессии.[/yellow]")
-        return True
-
-    if command == "/copy":
-        resp_to_copy = next(
-            (item["content"] for item in reversed(state.messages) if item.get("role") == "assistant"),
-            state.last_response,
-        )
-        if not resp_to_copy:
-            out.print("[dim]Ответа для копирования пока нет.[/dim]")
-            return True
-        try:
-            eff_copy(resp_to_copy)
-            out.print("[green]Последний ответ скопирован.[/green]")
-        except Exception as error:
-            out.print(f"[red]Не удалось скопировать: {escape_markup(str(error))}[/red]")
-        return True
-
-    if command == "/testpy":
-        state.last_response = handle_testpy_cmd(
-            argument,
-            state.messages,
-            state.system_prompt,
-            state.last_response,
-            can_persist=state.chat_loaded_ok,
-            save_chat_fn=eff_save_chat,
-            run_testpy_fn=d.run_testpy_fn,
-        )
-        return True
-
-    if command == "/save":
-        try:
-            path = save_chat(state.messages, argument)
-            out.print(f"[green]Диалог сохранён:[/green] {escape_markup(str(path))}")
-        except Exception as error:
-            out.print(f"[red]Не удалось сохранить: {escape_markup(str(error))}[/red]")
-        return True
-
-    if command == "/undo":
-        if state.undo_turn():
-            saved = True
-            if state.chat_loaded_ok:
-                saved = _persist_chat_in_cmd(state.system_prompt, state.messages, eff_save_chat, target_console=out)
-            if saved:
-                out.print("[green]Последний ход удалён.[/green]")
-            else:
-                out.print("[yellow]Последний ход удалён только в памяти сессии.[/yellow]")
-        else:
-            out.print("[dim]Удалять нечего.[/dim]")
-        return True
-
-    return False
+    handler = handlers.get(command)
+    if handler is None:
+        return False
+    handler()
+    return True
