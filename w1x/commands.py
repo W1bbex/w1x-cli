@@ -15,7 +15,6 @@ from .chat_store import (
     get_active_chat_path,
     save_chat,
     save_current_chat,
-    save_current_chat_with_result,
 )
 from .clipboard import copy_to_clipboard
 from .config import is_stats_enabled, load_user_config
@@ -29,7 +28,13 @@ from .models import (
 )
 from .models_ui import choose_model, interactive_config_menu, print_models
 from .pull_manager import GLOBAL_PULL_MANAGER
-from .session import SessionState, print_header, print_help, print_status
+from .session import (
+    SessionState,
+    persist_session_chat,
+    print_header,
+    print_help,
+    print_status,
+)
 from .terminal import console, print_stats, render_message
 from .testpy import inspect_latest_python_code, run_interactive_python_test
 from .tools.antigravity import _redact_secrets
@@ -53,41 +58,29 @@ def _persist_chat_in_cmd(
     save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
 ) -> bool:
     if save_chat_fn is not None:
-        raw_result = save_chat_fn(system_prompt, list(messages))
-        if isinstance(raw_result, SaveChatResult):
-            saved = raw_result.saved
-            conflict_path = raw_result.conflict_path
-        else:
-            saved = bool(raw_result)
-            conflict_path = consume_conflict_notice()
-    else:
-        save_fn = (
-            save_current_chat
-            if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
-            else _app_attr("save_current_chat", save_current_chat)
+        return persist_session_chat(
+            system_prompt,
+            messages,
+            save_fn=save_chat_fn,
+            consume_notice_fn=consume_conflict_notice,
+            console=console,
         )
-        if save_fn is _DEFAULT_SAVE_CURRENT_CHAT and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE:
-            result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
-            saved = result.saved
-            conflict_path = result.conflict_path
-        else:
-            raw_result = save_fn(system_prompt, list(messages))
-            if isinstance(raw_result, SaveChatResult):
-                saved = raw_result.saved
-                conflict_path = raw_result.conflict_path
-            else:
-                saved = bool(raw_result)
-                conflict_path = consume_conflict_notice()
-    if conflict_path is not None:
-        console.print(
-            "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
-            f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
-        )
-    if not saved:
-        console.print(
-            "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
-        )
-    return saved
+    save_fn = (
+        save_current_chat
+        if save_current_chat is not _DEFAULT_SAVE_CURRENT_CHAT
+        else _app_attr("save_current_chat", save_current_chat)
+    )
+    use_default = (
+        save_fn is _DEFAULT_SAVE_CURRENT_CHAT
+        and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
+    )
+    return persist_session_chat(
+        system_prompt,
+        messages,
+        save_fn=None if use_default else save_fn,
+        consume_notice_fn=consume_conflict_notice,
+        console=console,
+    )
 
 
 def looks_like_launch_command(text: str) -> bool:

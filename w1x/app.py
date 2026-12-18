@@ -59,6 +59,7 @@ from .prompts import (
 from .pull_manager import GLOBAL_PULL_MANAGER
 from .session import (
     SessionState,
+    persist_session_chat,
     print_header,
     print_help,
     print_status,
@@ -128,35 +129,17 @@ def _persist_session_chat(state: SessionState) -> bool:
     """Сохранить текущий диалог на диск только если загрузка сессии прошла без ошибок."""
     if not state.chat_loaded_ok:
         return False
-    if (
+    use_default = (
         save_current_chat is _DEFAULT_SAVE_CURRENT_CHAT
         and consume_conflict_notice is _DEFAULT_CONSUME_CONFLICT_NOTICE
-    ):
-        result = save_current_chat_with_result(
-            state.system_prompt,
-            state.messages,
-            consume_notice=True,
-        )
-        saved = result.saved
-        conflict_path = result.conflict_path
-    else:
-        raw_result = save_current_chat(state.system_prompt, state.messages)
-        if isinstance(raw_result, SaveChatResult):
-            saved = raw_result.saved
-            conflict_path = raw_result.conflict_path
-        else:
-            saved = bool(raw_result)
-            conflict_path = consume_conflict_notice()
-    if conflict_path is not None:
-        console.print(
-            "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
-            f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
-        )
-    if not saved:
-        console.print(
-            "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
-        )
-    return saved
+    )
+    return persist_session_chat(
+        state.system_prompt,
+        state.messages,
+        save_fn=None if use_default else save_current_chat,
+        consume_notice_fn=consume_conflict_notice,
+        console=console,
+    )
 
 
 def _save_chat_for_commands(

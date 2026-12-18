@@ -1,14 +1,15 @@
 """Управление состоянием интерактивной сессии W1x и заголовками интерфейса."""
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
 from . import config
-from .chat_store import new_context
+from .chat_store import SaveChatResult, new_context, save_current_chat_with_result
 from .config import APP_VERSION
 from .stats import add_to_totals, empty_totals
 from .terminal import console as _default_console
@@ -154,6 +155,41 @@ class SessionState:
             "",
         )
         self.sync_active_data()
+
+
+def persist_session_chat(
+    system_prompt: str,
+    messages: Sequence[ChatMessage],
+    *,
+    save_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
+    consume_notice_fn: Callable[[], Path | None] | None = None,
+    console: Any | None = None,
+) -> bool:
+    """Сохранить текущий диалог и вывести предупреждения о конфликте или ошибке записи."""
+    target_console = console if console is not None else _get_console()
+    if save_fn is not None:
+        raw_result = save_fn(system_prompt, list(messages))
+        if isinstance(raw_result, SaveChatResult):
+            saved = raw_result.saved
+            conflict_path = raw_result.conflict_path
+        else:
+            saved = bool(raw_result)
+            conflict_path = consume_notice_fn() if consume_notice_fn is not None else None
+    else:
+        result = save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+        saved = result.saved
+        conflict_path = result.conflict_path
+
+    if conflict_path is not None:
+        target_console.print(
+            "[yellow]⚠ Обнаружена параллельная сессия: чтобы не затереть общий current-chat.json, "
+            f"история этого окна сохраняется в {escape_markup(conflict_path.name)}.[/yellow]"
+        )
+    if not saved:
+        target_console.print(
+            "[yellow]⚠ Не удалось сохранить изменения диалога в файл сессии.[/yellow]"
+        )
+    return saved
 
 
 def print_status(
