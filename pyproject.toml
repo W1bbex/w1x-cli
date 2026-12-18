@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "w1x-cli"
-version = "3.5.1"
+version = "3.6.0"
 description = "A fast, keyboard-first CLI terminal assistant for Ollama with Function Calling, Persistent Memory, and Interactive Python Runner."
 readme = "README.md"
 requires-python = ">=3.10"
