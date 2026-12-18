@@ -1223,10 +1223,12 @@ def test_run_cli_oneshot_prefers_explicit_dependencies_over_app_module(monkeypat
     assert config_calls == ["opened"]
 
     pull_calls: list[list[str]] = []
-    fake_pull_mgr = SimpleNamespace(
-        run_cli_pull=lambda models_list: pull_calls.append(list(models_list)) or True
+    rc_pull = cli.run_cli_oneshot(
+        ["pull", "demo:4b"],
+        deps=cli.CliDeps(
+            run_cli_pull_fn=lambda models_list: pull_calls.append(list(models_list)) or True
+        ),
     )
-    rc_pull = cli.run_cli_oneshot(["pull", "demo:4b"], pull_manager=fake_pull_mgr)
     assert rc_pull == 0
     assert pull_calls == [["demo:4b"]]
 

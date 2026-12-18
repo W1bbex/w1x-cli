@@ -330,6 +330,8 @@ def test_reset_all_models_and_exact_vram_tag_selection(monkeypatch):
 
 
 def test_pull_manager_run_cli_pull_unified(monkeypatch):
+    from w1x import pull_ui
+
     mgr = pull_manager.AsyncPullManager()
     pulled_models = []
 
@@ -345,12 +347,14 @@ def test_pull_manager_run_cli_pull_unified(monkeypatch):
     monkeypatch.setattr(pull_manager, "pull", fake_pull)
     monkeypatch.setattr(models, "get_installed_models_with_status", fake_installed)
 
-    mgr.run_cli_pull(["first:7b", "second:4b"])
+    pull_ui.run_cli_pull(mgr, ["first:7b", "second:4b"])
     assert pulled_models == ["first:7b", "second:4b"]
     assert "second:4b" in mgr.get_installed()
 
 
 def test_pull_manager_cooldown_and_cli_pull_abort_on_offline(monkeypatch):
+    from w1x import pull_ui
+
     call_count = 0
 
     def fake_installed(show_error=True):
@@ -369,7 +373,7 @@ def test_pull_manager_cooldown_and_cli_pull_abort_on_offline(monkeypatch):
     assert mgr.get_installed() == set()
     assert call_count == 1
 
-    assert mgr.run_cli_pull(["deepseek-r1:7b"]) is False
+    assert pull_ui.run_cli_pull(mgr, ["deepseek-r1:7b"]) is False
 
 
 def test_installed_models_show_error_suppression_and_lock(monkeypatch):
@@ -457,12 +461,14 @@ def test_pull_manager_aborted_task_never_completed(monkeypatch):
 
 
 def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
+    from w1x import pull_ui
+
     mgr = pull_manager.AsyncPullManager()
     pull_started = threading.Event()
     poll_entered = threading.Event()
     gate = threading.Event()
     monkeypatch.setattr(models, "get_installed_models_with_status", lambda **_kw: ([], None))
-    monkeypatch.setattr(pull_manager.time, "sleep", lambda _sec: poll_entered.set())
+    monkeypatch.setattr(pull_ui.time, "sleep", lambda _sec: poll_entered.set())
 
     def fake_pull(name, stream=True):
         yield {"status": "downloading", "completed": 50, "total": 100}
@@ -479,7 +485,7 @@ def test_pull_manager_tracks_tag_alias_until_real_completion(monkeypatch):
     assert snap_via_alias["status"] in ("queued", "downloading")
 
     result_box = []
-    t = threading.Thread(target=lambda: result_box.append(mgr.run_cli_pull(["qwen3:latest"])), daemon=True)
+    t = threading.Thread(target=lambda: result_box.append(pull_ui.run_cli_pull(mgr, ["qwen3:latest"])), daemon=True)
     t.start()
     assert poll_entered.wait(timeout=2.0)
     assert result_box == []  # Must still be waiting on active qwen3 task
@@ -545,13 +551,15 @@ def test_refresh_installed_force_preserves_task_completed_concurrently_during_fe
 
 
 def test_run_cli_pull_prints_error_when_ollama_offline(monkeypatch):
+    from w1x import pull_ui
+
     mgr = pull_manager.AsyncPullManager()
     monkeypatch.setattr(mgr, "refresh_installed_with_status", lambda force=False: (set(), True))
     monkeypatch.setattr(models, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
     buf = io.StringIO()
-    monkeypatch.setattr(pull_manager, "console", Console(file=buf, force_terminal=False, color_system=None))
+    test_console = Console(file=buf, force_terminal=False, color_system=None)
 
-    assert mgr.run_cli_pull(["qwen3.5:4b"]) is False
+    assert pull_ui.run_cli_pull(mgr, ["qwen3.5:4b"], console_obj=test_console) is False
     assert "Не удалось подключиться к Ollama" in buf.getvalue()
 
 

@@ -20,6 +20,7 @@ from .models import (
 from .models_ui import interactive_config_menu
 from .prompts_text import DEFAULT_SYSTEM_PROMPT
 from .pull_manager import GLOBAL_PULL_MANAGER
+from .pull_ui import run_cli_pull
 from .terminal import console, show_terminal_emoji_hint
 from .types import ChatMessage
 
@@ -227,6 +228,7 @@ class CliDeps:
     first_time_setup_wizard_fn: Callable[..., Any] | None = None
     interactive_config_menu_fn: Callable[..., Any] | None = None
     pull_manager: Any | None = None
+    run_cli_pull_fn: Callable[[list[str]], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -239,6 +241,7 @@ class _ResolvedCliDeps:
     wizard_fn: Callable[..., Any]
     config_menu_fn: Callable[..., Any]
     pull_manager: Any
+    run_cli_pull_fn: Callable[[list[str]], bool] | None
 
 
 def _resolve_cli_deps(
@@ -269,6 +272,7 @@ def _resolve_cli_deps(
         wizard_fn=eff_wizard if eff_wizard is not None else first_time_setup_wizard,
         config_menu_fn=eff_cfg_menu if eff_cfg_menu is not None else interactive_config_menu,
         pull_manager=eff_pull if eff_pull is not None else GLOBAL_PULL_MANAGER,
+        run_cli_pull_fn=base.run_cli_pull_fn,
     )
 
 
@@ -306,7 +310,9 @@ def _run_pull_action(pull_models: list[str], deps: _ResolvedCliDeps) -> int:
             if snap is not None and snap["status"] == "error":
                 return 1
         return 0
-    return 0 if deps.pull_manager.run_cli_pull(pull_models) else 1
+    if deps.run_cli_pull_fn is not None:
+        return 0 if deps.run_cli_pull_fn(pull_models) else 1
+    return 0 if run_cli_pull(deps.pull_manager, pull_models, console_obj=console) else 1
 
 
 def _resolve_target_model(requested_model: str | None, deps: _ResolvedCliDeps) -> str | None:

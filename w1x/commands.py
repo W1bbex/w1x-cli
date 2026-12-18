@@ -26,6 +26,7 @@ from .models import (
 )
 from .models_ui import choose_model, interactive_config_menu, print_models
 from .pull_manager import GLOBAL_PULL_MANAGER
+from .pull_ui import run_cli_pull
 from .session import (
     SessionState,
     persist_session_chat,
@@ -60,6 +61,7 @@ class CommandDeps:
     run_testpy_fn: Callable[[str], tuple[int, str]] | None = None
     wizard_fn: Callable[[], str | None] | None = None
     pull_manager: Any | None = None
+    run_cli_pull_fn: Callable[[list[str]], bool] | None = None
     choose_model_fn: Callable[..., str | None] | None = None
 
 
@@ -277,6 +279,7 @@ def handle_pull_cmd(
     start_background_preload_fn: Callable[[str], Any] | None = None,
     print_header_fn: Callable[[str], Any] | None = None,
     pull_manager: Any | None = None,
+    run_cli_pull_fn: Callable[[list[str]], bool] | None = None,
 ) -> str:
     models_to_pull = argument.split()
     if not models_to_pull:
@@ -298,8 +301,11 @@ def handle_pull_cmd(
             interactive_model_catalog()
             wait_for_download_queue()
     else:
-        pull_mgr = pull_manager if pull_manager is not None else GLOBAL_PULL_MANAGER
-        pull_mgr.run_cli_pull(models_to_pull)
+        if run_cli_pull_fn is not None:
+            run_cli_pull_fn(models_to_pull)
+        else:
+            pull_mgr = pull_manager if pull_manager is not None else GLOBAL_PULL_MANAGER
+            run_cli_pull(pull_mgr, models_to_pull, console_obj=console)
     return model
 
 
@@ -386,6 +392,7 @@ def dispatch_slash_command(
             start_background_preload_fn=d.start_background_preload_fn,
             print_header_fn=d.print_header_fn,
             pull_manager=d.pull_manager,
+            run_cli_pull_fn=d.run_cli_pull_fn,
         )
         return True
 

@@ -139,8 +139,10 @@ def test_first_run_simulator_integration_with_dynamic_model_resolution(monkeypat
 def test_run_cli_oneshot_pull_exit_code_on_failure(monkeypatch):
     from w1x import cli
 
-    monkeypatch.setattr(cli.GLOBAL_PULL_MANAGER, "run_cli_pull", lambda _: False)
-    code = cli.run_cli_oneshot(["pull", "nonexistent-model"])
+    code = cli.run_cli_oneshot(
+        ["pull", "nonexistent-model"],
+        deps=cli.CliDeps(run_cli_pull_fn=lambda _: False),
+    )
     assert code == 1
 
 
@@ -399,7 +401,7 @@ def test_run_cli_oneshot_download_alias_and_model_tags_with_substrings(monkeypat
     from w1x import cli
 
     pulled: list[list[str]] = []
-    monkeypatch.setattr(w1x_app.GLOBAL_PULL_MANAGER, "run_cli_pull", lambda m: pulled.append(m) or True)
+    monkeypatch.setattr(cli, "run_cli_pull", lambda _mgr, m, **_kw: pulled.append(m) or True)
 
     assert cli.run_cli_oneshot(["download", "qwen3.5:4b"]) == 0
     assert cli.run_cli_oneshot(["pull", "markdown:latest"]) == 0
