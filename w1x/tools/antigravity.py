@@ -182,134 +182,151 @@ def prepare_agy_payload(task: str, context: str = "") -> PreparedAgyPayload:
     )
 
 
-def run_agy_task(task: str, context: str = "") -> AgyResult:
-    """Передать сложную задачу в headless CLI agy с фильтрацией секретов."""
+_AGY_ALLOWED_ENV_NAMES = frozenset({
+    "APPDATA", "COMSPEC", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH",
+    "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
+    "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR",
+})
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _acquire_agy_cancel_event() -> tuple[threading.Event, bool]:
     global _ACTIVE_AGY_PROCESS, _AGY_CANCELLED, _AGY_ACTIVE_CANCEL_EVENT
     with _AGY_LOCK:
         if _AGY_ACTIVE_CANCEL_EVENT is not None:
-            cancel_event = _AGY_ACTIVE_CANCEL_EVENT
-            owns_scope = False
-        else:
-            cancel_event = threading.Event()
-            _AGY_CANCELLED = False
-            _AGY_ACTIVE_CANCEL_EVENT = cancel_event
-            _ACTIVE_AGY_PROCESS = None
-            owns_scope = True
+            return _AGY_ACTIVE_CANCEL_EVENT, False
+        cancel_event = threading.Event()
+        _AGY_CANCELLED = False
+        _AGY_ACTIVE_CANCEL_EVENT = cancel_event
+        _ACTIVE_AGY_PROCESS = None
+        return cancel_event, True
 
+
+def _resolve_agy_executable(cancel_event: threading.Event) -> tuple[str | None, AgyResult | None]:
+    executable = shutil.which("agy")
+    if cancel_event.is_set():
+        return None, AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+    if not executable:
+        return None, AgyResult(ok=False, error="команда agy не найдена в PATH.")
+    if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
+        native_exe = shutil.which("agy.exe")
+        if cancel_event.is_set():
+            return None, AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+        if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
+            return native_exe, None
+        return None, AgyResult(
+            ok=False,
+            error=(
+                "пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
+                "соображениям безопасности; используйте нативный agy.exe."
+            ),
+        )
+    return executable, None
+
+
+def _run_agy_subprocess(
+    executable: str,
+    prompt: str,
+    cancel_event: threading.Event,
+) -> tuple[str, str, int] | AgyResult:
+    global _ACTIVE_AGY_PROCESS
+    safe_environment = {
+        key: value for key, value in os.environ.items() if key.upper() in _AGY_ALLOWED_ENV_NAMES
+    }
+    with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
+        process: subprocess.Popen[str] | None = None
+        popen_kwargs: dict[str, Any] = {
+            "cwd": temp_dir,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": safe_environment,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        try:
+            with _AGY_LOCK:
+                if cancel_event.is_set() or _AGY_CANCELLED:
+                    return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+                process = subprocess.Popen([executable, "-p", prompt], **popen_kwargs)
+                if cancel_event.is_set() or _AGY_CANCELLED:
+                    _kill_process_tree(process)
+                    return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+                _ACTIVE_AGY_PROCESS = process
+            stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
+            return (stdout or "").strip(), (stderr or "").strip(), process.returncode
+        except subprocess.TimeoutExpired:
+            if process is not None:
+                _kill_process_tree(process)
+                try:
+                    process.communicate(timeout=2)
+                except Exception:
+                    pass
+            return AgyResult(
+                ok=False,
+                error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.",
+            )
+        except (OSError, PermissionError) as error:
+            return AgyResult(ok=False, error=f"не удалось запустить agy: {error}")
+        finally:
+            if process is not None and process.poll() is None:
+                try:
+                    _kill_process_tree(process)
+                    process.communicate(timeout=2)
+                except Exception:
+                    pass
+            with _AGY_LOCK:
+                if process is not None and _ACTIVE_AGY_PROCESS is process:
+                    _ACTIVE_AGY_PROCESS = None
+
+
+def _format_agy_output(output: str, error_text: str, return_code: int, *, trimmed: bool) -> AgyResult:
+    if return_code != 0:
+        combined_error = f"{error_text}\n{output}".lower()
+        if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
+            return AgyResult(
+                ok=False,
+                error="Antigravity запросила запрещённое действие; доступ не выдан.",
+            )
+        details = redact_secrets((error_text or output or "без описания")[-1200:])
+        return AgyResult(ok=False, error=f"agy завершилась с кодом {return_code}: {details}")
+    if not output:
+        return AgyResult(ok=False, error="Antigravity не вернула текст.")
+    cleaned = _ANSI_ESCAPE_RE.sub("", output)
+    if len(cleaned) > config.AGY_MAX_OUTPUT_CHARS:
+        cleaned = cleaned[:config.AGY_MAX_OUTPUT_CHARS]
+        if cleaned.count("```") % 2:
+            cleaned += "\n```"
+        cleaned += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
+    return AgyResult(ok=True, text=cleaned, trimmed=trimmed)
+
+
+def run_agy_task(task: str, context: str = "") -> AgyResult:
+    """Передать сложную задачу в headless CLI agy с фильтрацией секретов."""
+    global _AGY_ACTIVE_CANCEL_EVENT
+    cancel_event, owns_scope = _acquire_agy_cancel_event()
     try:
         if cancel_event.is_set():
             return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-
         prepared = prepare_agy_payload(task, context)
         if not prepared.task:
             return AgyResult(ok=False, error="задача для Antigravity пуста.")
-        executable = shutil.which("agy")
-        if cancel_event.is_set():
-            return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-        if not executable:
-            return AgyResult(ok=False, error="команда agy не найдена в PATH.")
-        if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
-            native_exe = shutil.which("agy.exe")
-            if cancel_event.is_set():
-                return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-            if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
-                executable = native_exe
-            else:
-                return AgyResult(
-                    ok=False,
-                    error=(
-                        "пакетные обёртки agy (.cmd/.bat) не поддерживаются по "
-                        "соображениям безопасности; используйте нативный agy.exe."
-                    ),
-                )
-        prompt = prepared.prompt
-
-        allowed_env_names = {
-            "APPDATA", "COMSPEC", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH",
-            "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
-            "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR",
-        }
-        safe_environment = {
-            key: value for key, value in os.environ.items() if key.upper() in allowed_env_names
-        }
-
-        with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
-            process: subprocess.Popen[str] | None = None
-            popen_kwargs: dict[str, Any] = {
-                "cwd": temp_dir,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "env": safe_environment,
-                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            }
-            if os.name != "nt":
-                popen_kwargs["start_new_session"] = True
-            try:
-                with _AGY_LOCK:
-                    if cancel_event.is_set() or _AGY_CANCELLED:
-                        return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-                    process = subprocess.Popen(
-                        [executable, "-p", prompt],
-                        **popen_kwargs,
-                    )
-                    if cancel_event.is_set() or _AGY_CANCELLED:
-                        _kill_process_tree(process)
-                        return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-                    _ACTIVE_AGY_PROCESS = process
-                stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
-                return_code = process.returncode
-            except subprocess.TimeoutExpired:
-                if process is not None:
-                    _kill_process_tree(process)
-                    try:
-                        process.communicate(timeout=2)
-                    except Exception:
-                        pass
-                return AgyResult(
-                    ok=False,
-                    error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.",
-                )
-            except (OSError, PermissionError) as error:
-                return AgyResult(ok=False, error=f"не удалось запустить agy: {error}")
-            finally:
-                if process is not None and process.poll() is None:
-                    try:
-                        _kill_process_tree(process)
-                        process.communicate(timeout=2)
-                    except Exception:
-                        pass
-                with _AGY_LOCK:
-                    if process is not None and _ACTIVE_AGY_PROCESS is process:
-                        _ACTIVE_AGY_PROCESS = None
-
-        output = (stdout or "").strip()
-        error_text = (stderr or "").strip()
+        executable, exe_error = _resolve_agy_executable(cancel_event)
+        if exe_error is not None:
+            return exe_error
+        assert executable is not None
+        sub_result = _run_agy_subprocess(executable, prepared.prompt, cancel_event)
+        if isinstance(sub_result, AgyResult):
+            return sub_result
+        output, error_text, return_code = sub_result
         with _AGY_LOCK:
             was_cancelled = cancel_event.is_set() or _AGY_CANCELLED
         if was_cancelled:
             return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-        if return_code != 0:
-            combined_error = f"{error_text}\n{output}".lower()
-            if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
-                return AgyResult(
-                    ok=False,
-                    error="Antigravity запросила запрещённое действие; доступ не выдан.",
-                )
-            details = redact_secrets((error_text or output or "без описания")[-1200:])
-            return AgyResult(ok=False, error=f"agy завершилась с кодом {return_code}: {details}")
-        if not output:
-            return AgyResult(ok=False, error="Antigravity не вернула текст.")
-        ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-        output = ansi_escape.sub("", output)
-        if len(output) > config.AGY_MAX_OUTPUT_CHARS:
-            output = output[:config.AGY_MAX_OUTPUT_CHARS]
-            if output.count("```") % 2:
-                output += "\n```"
-            output += "\n\n> ⚠️ Ответ Antigravity обрезан по лимиту W1x."
-        return AgyResult(ok=True, text=output, trimmed=prepared.trimmed)
+        return _format_agy_output(output, error_text, return_code, trimmed=prepared.trimmed)
     finally:
         if owns_scope:
             with _AGY_LOCK:
