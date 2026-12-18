@@ -1231,7 +1231,7 @@ def test_tool_schema_tokens_avoids_private_ollama_utils_and_engine_logs_calibrat
     import logging
     import sys
 
-    prompt_prep._TOOL_SCHEMA_TOKENS_CACHE.clear()
+    prompt_prep.clear_tool_schema_cache()
     monkeypatch.setitem(sys.modules, "ollama._utils", None)
     assert prompt_prep.estimate_tools_tokens(engine.TOOL_FUNCTIONS) > 0
 

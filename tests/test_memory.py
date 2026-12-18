@@ -187,7 +187,7 @@ def test_memory_creates_and_releases_lock_file_around_remember_fact(tmp_path, mo
     def held_lock(*_a, **_kw):
         raise TimeoutError("busy")
 
-    monkeypatch.setattr(memory, "_acquire_with_deadline", held_lock)
+    monkeypatch.setattr(memory, "acquire_with_deadline", held_lock)
     res_locked = memory.remember_fact("Новый факт")
     assert res_locked == "Ошибка: файл памяти временно занят другим процессом."
 

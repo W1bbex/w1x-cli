@@ -1,6 +1,5 @@
 """Единый менеджер загрузки и очереди моделей Ollama."""
 import copy
-import inspect
 import threading
 import time
 from typing import Any
@@ -28,20 +27,6 @@ def pull(*args: Any, **kwargs: Any) -> Any:
     from ollama import pull as _ollama_pull
 
     return _ollama_pull(*args, **kwargs)
-
-
-def _call_with_show_error_false(fn: Any) -> Any:
-    """Вызвать fn(show_error=False), если сигнатура поддерживает show_error."""
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        supports = "show_error" in params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in params.values()
-        )
-    except (ValueError, TypeError):
-        supports = False
-    return fn(show_error=False) if supports else fn()
 
 
 def _close_stream_quietly(stream: Any) -> None:
@@ -154,18 +139,8 @@ class AsyncPullManager:
     def _fetch_installed_set(self) -> set[str] | None:
         from . import models
 
-        get_with_status = getattr(models, "get_installed_models_with_status", None)
-        if callable(get_with_status):
-            names, err = _call_with_show_error_false(get_with_status)
-            if err is not None:
-                return None
-            return set(names)
-        with getattr(models, "_LIST_LOCK", threading.Lock()):
-            models.LAST_LIST_ERROR = None
-        names = _call_with_show_error_false(models.installed_models)
-        with getattr(models, "_LIST_LOCK", threading.Lock()):
-            list_err = getattr(models, "LAST_LIST_ERROR", None)
-        if list_err is not None:
+        names, err = models.get_installed_models_with_status(show_error=False)
+        if err is not None:
             return None
         return set(names)
 
@@ -331,6 +306,11 @@ class AsyncPullManager:
             downloading = sum(1 for t in self.tasks.values() if t.status == "downloading")
             queued = len(self.queue)
             return downloading, queued
+
+    def get_queued_models(self) -> list[str]:
+        """Вернуть потокобезопасный снимок моделей в очереди загрузки."""
+        with self._lock:
+            return list(self.queue)
 
     def get_active_snapshots(self) -> list[tuple[str, PullTaskSnapshot]]:
         """Вернуть потокобезопасный снимок всех активных (downloading) задач."""

@@ -610,8 +610,7 @@ def wait_for_download_queue() -> bool:
     watched_models.update(
         name for name, _ in GLOBAL_PULL_MANAGER.get_active_snapshots()
     )
-    with getattr(GLOBAL_PULL_MANAGER, "_lock", None) or __import__("contextlib").nullcontext():
-        watched_models.update(getattr(GLOBAL_PULL_MANAGER, "queue", []))
+    watched_models.update(GLOBAL_PULL_MANAGER.get_queued_models())
 
     interrupted = False
     try:

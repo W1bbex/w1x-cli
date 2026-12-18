@@ -172,7 +172,7 @@ def is_stats_enabled(cfg: Mapping[str, Any] | UserConfig) -> bool:
     return cfg.get("stats_enabled", False) is True
 
 
-def _acquire_with_deadline(
+def acquire_with_deadline(
     try_lock: Callable[[], None],
     lock_path: Path,
     timeout_seconds: float,
@@ -202,7 +202,7 @@ def file_lock(
     lock_path = target_path.with_name(f"{target_path.name}.lock")
     if lock_path.parent:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-    acquirer = acquire_fn or _acquire_with_deadline
+    acquirer = acquire_fn or acquire_with_deadline
     with open(lock_path, "a+b") as handle:
         fd = handle.fileno()
         if os.name == "nt":

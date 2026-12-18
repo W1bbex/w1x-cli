@@ -37,7 +37,7 @@ from .session import (
 )
 from .terminal import console, print_stats, render_message
 from .testpy import inspect_latest_python_code, run_interactive_python_test
-from .tools.antigravity import _redact_secrets
+from .tools.antigravity import redact_secrets
 from .tools.workspace import set_file_workspace
 from .types import ChatMessage
 
@@ -245,7 +245,7 @@ def handle_testpy_cmd(
     else:
         console.print(f"[yellow]⚠ Тестирование завершилось с кодом {exit_code}. Результат сохранён в диалог.[/yellow]")
 
-    clean_log = _redact_secrets(log_content) if log_content else ""
+    clean_log = redact_secrets(log_content) if log_content else ""
     if not clean_log:
         session_snippet = "Скрипт выполнился без вывода в консоль"
     elif len(clean_log) > 6000:

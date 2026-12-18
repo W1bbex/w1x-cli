@@ -7,8 +7,8 @@ from typing import Any
 from .stats import direct_tool_stats
 from .tools.datetime_tool import datetime_answer, split_datetime_request
 from .tools.math_tool import (
-    _is_non_math_literal,
     calculate_expression,
+    is_non_math_literal,
     needs_clarification,
     parse_math_request,
     previous_math_expression,
@@ -60,7 +60,7 @@ def precompute_math_block(
             cand_clean = cand_clean.lstrip(".")
         if not has_explicit_math_intent and re.fullmatch(r"\d{1,3}/\d{1,3}", cand_clean):
             continue
-        if _is_non_math_literal(cand_clean):
+        if is_non_math_literal(cand_clean):
             continue
         only_hyphen_range = (
             "-" in cand_clean

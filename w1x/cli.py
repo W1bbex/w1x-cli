@@ -435,10 +435,8 @@ def run_cli_oneshot(
 
     if not parsed.question_parts and parsed.requested_model is not None:
         show_terminal_emoji_hint()
-        if deps.run_interactive_fn is not None:
-            return int(deps.run_interactive_fn(target_model))
-        from .app import _run_interactive_chat
-
-        return _run_interactive_chat(target_model)
+        if deps.run_interactive_fn is None:
+            raise RuntimeError("run_interactive_fn не передан для запуска интерактивного чата.")
+        return int(deps.run_interactive_fn(target_model))
 
     return _execute_oneshot_query(target_model, parsed.question_parts, deps)

@@ -43,4 +43,4 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     prompts._secondary_session = None
     prompts._last_paste_burst_time = 0.0
     prompts.set_undo_persist_callback(None)
-    prompt_prep._TOOL_SCHEMA_TOKENS_CACHE.clear()
+    prompt_prep.clear_tool_schema_cache()

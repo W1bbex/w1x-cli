@@ -280,7 +280,12 @@ def _truncate_text_to_char_budget(
     return f"{text[:head_len]}{marker}{tail}", True
 
 
-def _trim_memory_block(memory_block: str, max_tokens: int) -> str:
+def clear_tool_schema_cache() -> None:
+    """Очистить кэш оценок токенов JSON-схем инструментов."""
+    _TOOL_SCHEMA_TOKENS_CACHE.clear()
+
+
+def trim_memory_block(memory_block: str, max_tokens: int) -> str:
     """Ограничить блок постоянной памяти по лимиту токенов без обрыва строк."""
     if not memory_block or max_tokens <= 0:
         return ""
@@ -313,12 +318,6 @@ def _trim_memory_block(memory_block: str, max_tokens: int) -> str:
     return "\n".join(kept_lines)
 
 
-def _default_tools() -> Sequence[Any]:
-    from .tools.registry import TOOL_FUNCTIONS
-
-    return TOOL_FUNCTIONS
-
-
 def _trim_conversation_with_notices(
     messages: Sequence[ChatMessage],
     *,
@@ -335,7 +334,7 @@ def _trim_conversation_with_notices(
         and item["content"].strip()
     ]
 
-    active_tools = _default_tools() if tools is None else tools
+    active_tools: Sequence[Any] = () if tools is None else tools
     budget = ContextBudget.for_context(active_tools)
     input_budget = budget.input_budget
     sys_tokens = estimate_message_tokens({"role": "system", "content": system_payload})
@@ -410,7 +409,7 @@ def trim_messages_for_model(
         if system_prompt is not None
         else (system_messages[0]["content"] if system_messages else "Отвечай по-русски.")
     )
-    active_tools = _default_tools() if tools is None else tools
+    active_tools: Sequence[Any] = () if tools is None else tools
     trimmed, _ = _trim_conversation_with_notices(
         messages,
         system_payload=system_payload,

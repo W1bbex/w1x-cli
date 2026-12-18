@@ -25,8 +25,8 @@ from .config import (
 )
 from .key_input import poll_key_crossplatform, raw_terminal_mode
 from .models import (
-    _normalize_model_tag,
     get_last_model,
+    normalize_model_tag,
     reset_all_models,
     resolve_installed_model,
     running_models,
@@ -70,7 +70,7 @@ def render_models_panel(
     lines: list[str] = []
     total_items = len(models) + (1 if interactive else 0)
     active_exact = set(active_in_vram)
-    active_norm = {_normalize_model_tag(act) for act in active_in_vram}
+    active_norm = {normalize_model_tag(act) for act in active_in_vram}
 
     effective_page_size = max(1, page_size)
     if total_items == 0:
@@ -93,7 +93,7 @@ def render_models_panel(
             name = models[i]
             safe_name = escape_markup(name)
             padded_name = f"{safe_name}{' ' * max(0, 35 - len(name))}"
-            is_warm = (name in active_exact) or (_normalize_model_tag(name) in active_norm)
+            is_warm = (name in active_exact) or (normalize_model_tag(name) in active_norm)
             num_str = f"{i+1:2d}."
             tag_str = "  [VRAM]" if is_warm else ""
 

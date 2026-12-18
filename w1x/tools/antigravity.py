@@ -26,7 +26,7 @@ _SECRET_PATTERNS = [
 ]
 
 
-def _redact_secrets(text: str) -> str:
+def redact_secrets(text: str) -> str:
     redacted = str(text)
     for pattern in _SECRET_PATTERNS:
         redacted = pattern.sub("[СЕКРЕТ СКРЫТ]", redacted)
@@ -122,8 +122,8 @@ class PreparedAgyPayload:
 
 def prepare_agy_payload(task: str, context: str = "") -> PreparedAgyPayload:
     """Очистить секреты и собрать фактический текст запроса в Antigravity."""
-    clean_task = _redact_secrets(str("" if task is None else task).strip())
-    clean_context = _redact_secrets(str("" if context is None else context).strip())
+    clean_task = redact_secrets(str("" if task is None else task).strip())
+    clean_context = redact_secrets(str("" if context is None else context).strip())
     if not clean_task:
         return PreparedAgyPayload(task="", context="", prompt="", trimmed=False)
 
@@ -275,7 +275,7 @@ def ask_antigravity(task: str, context: str = "") -> str:
             combined_error = f"{error_text}\n{output}".lower()
             if "permission" in combined_error and ("denied" in combined_error or "failed" in combined_error):
                 return "ESCALATE_ERROR: Antigravity запросила запрещённое действие; доступ не выдан."
-            details = _redact_secrets((error_text or output or "без описания")[-1200:])
+            details = redact_secrets((error_text or output or "без описания")[-1200:])
             return f"ESCALATE_ERROR: agy завершилась с кодом {return_code}: {details}"
         if not output:
             return "ESCALATE_ERROR: Antigravity не вернула текст."

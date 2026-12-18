@@ -6,18 +6,18 @@ from typing import Any
 
 from .config import FORMAT_INSTRUCTIONS, TOOL_INSTRUCTIONS, get_max_history_chars
 from .context_budget import (
-    _TOOL_SCHEMA_TOKENS_CACHE,
     MEMORY_TRUNCATION_MARKER,
     TOOL_TRUNCATION_MARKER,
     TRUNCATION_MARKER,
     ContextBudget,
-    _trim_memory_block,
+    clear_tool_schema_cache,
     compute_context_budget,
     estimate_message_tokens,
     estimate_tokens,
     estimate_tools_tokens,
     fit_messages_to_budget,
     fit_tools_to_context,
+    trim_memory_block,
     truncate_text_to_token_budget,
 )
 from .context_budget import (
@@ -45,10 +45,9 @@ __all__ = [
     "ShortcutReply",
     "TOOL_TRUNCATION_MARKER",
     "TRUNCATION_MARKER",
-    "_TOOL_SCHEMA_TOKENS_CACHE",
     "_build_runtime_system_prompt",
     "_precompute_math_block",
-    "_trim_memory_block",
+    "clear_tool_schema_cache",
     "compute_context_budget",
     "estimate_message_tokens",
     "estimate_tokens",
@@ -56,6 +55,7 @@ __all__ = [
     "fit_messages_to_budget",
     "fit_tools_to_context",
     "prepare_turn_or_shortcut",
+    "trim_memory_block",
     "trim_messages_for_model",
     "truncate_text_to_token_budget",
 ]
@@ -71,7 +71,7 @@ def trim_messages_for_model(
     return _trim_messages_for_model(
         messages,
         system_prompt=system_prompt,
-        tools=tools,
+        tools=TOOL_FUNCTIONS if tools is None else tools,
         max_history_chars=get_max_history_chars(),
     )
 
@@ -170,7 +170,7 @@ def _build_runtime_system_prompt(
 
     memory_budget = max(0, max_system_tokens - base_only_tokens)
     memory_block = _invoke_relevant_memory_block(last_user_text, memory_budget)
-    trimmed_memory = _trim_memory_block(memory_block, memory_budget) if memory_block else ""
+    trimmed_memory = trim_memory_block(memory_block, memory_budget) if memory_block else ""
     return _assemble(base_prompt, trimmed_memory, cur_tool_inst, cur_fmt_inst)
 
 

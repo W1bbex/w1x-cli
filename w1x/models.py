@@ -319,7 +319,7 @@ def _handoff_or_should_unload_locked(task: PreloadTask, key: str) -> bool:
         replacement is not None
         and replacement is not task
         and not replacement.cancelled
-        and _normalize_model_tag(replacement.name) == key
+        and normalize_model_tag(replacement.name) == key
     ):
         replacement.inherited_loaded = True
         return False
@@ -328,7 +328,7 @@ def _handoff_or_should_unload_locked(task: PreloadTask, key: str) -> bool:
 
 def _background_preload_worker(task: PreloadTask) -> None:
     try:
-        key = _normalize_model_tag(task.name)
+        key = normalize_model_tag(task.name)
         with _PRELOAD_LOCK:
             model_lock = _MODEL_PRELOAD_LOCKS.setdefault(key, threading.Lock())
         with model_lock:
@@ -375,11 +375,11 @@ def _background_preload_worker(task: PreloadTask) -> None:
 def start_background_preload(name: str) -> None:
     """Запустить фоновый прогрев указанной модели в отдельном потоке."""
     global _CURRENT_PRELOAD
-    norm_name = _normalize_model_tag(name)
+    norm_name = normalize_model_tag(name)
     with _PRELOAD_LOCK:
         if (
             _CURRENT_PRELOAD is not None
-            and _normalize_model_tag(_CURRENT_PRELOAD.name) == norm_name
+            and normalize_model_tag(_CURRENT_PRELOAD.name) == norm_name
             and not _CURRENT_PRELOAD.event.is_set()
         ):
             return
@@ -405,7 +405,7 @@ def wait_for_model_ready(name: str | None = None) -> None:
         task = _CURRENT_PRELOAD
     if task is None:
         return
-    if name and _normalize_model_tag(task.name) != _normalize_model_tag(name):
+    if name and normalize_model_tag(task.name) != normalize_model_tag(name):
         return
 
     if task.event.is_set():
@@ -427,7 +427,7 @@ def wait_for_model_ready(name: str | None = None) -> None:
         raise task.error
 
 
-def _normalize_model_tag(name: str) -> str:
+def normalize_model_tag(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 
 
@@ -440,9 +440,9 @@ def resolve_installed_model(target: str | None, models: Sequence[str]) -> str | 
         return None
     if clean in models:
         return clean
-    norm_target = _normalize_model_tag(clean)
+    norm_target = normalize_model_tag(clean)
     for model in models:
-        if _normalize_model_tag(model) == norm_target:
+        if normalize_model_tag(model) == norm_target:
             return model
     return None
 
@@ -460,9 +460,9 @@ def get_last_model(models: Sequence[str]) -> str | None:
                     if act == m:
                         return m
             for act in active:
-                act_norm = _normalize_model_tag(act)
+                act_norm = normalize_model_tag(act)
                 for m in models:
-                    if _normalize_model_tag(m) == act_norm:
+                    if normalize_model_tag(m) == act_norm:
                         return m
     except Exception:
         pass

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config
-from .context_budget import _trim_memory_block
+from .context_budget import trim_memory_block
 from .types import ChatMessage, MemoryFact
 
 
@@ -32,7 +32,7 @@ DEFAULT_MEMORY_LIMITS = MemoryLimits()
 _MEMORY_LOCK = threading.Lock()
 _FACTS_LOCK_DEPTH = threading.local()
 logger = logging.getLogger("w1x")
-_acquire_with_deadline = config._acquire_with_deadline
+acquire_with_deadline = config.acquire_with_deadline
 
 
 @contextmanager
@@ -42,7 +42,7 @@ def _facts_file_lock(facts_path: Path | None, timeout_seconds: float = 5.0) -> I
     if depth > 0:
         yield
         return
-    with config.file_lock(facts_path, timeout_seconds, acquire_fn=_acquire_with_deadline):
+    with config.file_lock(facts_path, timeout_seconds, acquire_fn=acquire_with_deadline):
         _FACTS_LOCK_DEPTH.depth = 1
         try:
             yield
@@ -402,7 +402,7 @@ def relevant_memory_block(
     token_budget = (
         limits.default_prompt_token_budget if max_tokens is None else max_tokens
     )
-    return _trim_memory_block(raw_block, token_budget)
+    return trim_memory_block(raw_block, token_budget)
 
 
 def _clean_extracted_memory_payload(raw_text: str, extracted: str) -> str:

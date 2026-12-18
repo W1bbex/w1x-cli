@@ -339,7 +339,7 @@ _MATH_ALLOWED_WORDS = {
 }
 
 
-def _is_non_math_literal(candidate: str) -> bool:
+def is_non_math_literal(candidate: str) -> bool:
     if re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", candidate):
         return True
     if re.search(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b", candidate):
@@ -367,7 +367,7 @@ def parse_math_request(text: str) -> str | None:
         if (
             re.search(r"[+\-*/%]", cand_clean)
             and re.search(r"\d", cand_clean)
-            and not _is_non_math_literal(cand_clean)
+            and not is_non_math_literal(cand_clean)
         ):
             cleaned_candidates.append(cand_clean)
     if not cleaned_candidates:

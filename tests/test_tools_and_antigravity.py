@@ -155,7 +155,7 @@ def test_workspace_rejects_dotfiles_and_env(tmp_path):
 
 def test_antigravity_secret_mask_handles_hyphens():
     sample = "Keys: sk-proj-1234567890abcdef and sk-ant-api03-1234567890abcdef and ghp_1234567890abcdef"
-    redacted = antigravity._redact_secrets(sample)
+    redacted = antigravity.redact_secrets(sample)
     assert "sk-proj" not in redacted
     assert "sk-ant" not in redacted
     assert "ghp_" not in redacted
