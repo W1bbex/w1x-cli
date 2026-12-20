@@ -1,12 +1,16 @@
 """Изоляция тестового окружения от пользовательской директории ~/.w1x."""
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from w1x import chat_store, config, key_input, models, prompt_prep, prompts
-from w1x.tools import workspace
+from w1x import config
+from w1x.core import models, prompt_prep
+from w1x.storage import chat_store
+from w1x.tools import antigravity, workspace
+from w1x.ui import key_input, prompts
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +20,22 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         raise ConnectionRefusedError(f"Blocked real HTTP request in tests: {request.url}")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _block_real_http)
+
+    real_popen = subprocess.Popen
+    create_new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+    def _guard_popen(args, *popen_args, **kwargs):
+        flags = kwargs.get("creationflags", 0) or 0
+        if create_new_console and (flags & create_new_console):
+            raise AssertionError(f"Blocked CREATE_NEW_CONSOLE subprocess in tests: {args}")
+        cmd_text = " ".join(str(part) for part in args) if isinstance(args, (list, tuple)) else str(args)
+        if ("runner.py" in cmd_text or "_testpy_runner.py" in cmd_text) and (
+            kwargs.get("stdin") is None or kwargs.get("stdout") is None
+        ):
+            raise AssertionError(f"Blocked uncaptured interactive testpy runner in tests: {args}")
+        return real_popen(args, *popen_args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _guard_popen)
     test_data_dir = tmp_path / "w1x_test_data"
     test_chat_dir = test_data_dir / "chats"
     test_data_dir.mkdir(parents=True, exist_ok=True)
@@ -30,15 +50,9 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(models, "generate", lambda **kwargs: None)
 
     workspace.clear_file_workspace()
+    antigravity.reset_agy_state()
     chat_store.reset_session_tracking()
-    models.LAST_LIST_ERROR = None
-    models._CURRENT_PRELOAD = None
-    models._ACTIVE_PRELOADS.clear()
-    models._MODEL_PRELOAD_LOCKS.clear()
-    key_input._UNIX_RAW_DEPTH = 0
-    key_input._UNIX_SAVED_ATTRS = None
-    prompts._session = None
-    prompts._secondary_session = None
-    prompts._last_paste_burst_time = 0.0
-    prompts.bind_session_state(None)
+    models.reset_runtime_state()
+    key_input.reset_terminal_state()
+    prompts.reset_prompt_state()
     prompt_prep.clear_tool_schema_cache()

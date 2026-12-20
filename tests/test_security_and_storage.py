@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from w1x import app, chat_store, config
+from w1x import config
+from w1x.storage import chat_store
 from w1x.tools import antigravity, datetime_tool, math_tool, workspace
+from w1x.ui import app
 
 
 def test_math_tool_rejects_nested_power_explosion_fast():
@@ -102,7 +104,7 @@ def test_load_current_chat_with_status_preserves_file_on_oserror(tmp_path, monke
 
 
 def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeypatch):
-    from w1x import commands, prompts
+    from w1x.ui import commands, prompts
 
     saved_calls: list[tuple[str, list]] = []
     chat_file = tmp_path / "current-chat.json"
@@ -121,9 +123,9 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
     monkeypatch.setattr(commands.chat_store, "save_current_chat_with_result", lambda sp, msgs, **_kw: saved_calls.append((sp, list(msgs))))
     monkeypatch.setattr(app, "print_header", lambda _: None)
     monkeypatch.setattr(app, "shutdown", lambda: None)
-    monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(app, "wait_for_model_ready", lambda *a, **kw: None)
     monkeypatch.setattr(app, "generate_answer", lambda *_a, **_kw: ("def f():\n    return 1", None, False))
-    monkeypatch.setattr(app, "run_interactive_python_test", lambda _code: (0, "ok"))
+    monkeypatch.setattr(commands, "run_interactive_python_test", lambda _code: (0, "ok"))
 
     def _trigger_ctrl_s_and_exit() -> str:
         fake_buf = SimpleNamespace(text="", cursor_position=0)
@@ -247,13 +249,12 @@ def test_antigravity_cancel_invokes_tree_kill(monkeypatch):
         lambda cmd, **kwargs: run_calls.append(cmd) or SimpleNamespace(returncode=0),
     )
 
-    with antigravity._AGY_LOCK:
-        antigravity._ACTIVE_AGY_PROCESS = FakeProc()  # type: ignore[assignment]
+    with antigravity._AGY_STATE.lock:
+        antigravity._AGY_STATE.active_process = FakeProc()  # type: ignore[assignment]
     try:
         antigravity.cancel_active_agy()
     finally:
-        with antigravity._AGY_LOCK:
-            antigravity._ACTIVE_AGY_PROCESS = None
+        antigravity.reset_agy_state()
 
     assert 424242 in killed_pids
     if os.name == "nt":
@@ -322,7 +323,7 @@ def test_app_load_current_chat_corrupted_list(tmp_path, monkeypatch):
     chat_file.write_text("[]", encoding="utf-8")
     monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
 
-    sys_prompt, messages = chat_store.load_current_chat()
+    sys_prompt, messages, _loaded_ok = chat_store.load_current_chat_with_status()
     assert sys_prompt == config.DEFAULT_SYSTEM_PROMPT
     assert len(messages) >= 1
     assert messages[0]["role"] == "system"
@@ -346,7 +347,7 @@ def test_chat_store_load_current_chat_handles_null_messages(tmp_path, monkeypatc
     )
     monkeypatch.setattr(config, "CURRENT_CHAT_PATH", chat_file)
 
-    prompt, messages = chat_store.load_current_chat()
+    prompt, messages, _loaded_ok = chat_store.load_current_chat_with_status()
     assert prompt == "Custom prompt"
     assert len(messages) == 1
     assert messages[0]["content"] == "Custom prompt"
@@ -365,7 +366,7 @@ def test_chat_store_quarantines_corrupted_json(tmp_path, monkeypatch):
     corrupted_chat.write_text("{\"broken_json\": ", encoding="utf-8")
     monkeypatch.setattr(config, "CURRENT_CHAT_PATH", corrupted_chat)
 
-    prompt, messages = chat_store.load_current_chat()
+    prompt, messages, _loaded_ok = chat_store.load_current_chat_with_status()
     assert prompt == config.DEFAULT_SYSTEM_PROMPT
     assert len(messages) == 1
 
@@ -449,11 +450,11 @@ def test_chat_store_persists_per_turn_declined_antigravity_across_restart(tmp_pa
 
     seen_flags: list[bool] = []
     state = app.SessionState(model="demo", system_prompt=sys_prompt, messages=restored)
-    monkeypatch.setattr(app, "wait_for_model_ready", lambda _: None)
+    monkeypatch.setattr(app, "wait_for_model_ready", lambda *a, **kw: None)
     monkeypatch.setattr(
         app,
         "generate_answer",
-        lambda _m, _msgs, _think, *, allow_antigravity=True: (
+        lambda _m, _msgs, _think, *, allow_antigravity=True, **_kw: (
             seen_flags.append(allow_antigravity) or "повторный локальный ответ",
             None,
             False,

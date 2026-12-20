@@ -1,4 +1,4 @@
-"""Тесты определения железа и Win32 ctypes ABI в w1x.hardware."""
+"""Тесты определения железа и Win32 ctypes ABI в w1x.core.hardware."""
 import ctypes
 import platform
 import subprocess
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from w1x import hardware
+from w1x.core import hardware
 
 
 def test_win32_global_memory_status_ex_declares_argtypes_and_restype(monkeypatch):

@@ -6,7 +6,8 @@ from threading import Barrier
 
 import pytest
 
-from w1x import chat_store, config
+from w1x import config
+from w1x.storage import chat_store
 
 
 @pytest.mark.parametrize("old", ["{", "[]"])

@@ -3,12 +3,11 @@ from datetime import datetime
 
 import pytest
 
-from w1x.prompt_prep import prepare_turn_or_shortcut
+from w1x.core.prompt_prep import prepare_turn_or_shortcut
+from w1x.tools import datetime_parser as w1x_datetime_parser
 from w1x.tools import datetime_tool as w1x_datetime
 from w1x.tools import math_tool as w1x_math
 from w1x.tools.datetime_tool import (
-    _INVALID_BASE_DATETIME,
-    _extract_base_datetime,
     calculate_datetime,
     parse_datetime_request,
 )
@@ -145,10 +144,10 @@ def test_math_tool_hex_and_octal_literals():
 
 
 def test_datetime_historical_year_and_explicit_time():
-    iso_1995 = _extract_base_datetime("15 мая 1995 года")
+    iso_1995 = w1x_datetime_parser.extract_base_datetime("15 мая 1995 года", w1x_datetime._get_configured_zone)
     assert "1995-05-15" in iso_1995
 
-    iso_time = _extract_base_datetime("через 2 часа от 14:00")
+    iso_time = w1x_datetime_parser.extract_base_datetime("через 2 часа от 14:00", w1x_datetime._get_configured_zone)
     assert "14:00:00" in iso_time
 
 
@@ -270,7 +269,7 @@ def test_single_and_combined_time_requests_still_split_cleanly(
     ],
 )
 def test_invalid_calendar_dates_return_error_instead_of_fallback(text):
-    assert _extract_base_datetime(text) == _INVALID_BASE_DATETIME
+    assert w1x_datetime_parser.extract_base_datetime(text, w1x_datetime._get_configured_zone) == w1x_datetime_parser._INVALID_BASE_DATETIME
     parsed = parse_datetime_request(text)
     assert isinstance(parsed, dict) and "error" in parsed
 

@@ -6,39 +6,20 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROD_TARGETS: tuple[Path, ...] = (ROOT / "w1x",)
+PROD_TARGETS: tuple[Path, ...] = (ROOT / "src" / "w1x", ROOT / "main.py")
 INTERNAL_PACKAGES: frozenset[str] = frozenset({"w1x"})
 TESTS_ROOT = ROOT / "tests"
 MAX_MODULE_LOC = 500
 _SKIP_PARTS = {".venv", "venv", "__pycache__", ".git", ".cache", "build", "dist"}
 
-CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"w1x/_testpy_runner.py"})
-ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"w1x/config.py"})
-# Ratchet: pre-existing legacy debt (shrink-only)
-LEGACY_ENV_READ_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "w1x/logging_setup.py",
-        "w1x/terminal.py",
-        "w1x/testpy.py",
-        "w1x/tools/antigravity.py",
-        "w1x/tools/datetime_tool.py",
-    }
-)
-LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "w1x/app.py",
-        "w1x/catalog_ui.py",
-        "w1x/commands.py",
-        "w1x/context_budget.py",
-        "w1x/engine.py",
-        "w1x/memory.py",
-        "w1x/prompts.py",
-        "w1x/tools/datetime_tool.py",
-    }
-)
+CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/ui/_testpy_runner.py"})
+ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/config.py"})
+LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset()
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
-    "tools": ("w1x.app", "w1x.commands", "w1x.catalog_ui", "w1x.models_ui"),
+    "core": ("w1x.ui", "rich", "prompt_toolkit"),
+    "storage": ("w1x.ui", "rich", "prompt_toolkit"),
+    "tools": ("w1x.ui", "rich", "prompt_toolkit"),
 }
 
 
@@ -53,6 +34,19 @@ def _iter_prod_files() -> list[Path]:
                 if not any(part in _SKIP_PARTS for part in p.parts)
             )
     return sorted(set(files))
+
+
+def _resolve_import_target(path: Path, node: ast.ImportFrom) -> str:
+    if node.level == 0:
+        return node.module or ""
+    rel = path.relative_to(ROOT / "src").with_suffix("")
+    pkg_parts = list(rel.parts[:-1])
+    up = node.level - 1
+    if up > 0:
+        pkg_parts = pkg_parts[:-up]
+    if node.module:
+        pkg_parts.extend(node.module.split("."))
+    return ".".join(pkg_parts)
 
 
 def test_no_cross_module_private_imports() -> None:
@@ -87,11 +81,10 @@ def test_no_disallowed_print_calls() -> None:
 
 
 def test_env_reads_confined_to_config() -> None:
-    allowed = ENV_READ_ALLOWLIST | LEGACY_ENV_READ_ALLOWLIST
     violations: list[str] = []
     for path in _iter_prod_files():
         rel = path.relative_to(ROOT).as_posix()
-        if rel in allowed:
+        if rel in ENV_READ_ALLOWLIST:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -103,6 +96,16 @@ def test_env_reads_confined_to_config() -> None:
             ):
                 violations.append(f"{rel}:{node.lineno} uses os.{node.attr}")
     assert not violations, f"os.environ/getenv outside config: {violations}"
+
+
+def test_no_pytest_current_test_in_prod() -> None:
+    violations: list[str] = []
+    for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "PYTEST_CURRENT_TEST" in text:
+            violations.append(rel)
+    assert not violations, f"PYTEST_CURRENT_TEST found in production code: {violations}"
 
 
 def test_no_unittest_testcase_in_tests() -> None:
@@ -143,11 +146,53 @@ def test_layer_import_boundaries() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module]
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve_import_target(path, node)
+                names = [resolved] if resolved else []
+                for alias in node.names:
+                    names.append(f"{resolved}.{alias.name}" if resolved else alias.name)
             else:
                 continue
             for name in names:
                 if any(name == bad or name.startswith(bad + ".") for bad in forbidden):
                     violations.append(f"{rel}:{node.lineno} imports {name}")
     assert not violations, f"Layer boundary violations: {violations}"
+
+
+def test_all_prod_modules_have_future_annotations() -> None:
+    violations: list[str] = []
+    for path in _iter_prod_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        has_future = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+        if not has_future:
+            violations.append(path.relative_to(ROOT).as_posix())
+    assert not violations, f"Missing 'from __future__ import annotations': {violations}"
+
+
+def test_all_dataclasses_use_slots() -> None:
+    violations: list[str] = []
+    for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Name) and dec.id == "dataclass":
+                    violations.append(f"{rel}:{node.lineno} {node.name}")
+                elif (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Name)
+                    and dec.func.id == "dataclass"
+                    and not any(
+                        kw.arg == "slots" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                        for kw in dec.keywords
+                    )
+                ):
+                    violations.append(f"{rel}:{node.lineno} {node.name}")
+    assert not violations, f"Dataclasses missing slots=True: {violations}"

@@ -43,17 +43,18 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["w1x*"]
 
 [project.scripts]
-w1x = "w1x.app:main"
+w1x = "w1x.ui.app:main"
 
 [project.urls]
 Homepage = "https://github.com/w1bbex/w1x-cli"
 Issues = "https://github.com/w1bbex/w1x-cli/issues"
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
@@ -66,8 +67,7 @@ markers = [
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
-# Ratchet: enable warn_redundant_casts once cast(str, ...) in w1x/prompts.py:552 is removed
-warn_redundant_casts = false
+warn_redundant_casts = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
@@ -85,33 +85,12 @@ select = ["E", "F", "W", "I", "B", "UP", "PIE", "T201", "C901", "PLW0603"]
 ignore = ["E501"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 12
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["T201", "C901", "PIE807"]
 "scripts/**/*.py" = ["T201", "C901"]
-"w1x/_testpy_runner.py" = ["T201", "C901"]
-# Ratchet: pre-existing legacy debt (shrink-only)
-"w1x/app.py" = ["C901"]
-"w1x/catalog_ui.py" = ["C901"]
-"w1x/chat_store.py" = ["C901"]
-"w1x/cli.py" = ["C901"]
-"w1x/commands.py" = ["PIE810"]
-"w1x/engine.py" = ["C901"]
-"w1x/hardware.py" = ["C901"]
-"w1x/key_input.py" = ["C901", "PLW0603"]
-"w1x/memory.py" = ["C901"]
-"w1x/models.py" = ["C901", "PLW0603"]
-"w1x/models_ui.py" = ["C901"]
-"w1x/prompts.py" = ["C901", "PLW0603"]
-"w1x/terminal.py" = ["C901"]
-"w1x/testpy.py" = ["C901", "PIE810"]
-"w1x/tools/antigravity.py" = ["PLW0603"]
-"w1x/tools/datetime_tool.py" = ["C901"]
-"w1x/tools/python_runner.py" = ["C901"]
-"w1x/tools/registry.py" = ["C901"]
-"w1x/tools/search.py" = ["C901"]
-"w1x/tools/workspace.py" = ["C901", "PLW0603"]
+"src/w1x/ui/_testpy_runner.py" = ["T201"]
 
 [tool.coverage.run]
 branch = false

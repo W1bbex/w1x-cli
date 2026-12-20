@@ -3,14 +3,16 @@ from pathlib import Path
 
 import pytest
 
-from w1x import app, config, models
+from w1x import config
+from w1x.core import models
+from w1x.ui import app
 
 
 @pytest.mark.parametrize("app_fails", [False, True])
 def test_first_run_simulator_is_import_safe_and_restores_state(monkeypatch, app_fails):
     import logging
 
-    from w1x import prompts
+    from w1x.ui import prompts
 
     names = ("DATA_DIR", "CHAT_DIR", "CURRENT_CHAT_PATH", "FACTS_PATH", "CONFIG_FILE_PATH")
     previous_paths = {name: getattr(config, name) for name in names}
@@ -30,12 +32,12 @@ def test_first_run_simulator_is_import_safe_and_restores_state(monkeypatch, app_
     def run_app():
         sandboxes.append(config.DATA_DIR)
         assert config.DATA_DIR.is_dir()
-        assert config.is_first_run()
+        assert not config.CONFIG_FILE_PATH.exists()
         assert models.installed_models() == []
         config.save_user_config({"configured": True})
         assert models.installed_models() == ["existing-model"]
         logging.getLogger("w1x").setLevel(logging.DEBUG)
-        prompts.set_undo_persist_callback(lambda *_a: False)
+        prompts.bind_session_state(None, persist_fn=lambda *_a: False)
         if app_fails:
             raise RuntimeError("simulated application failure")
 

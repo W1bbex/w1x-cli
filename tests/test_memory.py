@@ -2,15 +2,16 @@
 import logging
 from pathlib import Path
 
-from w1x import config, memory
-from w1x.memory import load_facts
+from w1x import config
+from w1x.storage import memory
+from w1x.storage.memory import load_facts
 
 
 def test_memory_corrupted_file_moved(tmp_path, monkeypatch):
     """Verify corrupted memory-facts.json is archived to .corrupted.<timestamp>.json and reset."""
     facts_file = tmp_path / "memory-facts.json"
     facts_file.write_text("{broken json syntax: missing quotes", encoding="utf-8")
-    monkeypatch.setattr("w1x.memory._get_facts_path", lambda: facts_file)
+    monkeypatch.setattr("w1x.storage.memory._get_facts_path", lambda: facts_file)
 
     res1 = load_facts()
     assert res1 == []
@@ -193,7 +194,8 @@ def test_memory_creates_and_releases_lock_file_around_remember_fact(tmp_path, mo
 
 
 def test_rank_facts_returns_empty_on_unmatched_query_even_with_few_facts(tmp_path, monkeypatch):
-    from w1x import app, session
+    from w1x.core import session
+    from w1x.ui import app
 
     monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
     assert memory.remember_fact("Моего хомяка зовут Ракета") == "Запомнил: Моего хомяка зовут Ракета."
@@ -270,7 +272,8 @@ def test_forget_facts_exact_word_and_ambiguous_id_selection(tmp_path, monkeypatc
 
 
 def test_memory_question_and_extract_guards_prevent_garbage_and_false_hijacks(tmp_path, monkeypatch):
-    from w1x import app, session
+    from w1x.core import session
+    from w1x.ui import app
 
     assert memory.extract_remember_request("Запомнишь мой адрес?") == ""
     assert memory.extract_remember_request("Запомни это?") == ""
@@ -307,7 +310,7 @@ def test_memory_load_facts_rejects_partial_corruption_and_double_checks_under_lo
 
 
 def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monkeypatch):
-    from w1x.context_budget import MEMORY_TRUNCATION_MARKER, estimate_tokens
+    from w1x.core.context_budget import MEMORY_TRUNCATION_MARKER, estimate_tokens
 
     facts_file = tmp_path / "facts.json"
     monkeypatch.setattr(config, "FACTS_PATH", facts_file)

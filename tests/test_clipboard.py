@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from w1x import clipboard
+from w1x.ui import clipboard
 
 
 def test_macos_read_clipboard_uses_pbpaste(monkeypatch):

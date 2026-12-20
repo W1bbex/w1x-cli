@@ -8,9 +8,10 @@ from unittest.mock import MagicMock
 import pytest
 from rich.console import Console
 
-from w1x import app as w1x_app
-from w1x import catalog_ui, cli, commands, config, models_ui
+from w1x import config
 from w1x.tools import search
+from w1x.ui import app as w1x_app
+from w1x.ui import catalog_ui, cli, commands, models_ui, presenter
 
 
 def test_render_models_panel_pagination_threshold():
@@ -205,8 +206,8 @@ def test_search_web_escapes_markup_when_rendering_tree(monkeypatch):
 
     buf = io.StringIO()
     monkeypatch.setattr(search, "DDGS", FakeDDGS)
-    monkeypatch.setattr(search, "console", Console(file=buf, force_terminal=False, color_system=None, width=120))
-    result = search.search_web("query [with] brackets")
+    monkeypatch.setattr(presenter, "console", Console(file=buf, force_terminal=False, color_system=None, width=120))
+    result = search.perform_web_search("query [with] brackets", on_results=presenter.render_search_tree)
     assert "Title with [bold] unclosed [tag]" in result
     assert "Title with [bold] unclosed [tag]" in buf.getvalue()
 
@@ -341,7 +342,7 @@ def test_interactive_config_menu_reports_model_changed_on_transient_list_error(m
     monkeypatch.setattr(models_ui, "save_user_config", lambda _cfg: True)
     monkeypatch.setattr(models_ui, "choose_model", lambda current=None: "new:7b")
     monkeypatch.setattr(models_ui.models_mod, "installed_models", lambda: [])
-    monkeypatch.setattr(models_ui.models_mod, "LAST_LIST_ERROR", ConnectionRefusedError("offline"))
+    models_ui.models_mod.set_last_list_error(ConnectionRefusedError("offline"))
 
     assert models_ui.interactive_config_menu() is True
 
@@ -461,7 +462,7 @@ def test_interactive_config_menu_option_6_calls_reset_all_models(monkeypatch):
     monkeypatch.setattr(
         models_ui,
         "reset_all_models",
-        lambda show_message=False, wait_timeout=0.0: calls.append(
+        lambda show_message=False, wait_timeout=0.0, on_report=None: calls.append(
             {"show_message": show_message, "wait_timeout": wait_timeout}
         )
         or ["qwen3.5:4b"],
@@ -492,9 +493,9 @@ def test_choose_model_prefers_catalog_selection_over_unrelated_diff(monkeypatch)
 def test_wait_for_download_queue_reports_early_session_failure_and_app_exits_1(monkeypatch):
     import sys
 
-    from w1x import app as w1x_app
-    from w1x import models as w1x_models
-    from w1x.pull_manager import AsyncPullManager, DownloadTask
+    from w1x.core import models as w1x_models
+    from w1x.core.pull_manager import AsyncPullManager, DownloadTask
+    from w1x.ui import app as w1x_app
 
     mgr = AsyncPullManager()
     mgr.begin_tracking_session()
@@ -516,7 +517,7 @@ def test_wait_for_download_queue_reports_early_session_failure_and_app_exits_1(m
     monkeypatch.setattr(w1x_app, "GLOBAL_PULL_MANAGER", mgr)
     monkeypatch.setattr(w1x_app, "choose_model", lambda: None)
     monkeypatch.setattr(w1x_app, "cancel_own_preload", lambda wait_timeout=0.0: None)
-    monkeypatch.setattr(w1x_models, "LAST_LIST_ERROR", None)
+    w1x_models.set_last_list_error(None)
     monkeypatch.setattr(sys, "argv", ["w1x"])
 
     with pytest.raises(SystemExit) as exc:

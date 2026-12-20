@@ -1,5 +1,5 @@
 """Изолированные тесты shortcut-стратегий и укладки контекста под бюджет."""
-from w1x import context_budget, shortcuts
+from w1x.core import context_budget, shortcuts
 
 
 def test_resolve_turn_shortcut_covers_clarification_math_and_datetime():

@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from w1x import config, engine
+from w1x import config
+from w1x.core import engine, engine_rounds, turn_stream
 
 
 class RecordingPresenter:
@@ -48,8 +49,17 @@ class RecordingPresenter:
         self.events.append(("spinner", label))
         return action()
 
+    def confirm_python(self, code: str, purpose: str, inputs: str) -> bool:
+        self.events.append(("confirm_python", purpose))
+        return False
+
+    def show_search_results(self, query: str, results) -> None:
+        self.events.append(("search_results", query, len(results)))
+
 
 def _disable_terminal_ui(monkeypatch) -> None:
+    from w1x.ui import terminal as terminal_mod
+
     def _forbidden(*_a, **_kw):
         raise AssertionError("Terminal UI helper must not be called when custom presenter is injected")
 
@@ -61,7 +71,7 @@ def _disable_terminal_ui(monkeypatch) -> None:
         "live_response_stream",
         "run_with_spinner",
     ):
-        monkeypatch.setattr(engine, attr, _forbidden)
+        monkeypatch.setattr(terminal_mod, attr, _forbidden)
 
 
 def test_internal_type_error_propagates_without_retry(monkeypatch):
@@ -120,7 +130,7 @@ def test_retry_without_tools_propagates_internal_type_error_during_rebuild(monke
     monkeypatch.setattr(
         engine,
         "_stream_model_turn",
-        lambda *_a, **_kw: engine._StreamResult(
+        lambda *_a, **_kw: turn_stream.StreamResult(
             answer="",
             thinking="",
             tool_calls=[],
@@ -138,7 +148,7 @@ def test_retry_without_tools_propagates_internal_type_error_during_rebuild(monke
 def test_engine_presenter_fully_isolates_terminal_ui(monkeypatch):
     _disable_terminal_ui(monkeypatch)
     monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
-    monkeypatch.setattr(engine, "get_keep_alive", lambda: "0")
+    monkeypatch.setattr(config, "get_keep_alive", lambda: "0")
 
     # 1. Shortcut
     p_shortcut = RecordingPresenter()
@@ -183,7 +193,7 @@ def test_engine_presenter_fully_isolates_terminal_ui(monkeypatch):
         done_reason="stop",
     )
     monkeypatch.setattr(engine, "chat", lambda **_kw: iter([tool_chunk]))
-    monkeypatch.setattr(engine, "execute_tool_call", lambda *_a, **_kw: "42")
+    monkeypatch.setattr(engine_rounds, "execute_tool_call", lambda *_a, **_kw: "42")
     ans3, _, intr3 = engine.generate_answer(
         "demo", [{"role": "user", "content": "hi"}], False, presenter=p_pass
     )
@@ -194,7 +204,7 @@ def test_engine_presenter_fully_isolates_terminal_ui(monkeypatch):
 
 def test_decomposed_step_handlers_cover_length_and_recovery():
     presenter = RecordingPresenter()
-    state = engine._TurnState(
+    state = engine_rounds.TurnState(
         model="demo",
         messages=[{"role": "user", "content": "вопрос"}],
         think_mode=False,
@@ -208,7 +218,7 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
     )
 
     # _handle_stream_completion on done_reason=length
-    trunc_step = engine._StreamResult(
+    trunc_step = turn_stream.StreamResult(
         answer="Часть текста",
         thinking="",
         tool_calls=[],
@@ -216,7 +226,7 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
         interrupted=False,
         retry_no_tools=False,
     )
-    comp = engine._handle_stream_completion(state, trunc_step)
+    comp = engine_rounds.handle_stream_completion(state, trunc_step)
     assert comp is not None
     comp_answer, comp_stats, comp_intr = comp
     assert "обрезан по лимиту длины" in comp_answer
@@ -225,7 +235,7 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
     assert any(ev[0] == "notice" and "MAX_RESPONSE_TOKENS" in ev[1] for ev in presenter.events)
 
     # _handle_text_outcome: first weak answer triggers recovery, second ESCALATE ends with notice
-    weak_step = engine._StreamResult(
+    weak_step = turn_stream.StreamResult(
         answer="",
         thinking="",
         tool_calls=[],
@@ -233,12 +243,12 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
         interrupted=False,
         retry_no_tools=False,
     )
-    assert engine._handle_text_outcome(state, weak_step) is None
+    assert engine_rounds.handle_text_outcome(state, weak_step) is None
     assert state.recovery_attempted is True
     assert state.force_final_answer is True
     assert state.working_messages[-1]["role"] == "user"
 
-    esc_step = engine._StreamResult(
+    esc_step = turn_stream.StreamResult(
         answer="ESCALATE",
         thinking="",
         tool_calls=[],
@@ -246,7 +256,7 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
         interrupted=False,
         retry_no_tools=False,
     )
-    final_res = engine._handle_text_outcome(state, esc_step)
+    final_res = engine_rounds.handle_text_outcome(state, esc_step)
     assert final_res is not None
     assert final_res[0] == "Не удалось получить достаточный ответ локально."
     assert ("notice", "Не удалось получить достаточный ответ локально.") in presenter.events
