@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import sys
 from collections.abc import Callable, Iterable
@@ -22,6 +23,8 @@ from ..config import COMMAND_HINTS
 from ..types import ChatMessage
 from .clipboard import copy_to_clipboard, read_clipboard_text
 from .paste_detector import PasteBurstDetector
+
+_logger = logging.getLogger("w1x")
 
 
 class _PromptRuntimeState:
@@ -111,12 +114,10 @@ def install_win32_key_bindings() -> None:
                 return [KeyPress(Keys.ControlJ, "\n")]
             return cast(list[KeyPress], original_event_to_key_presses(self, event))
 
-        cast(Any, console_input_reader)._event_to_key_presses = (
-            _event_to_key_presses_with_ctrl_backspace
-        )
+        cast(Any, console_input_reader)._event_to_key_presses = _event_to_key_presses_with_ctrl_backspace
         _PROMPT_STATE.win32_patch_installed = True
-    except Exception:
-        pass
+    except Exception as err:
+        _logger.debug("Failed to install Win32 key bindings: %s", err)
 
 
 def _windows_shift_is_pressed() -> bool:
@@ -494,7 +495,5 @@ def read_input() -> str:
     return session.prompt(
         HTML("<b><ansigreen>Ты › </ansigreen></b>"),
         multiline=True,
-        prompt_continuation=lambda width, line_number, wrap_count: HTML(
-            "<ansibrightblack>... │ </ansibrightblack>"
-        ),
+        prompt_continuation=lambda width, line_number, wrap_count: HTML("<ansibrightblack>... │ </ansibrightblack>"),
     )

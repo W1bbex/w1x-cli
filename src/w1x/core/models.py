@@ -228,8 +228,8 @@ def register_console_ctrl_handler() -> None:
         handler = _PHANDLER_ROUTINE(_console_ctrl_handler)
         if kernel32.SetConsoleCtrlHandler(handler, True):
             _RUNTIME.console_ctrl_handler_ref = handler
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("w1x").debug("Failed to register console ctrl handler: %s", exc)
 
 
 def cancel_own_preload(*, wait_timeout: float = 0.0) -> None:

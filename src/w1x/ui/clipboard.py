@@ -173,7 +173,8 @@ def _win32_copy_to_clipboard(text: str) -> bool:
             return True
         finally:
             user32.CloseClipboard()
-    except Exception:
+    except Exception as err:
+        _logger.debug("Win32 clipboard write failed: %s", err)
         return False
 
 
@@ -198,8 +199,8 @@ def copy_to_clipboard(text: str) -> None:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return
-        except Exception:
-            pass
+        except Exception as err:
+            _logger.debug("PowerShell clipboard write fallback failed: %s", err)
     elif sys.platform == "darwin":
         try:
             subprocess.run(
@@ -214,8 +215,8 @@ def copy_to_clipboard(text: str) -> None:
                 timeout=2.0,
             )
             return
-        except Exception:
-            pass
+        except Exception as err:
+            _logger.debug("pbcopy clipboard write failed: %s", err)
     else:
         for cmd in (
             ["wl-copy"],
@@ -235,7 +236,8 @@ def copy_to_clipboard(text: str) -> None:
                     timeout=2.0,
                 )
                 return
-            except Exception:
+            except Exception as err:
+                _logger.debug("Clipboard write command %s failed: %s", cmd[0], err)
                 continue
 
     try:
