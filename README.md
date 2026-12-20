@@ -26,10 +26,12 @@ W1x подключается к локальному Ollama и предоста�
 
 | Слой | Назначение |
 | :--- | :--- |
-| `w1x/tools/` | Инструменты: реестр, DuckDuckGo-поиск, дата/время, AST-калькулятор, чтение `/workspace`, локальный запуск Python и эскалация в Antigravity CLI |
-| `w1x/` (ядро и сессии) | `engine.py`, `prompt_prep.py`, `context_budget.py`, `memory.py`, `chat_store.py`, `config.py`, `models.py`, `pull_manager.py`, `hardware.py`, `stats.py`, `types.py` |
-| `w1x/` (интерфейс и ввод) | `app.py`, `cli.py`, `commands.py`, `catalog_ui.py`, `models_ui.py`, `prompts.py`, `prompts_text.py`, `terminal.py`, `clipboard.py`, `key_input.py`, `testpy.py` |
-| `tests/`, `scripts/` | Набор тестов `pytest` (включая архитектурные границы) и утилиты обслуживания |
+| `src/w1x/` | Корень пакета: `config.py`, `logging_setup.py`, `types.py`, `__init__.py`, `__main__.py`, `py.typed` |
+| `src/w1x/core/` | Ядро без UI-зависимостей: `engine.py`, `engine_rounds.py`, `turn_stream.py`, `turn_planner.py`, `prompt_prep.py`, `prompts_text.py`, `context_budget.py`, `token_estimator.py`, `shortcuts.py`, `session.py`, `models.py`, `pull_manager.py`, `catalog.py`, `hardware.py`, `memory_matcher.py`, `stats.py` |
+| `src/w1x/storage/` | Хранение без UI-зависимостей: `chat_store.py`, `memory.py` |
+| `src/w1x/tools/` | Инструменты без UI-зависимостей: `registry.py`, `search.py`, `datetime_tool.py`, `datetime_parser.py`, `math_tool.py`, `workspace.py`, `python_runner.py`, `antigravity.py` |
+| `src/w1x/ui/` | Терминальный интерфейс и ввод: `app.py`, `cli.py`, `commands.py`, `commands_handlers.py`, `presenter.py`, `session_views.py`, `catalog_ui.py`, `catalog_render.py`, `models_ui.py`, `pull_ui.py`, `prompts.py`, `paste_detector.py`, `key_input.py`, `clipboard.py`, `terminal.py`, `testpy.py`, `_testpy_runner.py` |
+| `tests/`, `scripts/` | Набор тестов `pytest` (включая механические AST-проверки границ слоёв) и утилиты обслуживания |
 
 ## Быстрый старт
 
@@ -91,9 +93,9 @@ w1x --debug                             # запуск с отладочным �
 ## Разработка и проверка
 
 ```bash
-ruff check w1x tests scripts main.py
-mypy w1x
-pytest --cov=w1x --cov-fail-under=79
+ruff check .
+mypy src/w1x main.py
+pytest --cov=w1x --cov-fail-under=85
 ```
 
 Тесты проверяют AST-калькулятор, изоляцию фоновых воркеров загрузки, атомарное сохранение конфигов и сессий, обработку повреждённых файлов и архитектурные границы.

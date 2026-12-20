@@ -37,9 +37,9 @@
    ```
 3. Перед отправкой PR проверьте код:
    ```bash
-   ruff check w1x tests scripts main.py
-   mypy w1x
-   pytest -q
+   ruff check .
+   mypy src/w1x main.py
+   pytest --cov=w1x --cov-fail-under=85
    ```
 4. Запустите CLI:
    ```bash
