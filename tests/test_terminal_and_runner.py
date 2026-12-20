@@ -493,3 +493,120 @@ def test_poll_key_unix_handles_slow_arrow_escape_sequence(monkeypatch):
     assert len(seen_timeouts) >= 2
     assert all(t >= 0.09 for t in seen_timeouts[1:])
 
+
+def test_render_message_all_roles_and_streaming(monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    monkeypatch.setattr(terminal, "console", Console(file=buf, force_terminal=False, color_system=None, width=100))
+
+    terminal.render_message("ответ", role="assistant")
+    terminal.render_message("мысль", role="thinking")
+    terminal.render_message("поиск", role="tool")
+    terminal.render_message("ИИ ›", role="assistant_label")
+    terminal.render_message("внимание", role="notice")
+    terminal.render_message("обычный", role="unknown")
+    terminal.render_message(None, role="unknown")
+    terminal.render_message("превью", role="thinking", streaming=True, live=None)
+
+    live_updates: list[tuple[object, bool]] = []
+    fake_live = SimpleNamespace(update=lambda r, refresh=False: live_updates.append((r, refresh)))
+    terminal.render_message("поток", role="assistant", streaming=True, live=fake_live)
+
+    out = buf.getvalue()
+    assert "ответ" in out
+    assert "мысль" in out
+    assert "Инструмент › поиск" in out
+    assert "ИИ ›" in out
+    assert "внимание" in out
+    assert "обычный" in out
+    assert "Размышляет › превью" in out
+    assert len(live_updates) == 1
+    assert live_updates[0][1] is True
+
+
+def test_build_live_renderable_and_stream_rollback(monkeypatch):
+    import io
+
+    from rich.console import Console, Group
+    from rich.panel import Panel
+
+    assert terminal.build_live_renderable("", "") is None
+    assert isinstance(terminal.build_live_renderable("думаю", ""), Panel)
+    assert terminal.build_live_renderable("", "текст") is not None
+    assert isinstance(terminal.build_live_renderable("думаю", "текст"), Group)
+
+    buf = io.StringIO()
+    fake_console = Console(file=buf, force_terminal=True, color_system=None, width=100)
+    monkeypatch.setattr(terminal, "console", fake_console)
+
+    live_updates: list[tuple[object, bool]] = []
+
+    class FakeLive:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def update(self, renderable, refresh=False):
+            live_updates.append((renderable, refresh))
+
+    monkeypatch.setattr(terminal, "Live", FakeLive)
+    clock = iter([100.0, 100.02, 100.20, 100.30])
+    monkeypatch.setattr(terminal.time, "monotonic", lambda: next(clock))
+
+    with terminal.live_response_stream() as update:
+        update("", "")
+        update("шаг", "")
+        update("шаг", "мало")
+        update("шаг", "готово")
+    assert len(live_updates) == 2
+    assert "готово" in buf.getvalue()
+
+    live_updates.clear()
+    with pytest.raises(RuntimeError, match="stream crash"):
+        with terminal.live_response_stream() as update:
+            update("", "частичный")
+            raise RuntimeError("stream crash")
+    assert live_updates[-1][1] is True
+    assert str(live_updates[-1][0]) == ""
+
+
+def test_render_shortcut_passthrough_and_print_stats(monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    monkeypatch.setattr(terminal, "console", Console(file=buf, force_terminal=False, color_system=None, width=100))
+
+    terminal.render_shortcut_reply("42")
+    terminal.render_shortcut_reply("12:00", tool_label="Вычисляю время")
+    terminal.render_passthrough_reply("прямой ответ", label="Калькулятор ›")
+    terminal.print_stats(None)
+    terminal.print_stats({"source": "direct_tool", "tool_name": "calc [ok]", "total_duration": 250_000_000})
+    terminal.print_stats(
+        {
+            "prompt_tokens": 100,
+            "output_tokens": 25,
+            "speed": 50.5,
+            "total_duration": 2_000_000_000,
+            "eval_duration": 500_000_000,
+        }
+    )
+
+    out = buf.getvalue()
+    assert "42" in out
+    assert "Вычисляю время" in out
+    assert "Калькулятор ›" in out
+    assert "прямой ответ" in out
+    assert "calc [ok]" in out
+    assert "100 ввод + 25 ответ" in out
+    assert "50.5 т/с" in out
+

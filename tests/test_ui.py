@@ -523,3 +523,41 @@ def test_wait_for_download_queue_reports_early_session_failure_and_app_exits_1(m
     with pytest.raises(SystemExit) as exc:
         w1x_app.main()
     assert exc.value.code == 1
+
+
+def test_catalog_enqueue_status_and_red_fit_and_custom_enter(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    assert "уже установлена" in catalog_ui._enqueue_status_message("already_installed", "m")
+    assert "уже качается" in catalog_ui._enqueue_status_message("already_in_progress", "m")
+    assert "уже скачана" in catalog_ui._enqueue_status_message("already_completed", "m")
+    assert "добавлена в очередь" in catalog_ui._enqueue_status_message("enqueued", "m")
+    assert catalog_ui._enqueue_status_message("other", "m") == ""
+
+    fake_live = MagicMock()
+    monkeypatch.setattr(catalog_ui, "cooked_terminal_mode", nullcontext)
+    monkeypatch.setattr(catalog_ui, "console", Console(file=io.StringIO(), force_terminal=False, color_system=None))
+    chosen = {"name": "big:70b", "size": "40 GB", "vram_min": 48.0, "ram_min": 64.0, "note": "huge"}
+
+    monkeypatch.setattr(catalog_ui.secondary_session, "prompt", lambda *_a, **_kw: "y")
+    assert catalog_ui._confirm_red_fit_download(fake_live, chosen, {"gpu_name": "Apple M3", "vram_gb": 0.0, "ram_gb": 16.0}) is True
+    assert fake_live.stop.called and fake_live.start.called
+
+    def raise_eof(*_a, **_kw):
+        raise EOFError
+
+    monkeypatch.setattr(catalog_ui.secondary_session, "prompt", raise_eof)
+    assert catalog_ui._confirm_red_fit_download(fake_live, chosen, {"gpu_name": "RTX 3060", "vram_gb": 12.0, "ram_gb": 16.0}) is False
+
+    custom_item = {"name": "custom", "category": "custom", "size": "", "vram_min": 0.0, "ram_min": 0.0, "note": ""}
+    monkeypatch.setattr(catalog_ui.secondary_session, "prompt", lambda *_a, **_kw: "   ")
+    assert catalog_ui._handle_catalog_enter(fake_live, custom_item, {"gpu_name": "RTX", "vram_gb": 8.0, "ram_gb": 16.0}) == (None, "")
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(catalog_ui.secondary_session, "prompt", lambda *_a, **_kw: "llama3.2:3b")
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "enqueue", lambda tag: enqueued.append(tag) or "enqueued")
+    res_tag, res_msg = catalog_ui._handle_catalog_enter(fake_live, custom_item, {"gpu_name": "RTX", "vram_gb": 8.0, "ram_gb": 16.0})
+    assert enqueued == ["llama3.2:3b"]
+    assert res_tag == "llama3.2:3b"
+    assert "добавлена в очередь" in res_msg
