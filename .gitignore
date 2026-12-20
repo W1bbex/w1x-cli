@@ -23,7 +23,9 @@ share/python-wheels/
 MANIFEST
 
 # Environments
-.env
+.env*
+!.env.example
+config.json
 .venv
 env/
 venv/
@@ -34,8 +36,12 @@ venv.bak/
 # User Data & Chats
 .w1x/
 Ollama Chats/
+*.db*
+logs/
 *.tmp
 *.log
+.coverage
+.coverage.*
 
 # IDEs
 .vscode/
