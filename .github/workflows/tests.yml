@@ -1,10 +1,10 @@
-name: CI Quality & Tests
+name: CI Test Suite
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   pull_request:
-    branches: [ main, master ]
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
-        python-version: [ "3.10", "3.11", "3.12", "3.13" ]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
         exclude:
           - os: macos-latest
             python-version: "3.11"
@@ -29,78 +29,114 @@ jobs:
             python-version: "3.12"
 
     steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-        cache: 'pip'
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -e ".[dev]"
-        python -m pip check
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          python -m pip check
 
-    - name: Run linter (ruff)
-      run: |
-        ruff check w1x tests scripts main.py
+      - name: Lint with ruff
+        run: ruff check .
 
-    - name: Run type checker (mypy)
-      run: |
-        mypy w1x
+      - name: Type-check with mypy
+        run: mypy src/w1x main.py
 
-    - name: Run test suite
-      run: |
-        pytest -q --cov=w1x --cov-report=term-missing:skip-covered --cov-fail-under=79 --junitxml=junit.xml
+      - name: Run test suite
+        run: pytest --cov=w1x --cov-report=term-missing:skip-covered --cov-fail-under=85 --junitxml=junit.xml
 
-    - name: Update test badge in Gist
-      if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-      env:
-        GIST_SECRET: ${{ secrets.GIST_SECRET }}
-      shell: python
-      run: |
-        import json
-        import os
-        import sys
-        import urllib.request
-        import xml.etree.ElementTree as ET
+      - name: Wheel smoke test in isolated venv
+        shell: python
+        run: |
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import venv
 
-        token = os.environ.get("GIST_SECRET", "").strip()
-        if not token:
-            print("GIST_SECRET is not set; skipping badge update")
-            sys.exit(0)
-        if not os.path.exists("junit.xml"):
-            print("junit.xml not found; skipping badge update")
-            sys.exit(0)
+          with tempfile.TemporaryDirectory(prefix="w1x-wheel-smoke-") as tmp:
+              tmp_path = pathlib.Path(tmp)
+              wheel_dir = tmp_path / "wheelhouse"
+              wheel_dir.mkdir()
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), "."],
+                  check=True,
+              )
+              wheels = list(wheel_dir.glob("w1x_cli-*.whl"))
+              assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
 
-        root = ET.parse("junit.xml").getroot()
-        suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
-        total = sum(int(s.attrib.get("tests", 0)) for s in suites)
-        failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
-        errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-        skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
-        failed = failures + errors
-        passed = max(0, total - failed - skipped)
-        payload = {
-            "schemaVersion": 1,
-            "label": "tests",
-            "message": f"{passed} passed" if failed == 0 else f"{passed} passed, {failed} failed",
-            "color": "22C55E" if failed == 0 else "EF4444",
-        }
-        req = urllib.request.Request(
-            "https://api.github.com/gists/459f378489d53b17ac5961f94e7a5184",
-            data=json.dumps({"files": {"w1x-cli.json": {"content": json.dumps(payload)}}}).encode("utf-8"),
-            method="PATCH",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "User-Agent": "ci-badge-updater",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print(f"Updated w1x-cli.json (HTTP {resp.status})")
+              venv_dir = tmp_path / "venv"
+              venv.EnvBuilder(with_pip=True).create(str(venv_dir))
+              scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              vpy = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+              w1x_bin = scripts_dir / ("w1x.exe" if os.name == "nt" else "w1x")
+
+              subprocess.run([str(vpy), "-m", "pip", "install", str(wheels[0])], check=True)
+              subprocess.run([str(w1x_bin), "--version"], check=True, cwd=str(tmp_path))
+              subprocess.run([str(w1x_bin), "--help"], check=True, cwd=str(tmp_path))
+              subprocess.run([str(vpy), "-m", "w1x", "--version"], check=True, cwd=str(tmp_path))
+              check_code = (
+                  "import pathlib, w1x, w1x.core.engine, w1x.storage.chat_store, "
+                  "w1x.tools.workspace, w1x.ui.app; "
+                  "marker = pathlib.Path(w1x.__file__).resolve().parent / 'py.typed'; "
+                  "assert marker.is_file(), f'Missing py.typed at {marker}'"
+              )
+              subprocess.run([str(vpy), "-c", check_code], check=True, cwd=str(tmp_path))
+
+      - name: Update test badge in Gist
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          GIST_SECRET: ${{ secrets.GIST_SECRET }}
+        shell: python
+        run: |
+          import json
+          import os
+          import sys
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          token = os.environ.get("GIST_SECRET", "").strip()
+          if not token:
+              print("GIST_SECRET is not set; skipping badge update")
+              sys.exit(0)
+          if not os.path.exists("junit.xml"):
+              print("junit.xml not found; skipping badge update")
+              sys.exit(0)
+
+          root = ET.parse("junit.xml").getroot()
+          suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failed = failures + errors
+          passed = max(0, total - failed - skipped)
+          payload = {
+              "schemaVersion": 1,
+              "label": "tests",
+              "message": f"{passed} passed" if failed == 0 else f"{passed} passed, {failed} failed",
+              "color": "22C55E" if failed == 0 else "EF4444",
+          }
+          req = urllib.request.Request(
+              "https://api.github.com/gists/459f378489d53b17ac5961f94e7a5184",
+              data=json.dumps({"files": {"w1x-cli.json": {"content": json.dumps(payload)}}}).encode("utf-8"),
+              method="PATCH",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "ci-badge-updater",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Updated w1x-cli.json (HTTP {resp.status})")
