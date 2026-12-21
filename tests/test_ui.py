@@ -561,3 +561,54 @@ def test_catalog_enqueue_status_and_red_fit_and_custom_enter(monkeypatch):
     assert enqueued == ["llama3.2:3b"]
     assert res_tag == "llama3.2:3b"
     assert "добавлена в очередь" in res_msg
+
+
+def test_first_time_setup_wizard_error_without_fallback_and_cancel(monkeypatch):
+    saved: list[dict] = []
+    monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda: "demo:4b")
+    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: True)
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_installed", list)
+    monkeypatch.setattr(catalog_ui, "save_user_config", lambda cfg: saved.append(dict(cfg)) or True)
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda _name: {"status": "error", "percentage": 0.0, "speed": "", "status_msg": "", "error_msg": "timeout"},
+    )
+    assert catalog_ui.first_time_setup_wizard() is None
+    assert saved == []
+
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda _name: {"status": "downloading", "percentage": 12.0, "speed": "1 MB/s", "status_msg": "pull", "error_msg": ""},
+    )
+
+    def raise_interrupt(_sec: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(catalog_ui.time, "sleep", raise_interrupt)
+    assert catalog_ui.first_time_setup_wizard() is None
+    assert saved == []
+
+
+def test_interactive_config_menu_saves_valid_int_and_skips_catalog_offline(monkeypatch):
+    saved: list[dict] = []
+    wizard_called: list[bool] = []
+    prompts = iter(["2", "15", "5", "0"])
+    monkeypatch.setattr(models_ui.secondary_session, "prompt", lambda *_a, **_kw: next(prompts))
+    monkeypatch.setattr(
+        models_ui,
+        "load_user_config_with_status",
+        lambda: ({"default_model": "demo:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False}, True),
+    )
+    monkeypatch.setattr(models_ui, "save_user_config", lambda cfg: saved.append(dict(cfg)) or True)
+    monkeypatch.setattr(
+        models_ui.models_mod,
+        "get_installed_models_with_status",
+        lambda **_kw: ([], ConnectionRefusedError("offline")),
+    )
+    monkeypatch.setattr(models_ui, "first_time_setup_wizard", lambda: wizard_called.append(True))
+
+    assert models_ui.interactive_config_menu() is False
+    assert any(cfg.get("keep_alive_minutes") == 15 for cfg in saved)
+    assert wizard_called == []

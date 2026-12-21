@@ -82,6 +82,7 @@ def test_copy_to_clipboard_raises_when_all_backends_fail(monkeypatch):
         clipboard.copy_to_clipboard("hello")
 
 
+@pytest.mark.windows
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 UTF-16LE wchar_t roundtrip requires Windows")
 def test_win32_copy_to_clipboard_unicode_and_emojis(monkeypatch):
     import ctypes
