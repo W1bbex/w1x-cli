@@ -109,7 +109,7 @@ def _kill_process_tree(process: Any) -> None:
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
     elif os.name != "nt" and isinstance(pid, int) and pid > 0:
         try:
@@ -118,7 +118,7 @@ def _kill_process_tree(process: Any) -> None:
             if callable(getpgid_fn) and callable(killpg_fn):
                 pgid = getpgid_fn(pid)
                 killpg_fn(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except Exception:
+        except OSError:
             pass
     try:
         process.kill()
@@ -262,7 +262,7 @@ def _cleanup_agy_process(process: subprocess.Popen[str] | None) -> None:
         try:
             _kill_process_tree(process)
             process.communicate(timeout=2)
-        except Exception:
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
     with _AGY_STATE.lock:
         if process is not None and _AGY_STATE.active_process is process:
@@ -300,7 +300,7 @@ def _run_agy_subprocess(
                 _kill_process_tree(process)
                 try:
                     process.communicate(timeout=2)
-                except Exception:
+                except (OSError, ValueError, subprocess.SubprocessError):
                     pass
             return AgyResult(ok=False, error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.")
         except (OSError, PermissionError) as error:

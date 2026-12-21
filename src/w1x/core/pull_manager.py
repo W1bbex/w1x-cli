@@ -26,7 +26,7 @@ def _close_stream_quietly(stream: Any) -> None:
     if callable(close):
         try:
             close()
-        except Exception:
+        except (OSError, RuntimeError, ValueError, AttributeError):
             pass
 
 

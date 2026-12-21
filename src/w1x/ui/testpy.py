@@ -136,16 +136,16 @@ def _stop_child_process(child_proc: subprocess.Popen[bytes] | None) -> None:
     try:
         child_proc.wait(timeout=0.5)
         return
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     try:
         child_proc.terminate()
         child_proc.wait(timeout=2)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         try:
             child_proc.kill()
             child_proc.wait(timeout=2)
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
 
 

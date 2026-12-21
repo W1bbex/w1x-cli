@@ -399,7 +399,7 @@ def parse_math_request(text: str) -> str | None:
         with decimal.localcontext() as ctx:
             ctx.prec = max(ctx.prec, 100)
             _evaluate_math_node(tree, expression)
-    except Exception:
+    except (SyntaxError, ValueError, TypeError, ArithmeticError, RecursionError):
         return None
     return expression
 

@@ -74,7 +74,7 @@ class TeeStream:
         try:
             self.original.write(data)
             self.original.flush()
-        except Exception:
+        except (OSError, ValueError, AttributeError):
             pass
         self.collector.append(data)
         return len(data)
@@ -82,7 +82,7 @@ class TeeStream:
     def flush(self) -> None:
         try:
             self.original.flush()
-        except Exception:
+        except (OSError, ValueError, AttributeError):
             pass
 
     def isatty(self) -> bool:
@@ -103,7 +103,7 @@ def clear_input_buffer() -> None:
             msvcrt_mod: Any = msvcrt
             while msvcrt_mod.kbhit():
                 msvcrt_mod.getch()
-        except Exception:
+        except (ImportError, OSError, AttributeError):
             pass
 
 
@@ -323,5 +323,5 @@ if __name__ == "__main__":
         traceback.print_exc()
         try:
             input("\n[Нажмите Enter для выхода]...")
-        except Exception:
+        except (EOFError, OSError, KeyboardInterrupt):
             pass

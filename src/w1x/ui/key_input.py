@@ -82,6 +82,13 @@ def _read_unix_byte(fd: int, select_mod: Any, timeout: float = 0.02) -> bytes:
     return os.read(fd, 1)
 
 
+def _termios_error_types(termios_mod: Any) -> tuple[type[BaseException], ...]:
+    err = getattr(termios_mod, "error", None)
+    if isinstance(err, type) and issubclass(err, BaseException):
+        return (OSError, ValueError, err)
+    return (OSError, ValueError)
+
+
 def _enter_cbreak_without_flow_control(fd: int, termios_mod: Any, tty_mod: Any) -> None:
     (getattr(tty_mod, "setcbreak", None) or tty_mod.setraw)(fd)
     ixon = getattr(termios_mod, "IXON", 0)
@@ -91,7 +98,7 @@ def _enter_cbreak_without_flow_control(fd: int, termios_mod: Any, tty_mod: Any) 
             if isinstance(attrs, list) and len(attrs) > 0 and isinstance(attrs[0], int):
                 attrs[0] &= ~ixon
                 termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, attrs)
-        except Exception:
+        except _termios_error_types(termios_mod):
             pass
 
 
@@ -109,7 +116,7 @@ def raw_terminal_mode() -> Any:
     tty_mod: Any = tty
     try:
         fd = sys.stdin.fileno()
-    except Exception:
+    except (OSError, ValueError, AttributeError):
         yield
         return
 
@@ -127,7 +134,7 @@ def raw_terminal_mode() -> Any:
         if _UNIX_STATE.raw_depth == 0 and should_restore and _UNIX_STATE.saved_attrs is not None:
             try:
                 termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, _UNIX_STATE.saved_attrs)
-            except Exception:
+            except _termios_error_types(termios_mod):
                 pass
             _UNIX_STATE.saved_attrs = None
 
@@ -149,11 +156,13 @@ def cooked_terminal_mode() -> Any:
 
     termios_mod: Any = termios
     tty_mod: Any = tty
+    termios_errors = _termios_error_types(termios_mod)
+    setup_errors: tuple[type[BaseException], ...] = (*termios_errors, AttributeError)
     try:
         fd = sys.stdin.fileno()
         current_raw_attrs = termios_mod.tcgetattr(fd)
         termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, _UNIX_STATE.saved_attrs)
-    except Exception:
+    except setup_errors:
         yield
         return
 
@@ -162,10 +171,10 @@ def cooked_terminal_mode() -> Any:
     finally:
         try:
             termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, current_raw_attrs)
-        except Exception:
+        except termios_errors:
             try:
                 _enter_cbreak_without_flow_control(fd, termios_mod, tty_mod)
-            except Exception:
+            except termios_errors:
                 pass
 
 
@@ -225,11 +234,12 @@ def _poll_key_unix() -> str | None:
 
     in_managed_raw = _UNIX_STATE.raw_depth > 0
     old_settings = None
+    termios_errors = _termios_error_types(termios_mod)
     if not in_managed_raw:
         try:
             old_settings = termios_mod.tcgetattr(fd)
             _enter_cbreak_without_flow_control(fd, termios_mod, tty_mod)
-        except Exception:
+        except termios_errors:
             return None
 
     try:
@@ -241,7 +251,7 @@ def _poll_key_unix() -> str | None:
         if not in_managed_raw and old_settings is not None:
             try:
                 termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, old_settings)
-            except Exception:
+            except termios_errors:
                 pass
 
 

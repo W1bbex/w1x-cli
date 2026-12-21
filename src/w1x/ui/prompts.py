@@ -421,22 +421,22 @@ def _create_prompt_session(*, with_repl_bindings: bool) -> PromptSession[str] | 
     try:
         if not sys.stdin or not sys.stdin.isatty():
             return None
-    except Exception:
+    except (io.UnsupportedOperation, OSError, ValueError):
         return None
-    kwargs: dict[str, Any] = (
-        {
-            "key_bindings": bindings,
-            "history": InMemoryHistory(),
-            "completer": SlashCommandCompleter(),
-            "complete_while_typing": True,
-            "auto_suggest": SlashCommandAutoSuggest(),
-        }
-        if with_repl_bindings
-        else {"history": None}
-    )
+    kwargs: dict[str, Any] = {
+        "key_bindings": bindings,
+        "history": InMemoryHistory(),
+        "completer": SlashCommandCompleter(),
+        "complete_while_typing": True,
+        "auto_suggest": SlashCommandAutoSuggest(),
+    } if with_repl_bindings else {"history": None}
     try:
         return PromptSession(**kwargs)
-    except Exception:
+    except (io.UnsupportedOperation, OSError, ValueError):
+        return None
+    except Exception as exc:
+        if type(exc).__name__ != "NoConsoleScreenBufferError":
+            raise
         return None
 
 

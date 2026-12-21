@@ -19,7 +19,7 @@ def setup_logging(*, debug: bool = False) -> logging.Logger:
     for existing_handler in list(logger.handlers):
         try:
             existing_handler.close()
-        except Exception:
+        except (OSError, ValueError):
             pass
     logger.handlers.clear()
 

@@ -196,3 +196,36 @@ def test_all_dataclasses_use_slots() -> None:
                 ):
                     violations.append(f"{rel}:{node.lineno} {node.name}")
     assert not violations, f"Dataclasses missing slots=True: {violations}"
+
+def _is_broad_exception_handler(node: ast.ExceptHandler) -> bool:
+    if node.type is None:
+        return True
+    if isinstance(node.type, ast.Name):
+        return node.type.id in {"Exception", "BaseException"}
+    if isinstance(node.type, ast.Tuple):
+        return any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in node.type.elts)
+    return False
+
+
+def _is_silent_except_body(body: list[ast.stmt]) -> bool:
+    if len(body) != 1:
+        return False
+    stmt = body[0]
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Return):
+        return stmt.value is None or (isinstance(stmt.value, ast.Constant) and stmt.value.value is None)
+    return False
+
+
+def test_no_silent_broad_except_handlers() -> None:
+    violations: list[str] = []
+    for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and _is_broad_exception_handler(node):
+                if _is_silent_except_body(node.body):
+                    exc_label = ast.unparse(node.type) if node.type else "bare"
+                    violations.append(f"{rel}:{node.lineno} except {exc_label}")
+    assert not violations, f"Silent broad except handlers found: {violations}"
