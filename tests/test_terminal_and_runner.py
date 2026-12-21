@@ -18,7 +18,7 @@ from w1x import config
 from w1x.core import hardware, session
 from w1x.storage import memory
 from w1x.ui import catalog_ui, key_input, models_ui, prompts, terminal, testpy
-from w1x.ui.prompts import SlashCommandAutoSuggest, _format_prompt_for_input, submit_message
+from w1x.ui.prompts import SlashCommandAutoSuggest, submit_message
 
 
 def _popen_via_run(run_fn):
@@ -381,10 +381,13 @@ def test_run_interactive_python_test_handles_signals_and_errors(monkeypatch):
     assert "Не удалось запустить процесс" in log_err
 
 
-def test_prompts_session_proxy_plain_text_fallback():
-    plain = _format_prompt_for_input(HTML("<b><ansigreen>Ты › </ansigreen></b>"))
-    assert "Ты ›" in plain
-    assert "<b>" not in plain
+def test_prompts_session_proxy_plain_text_fallback(monkeypatch):
+    captured: list[str] = []
+    monkeypatch.setattr(prompts, "get_session", lambda: None)
+    monkeypatch.setattr("builtins.input", lambda text="": captured.append(text) or "ok")
+    assert prompts.session.prompt(HTML("<b><ansigreen>Ты › </ansigreen></b>")) == "ok"
+    assert captured and "Ты ›" in captured[0]
+    assert "<b>" not in captured[0]
 
 
 def test_key_input_handles_none_stdin(monkeypatch):

@@ -11,8 +11,7 @@ import pytest
 from rich.console import Console
 
 from w1x import config, logging_setup
-from w1x.core import engine, engine_rounds, prompt_prep, session, stats, turn_stream
-from w1x.core.prompt_prep import _precompute_math_block
+from w1x.core import engine, engine_rounds, prompt_prep, session, shortcuts, stats, turn_stream
 from w1x.core.stats import add_to_totals, empty_totals
 from w1x.tools.datetime_tool import calculate_datetime
 from w1x.tools.math_tool import calculate_expression
@@ -20,9 +19,9 @@ from w1x.ui import app, cli, commands, presenter
 
 
 def test_precompute_math_block_skips_everyday_ratios():
-    assert prompt_prep._precompute_math_block("какой у вас график 24/7?") == ""
-    assert prompt_prep._precompute_math_block("шансы 50/50 или 1/2") == ""
-    assert "256 / 2 = 128" in prompt_prep._precompute_math_block("посчитай 256 / 2")
+    assert shortcuts.precompute_math_block("какой у вас график 24/7?", calculate_fn=calculate_expression) == ""
+    assert shortcuts.precompute_math_block("шансы 50/50 или 1/2", calculate_fn=calculate_expression) == ""
+    assert "256 / 2 = 128" in shortcuts.precompute_math_block("посчитай 256 / 2", calculate_fn=calculate_expression)
 
 
 def test_trim_messages_for_model_enforces_combined_budget_on_last_pair(monkeypatch):
@@ -324,11 +323,11 @@ def test_trim_messages_strictly_respects_history_budget_with_large_dumps(monkeyp
 
 def test_precompute_math_ignores_identifiers_and_aspect_ratios():
     # Should not evaluate sha256/2 or 16/9
-    res = _precompute_math_block("покажи хэш sha256/2 и соотношение 16/9")
+    res = shortcuts.precompute_math_block("покажи хэш sha256/2 и соотношение 16/9", calculate_fn=calculate_expression)
     assert res == ""
 
     # Explicit computation should be evaluated
-    calc_res = _precompute_math_block("посчитай 256 / 2")
+    calc_res = shortcuts.precompute_math_block("посчитай 256 / 2", calculate_fn=calculate_expression)
     assert "128" in calc_res
 
 

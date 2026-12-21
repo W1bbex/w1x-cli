@@ -15,6 +15,7 @@ _SKIP_PARTS = {".venv", "venv", "__pycache__", ".git", ".cache", "build", "dist"
 CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/ui/testpy_runner.py"})
 ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/config.py"})
 LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset()
+PRIVATE_MODULE_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "core": ("w1x.ui", "rich", "prompt_toolkit"),
@@ -49,9 +50,14 @@ def _resolve_import_target(path: Path, node: ast.ImportFrom) -> str:
     return ".".join(pkg_parts)
 
 
+def _is_private_identifier(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
 def test_no_cross_module_private_imports() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom):
@@ -60,10 +66,13 @@ def test_no_cross_module_private_imports() -> None:
             top = mod.split(".", 1)[0]
             if node.level == 0 and top not in INTERNAL_PACKAGES:
                 continue
+            for seg in mod.split("."):
+                if seg and _is_private_identifier(seg) and (rel, seg) not in PRIVATE_MODULE_IMPORT_ALLOWLIST:
+                    violations.append(f"{rel}:{node.lineno} imports from private module {seg}")
             for alias in node.names:
                 name = alias.name
-                if name.startswith("_") and not (name.startswith("__") and name.endswith("__")):
-                    violations.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno} imports {name}")
+                if _is_private_identifier(name):
+                    violations.append(f"{rel}:{node.lineno} imports {name}")
     assert not violations, f"Cross-module private imports found: {violations}"
 
 
@@ -95,6 +104,10 @@ def test_env_reads_confined_to_config() -> None:
                 and node.attr in {"environ", "getenv"}
             ):
                 violations.append(f"{rel}:{node.lineno} uses os.{node.attr}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+                for alias in node.names:
+                    if alias.name in {"environ", "getenv"}:
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name} from os")
     assert not violations, f"os.environ/getenv outside config: {violations}"
 
 
@@ -174,6 +187,12 @@ def test_all_prod_modules_have_future_annotations() -> None:
     assert not violations, f"Missing 'from __future__ import annotations': {violations}"
 
 
+def _is_dataclass_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Name) and expr.id == "dataclass":
+        return True
+    return isinstance(expr, ast.Attribute) and expr.attr == "dataclass"
+
+
 def test_all_dataclasses_use_slots() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
@@ -183,12 +202,11 @@ def test_all_dataclasses_use_slots() -> None:
             if not isinstance(node, ast.ClassDef):
                 continue
             for dec in node.decorator_list:
-                if isinstance(dec, ast.Name) and dec.id == "dataclass":
+                if _is_dataclass_expr(dec):
                     violations.append(f"{rel}:{node.lineno} {node.name}")
                 elif (
                     isinstance(dec, ast.Call)
-                    and isinstance(dec.func, ast.Name)
-                    and dec.func.id == "dataclass"
+                    and _is_dataclass_expr(dec.func)
                     and not any(
                         kw.arg == "slots" and isinstance(kw.value, ast.Constant) and kw.value.value is True
                         for kw in dec.keywords
@@ -196,6 +214,7 @@ def test_all_dataclasses_use_slots() -> None:
                 ):
                     violations.append(f"{rel}:{node.lineno} {node.name}")
     assert not violations, f"Dataclasses missing slots=True: {violations}"
+
 
 def _is_broad_exception_handler(node: ast.ExceptHandler) -> bool:
     if node.type is None:
