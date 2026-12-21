@@ -1,0 +1,145 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies and build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" build twine
+          python -m pip check
+
+      - name: Verify version consistency
+        shell: python
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          import ast
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def read_assigned_str(path: Path, name: str) -> str:
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in tree.body:
+                  if (
+                      isinstance(node, ast.Assign)
+                      and len(node.targets) == 1
+                      and isinstance(node.targets[0], ast.Name)
+                      and node.targets[0].id == name
+                  ):
+                      value = ast.literal_eval(node.value)
+                      if not isinstance(value, str):
+                          raise SystemExit(f"{path}:{name} must be a string, got {type(value).__name__}")
+                      return value
+              raise SystemExit(f"{path} is missing top-level assignment {name}")
+
+          with open("pyproject.toml", "rb") as f:
+              pyproject_version = tomllib.load(f)["project"]["version"]
+          init_version = read_assigned_str(Path("src/w1x/__init__.py"), "__version__")
+          config_version = read_assigned_str(Path("src/w1x/config.py"), "APP_VERSION")
+
+          versions = {
+              "pyproject.toml": pyproject_version,
+              "src/w1x/__init__.py": init_version,
+              "src/w1x/config.py": config_version,
+          }
+          if len(set(versions.values())) != 1:
+              print(f"Version mismatch: {versions}", file=sys.stderr)
+              raise SystemExit(1)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              tag_version = ref_name.removeprefix("v")
+              if tag_version != pyproject_version:
+                  print(
+                      f"Tag mismatch: tag={tag_version!r} != package={pyproject_version!r}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+
+          print(f"Version verified: {pyproject_version}")
+
+      - name: Lint, type-check, and test
+        run: |
+          ruff check .
+          mypy src/w1x main.py
+          pytest --cov=w1x --cov-report=term-missing:skip-covered --cov-fail-under=85
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Check distribution metadata
+        run: twine check dist/*
+
+      - name: Verify wheel contents
+        shell: python
+        run: |
+          import zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("w1x_cli-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in dist/, found {wheels}")
+
+          required = {"w1x/py.typed", "w1x/ui/app.py"}
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"Wheel {wheels[0].name} is missing required files: {missing}")
+
+          print(f"Wheel contents verified: {wheels[0].name}")
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
