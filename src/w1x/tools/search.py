@@ -4,7 +4,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 
 
 def _collect_search_results(query: str, regions: list[str]) -> tuple[list[Mapping[str, object]], Exception | None]:
