@@ -90,7 +90,7 @@ max-complexity = 10
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["T201", "C901", "PIE807"]
 "scripts/**/*.py" = ["T201", "C901"]
-"src/w1x/ui/_testpy_runner.py" = ["T201"]
+"src/w1x/ui/testpy_runner.py" = ["T201"]
 
 [tool.coverage.run]
 branch = true

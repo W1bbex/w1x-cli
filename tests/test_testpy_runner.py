@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from w1x.ui import _testpy_runner as runner
+from w1x.ui import testpy_runner as runner
 
 
 def test_has_explicit_top_call_direct_indirect_and_none() -> None:
@@ -183,7 +183,7 @@ def test_prompt_next_action_branches(capsys: pytest.CaptureFixture[str], monkeyp
 def test_main_runs_script_and_persists_artifacts(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = tmp_path / "user_script.py"
     script.write_text("print('runner-ok')\n", encoding="utf-8")
-    fake_runner_file = tmp_path / "_testpy_runner.py"
+    fake_runner_file = tmp_path / "testpy_runner.py"
     monkeypatch.setattr(runner, "__file__", str(fake_runner_file))
     monkeypatch.setattr(runner, "configure_windows_console", lambda: None)
     monkeypatch.setattr(runner, "clear_input_buffer", lambda: None)

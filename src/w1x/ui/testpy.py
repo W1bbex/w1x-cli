@@ -11,8 +11,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ..types import ChatMessage
-from ._testpy_runner import has_explicit_top_call as has_explicit_top_call
 from .terminal import console, render_message
+from .testpy_runner import has_explicit_top_call as has_explicit_top_call
 
 
 def is_valid_python(code_str: str) -> bool:
@@ -195,7 +195,7 @@ def run_interactive_python_test(
     log_file = temp_dir / "session_log.txt"
     exit_code_file = temp_dir / "exit_code.txt"
 
-    runner_code = Path(__file__).with_name("_testpy_runner.py").read_text(encoding="utf-8")
+    runner_code = Path(__file__).with_name("testpy_runner.py").read_text(encoding="utf-8")
     use_new_console = (sys.platform == "win32") if spawn_new_console is None else spawn_new_console
     creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if use_new_console else 0
     try:

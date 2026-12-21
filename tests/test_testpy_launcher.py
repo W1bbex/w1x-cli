@@ -339,7 +339,7 @@ def test_testpy_keeps_latest_run_in_snippet_and_updates_log_on_restart(tmp_path,
     session_dir.mkdir()
     runner_file = session_dir / "_runner.py"
     runner_file.write_text(
-        testpy.Path(testpy.__file__).with_name("_testpy_runner.py").read_text(encoding="utf-8"),
+        testpy.Path(testpy.__file__).with_name("testpy_runner.py").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (session_dir / "user_script.py").write_text(

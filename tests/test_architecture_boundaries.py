@@ -12,7 +12,7 @@ TESTS_ROOT = ROOT / "tests"
 MAX_MODULE_LOC = 500
 _SKIP_PARTS = {".venv", "venv", "__pycache__", ".git", ".cache", "build", "dist"}
 
-CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/ui/_testpy_runner.py"})
+CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/ui/testpy_runner.py"})
 ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"src/w1x/config.py"})
 LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset()
 

@@ -30,7 +30,7 @@ W1x подключается к локальному Ollama и предоста�
 | `src/w1x/core/` | Ядро без UI-зависимостей: `engine.py`, `engine_rounds.py`, `turn_stream.py`, `turn_planner.py`, `prompt_prep.py`, `prompts_text.py`, `context_budget.py`, `token_estimator.py`, `shortcuts.py`, `session.py`, `models.py`, `pull_manager.py`, `catalog.py`, `hardware.py`, `memory_matcher.py`, `stats.py` |
 | `src/w1x/storage/` | Хранение без UI-зависимостей: `chat_store.py`, `memory.py` |
 | `src/w1x/tools/` | Инструменты без UI-зависимостей: `registry.py`, `search.py`, `datetime_tool.py`, `datetime_parser.py`, `math_tool.py`, `workspace.py`, `python_runner.py`, `antigravity.py` |
-| `src/w1x/ui/` | Терминальный интерфейс и ввод: `app.py`, `cli.py`, `commands.py`, `commands_handlers.py`, `presenter.py`, `session_views.py`, `catalog_ui.py`, `catalog_render.py`, `models_ui.py`, `pull_ui.py`, `prompts.py`, `paste_detector.py`, `key_input.py`, `clipboard.py`, `terminal.py`, `testpy.py`, `_testpy_runner.py` |
+| `src/w1x/ui/` | Терминальный интерфейс и ввод: `app.py`, `cli.py`, `commands.py`, `commands_handlers.py`, `presenter.py`, `session_views.py`, `catalog_ui.py`, `catalog_render.py`, `models_ui.py`, `pull_ui.py`, `prompts.py`, `paste_detector.py`, `key_input.py`, `clipboard.py`, `terminal.py`, `testpy.py`, `testpy_runner.py` |
 | `tests/`, `scripts/` | Набор тестов `pytest` (включая механические AST-проверки границ слоёв) и утилиты обслуживания |
 
 ## Быстрый старт

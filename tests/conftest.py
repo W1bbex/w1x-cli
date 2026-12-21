@@ -29,7 +29,7 @@ def isolate_w1x_data_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         if create_new_console and (flags & create_new_console):
             raise AssertionError(f"Blocked CREATE_NEW_CONSOLE subprocess in tests: {args}")
         cmd_text = " ".join(str(part) for part in args) if isinstance(args, (list, tuple)) else str(args)
-        if ("runner.py" in cmd_text or "_testpy_runner.py" in cmd_text) and (
+        if ("runner.py" in cmd_text or "testpy_runner.py" in cmd_text) and (
             kwargs.get("stdin") is None or kwargs.get("stdout") is None
         ):
             raise AssertionError(f"Blocked uncaptured interactive testpy runner in tests: {args}")
