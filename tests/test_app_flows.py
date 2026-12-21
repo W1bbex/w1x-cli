@@ -166,7 +166,7 @@ def test_run_interactive_chat_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> N
     )
     monkeypatch.setattr(app, "migrate_explicit_memory", lambda _m: 2)
     monkeypatch.setattr(app, "print_header", lambda _m: None)
-    monkeypatch.setattr(app, "load_user_config", lambda: {})
+    monkeypatch.setattr(app, "load_user_config", dict)
     monkeypatch.setattr(app, "reset_all_models", lambda **_kw: ["demo:4b"])
 
     inputs = iter([KeyboardInterrupt(), "", "boom", EOFError()])

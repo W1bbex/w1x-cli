@@ -348,7 +348,7 @@ def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch)
     )
     counts = iter([(0, 1), (0, 0)])
     monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "active_and_pending_count", lambda: next(counts))
-    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_active_snapshots", lambda: [])
+    monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "get_active_snapshots", list)
     monkeypatch.setattr(catalog_ui.GLOBAL_PULL_MANAGER, "refresh_installed", lambda force=False: set())
 
     buf = io.StringIO()
@@ -359,7 +359,7 @@ def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch)
 
     assert cli.run_cli_oneshot(
         ["pull"],
-        installed_models_fn=lambda: [],
+        installed_models_fn=list,
         first_time_setup_wizard_fn=lambda: None,
     ) == 1
 

@@ -346,7 +346,7 @@ def test_model_tag_resolution_matches_latest_alias_across_cli_and_models(monkeyp
     from w1x.ui import cli
 
     assert models.resolve_installed_model("llama3", ["llama3:latest"]) == "llama3:latest"
-    monkeypatch.setattr(models, "running_models", lambda: [])
+    monkeypatch.setattr(models, "running_models", list)
     monkeypatch.setattr(models, "load_user_config", lambda: {"default_model": "llama3"})
     assert models.get_last_model(["qwen:4b", "llama3:latest"]) == "llama3:latest"
 
@@ -439,7 +439,7 @@ def test_get_last_model_does_not_substitute_other_size_in_same_family(monkeypatc
     from w1x.core import models
 
     monkeypatch.setattr(models, "running_models", lambda: ["toy:1b"])
-    monkeypatch.setattr(models, "load_user_config", lambda: {})
+    monkeypatch.setattr(models, "load_user_config", dict)
     assert models.get_last_model(["other:4b", "toy:70b"]) == "other:4b"
 
 
@@ -554,7 +554,7 @@ def test_wait_and_resolve_model_edge_cases(monkeypatch):
 
     assert models.get_last_model([]) is None
     monkeypatch.setattr(models, "running_models", lambda: (_ for _ in ()).throw(RuntimeError("ps err")))
-    monkeypatch.setattr(models, "load_user_config", lambda: {})
+    monkeypatch.setattr(models, "load_user_config", dict)
     assert models.get_last_model(["custom:1b", "llama3.2:3b"]) == "llama3.2:3b"
     monkeypatch.setattr(models, "running_models", lambda: ["qwen"])
     assert models.get_last_model(["other:1b", "qwen:latest"]) == "qwen:latest"

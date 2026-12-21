@@ -73,7 +73,7 @@ def test_same_model_replacement_is_not_unloaded(monkeypatch):
             assert release.wait(5)
 
     monkeypatch.setattr(models, "generate", generate)
-    monkeypatch.setattr(models, "running_models", lambda: [])
+    monkeypatch.setattr(models, "running_models", list)
     models.start_background_preload("shared:latest")
     old = models._RUNTIME.current_preload
     try:
@@ -103,7 +103,7 @@ def test_same_model_replacement_cancelled_before_start_unloads_inherited(monkeyp
             loaded.add(name)
 
     monkeypatch.setattr(models, "generate", generate)
-    monkeypatch.setattr(models, "running_models", lambda: [])
+    monkeypatch.setattr(models, "running_models", list)
     models.start_background_preload("shared:latest")
     old = models._RUNTIME.current_preload
     try:

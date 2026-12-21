@@ -341,7 +341,7 @@ def test_interactive_config_menu_reports_model_changed_on_transient_list_error(m
     monkeypatch.setattr(models_ui, "load_user_config_with_status", lambda: ({"default_model": "old:4b", "keep_alive_minutes": 30, "context_tokens": 8192, "stats_enabled": False}, True))
     monkeypatch.setattr(models_ui, "save_user_config", lambda _cfg: True)
     monkeypatch.setattr(models_ui, "choose_model", lambda current=None: "new:7b")
-    monkeypatch.setattr(models_ui.models_mod, "installed_models", lambda: [])
+    monkeypatch.setattr(models_ui.models_mod, "installed_models", list)
     models_ui.models_mod.set_last_list_error(ConnectionRefusedError("offline"))
 
     assert models_ui.interactive_config_menu() is True

@@ -112,7 +112,7 @@ def test_cli_pull_and_unload_respect_offline_ollama(monkeypatch):
         return "m"
 
     monkeypatch.setattr(app, "first_time_setup_wizard", fake_wizard)
-    rc = cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: [])
+    rc = cli.run_cli_oneshot(["pull"], installed_models_fn=list)
     assert rc == 1
     assert wizard_called is False
 
