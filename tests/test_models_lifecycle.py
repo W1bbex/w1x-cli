@@ -474,8 +474,9 @@ def test_register_console_ctrl_handler_registers_and_logs_errors(monkeypatch, ca
     import ctypes
     import logging
 
-    monkeypatch.setattr(models.os, "name", "nt")
     monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *_a: (lambda fn: fn), raising=False)
 
     class FakeSetHandler:
         argtypes = None
@@ -491,10 +492,13 @@ def test_register_console_ctrl_handler_registers_and_logs_errors(monkeypatch, ca
         SimpleNamespace(kernel32=SimpleNamespace(SetConsoleCtrlHandler=fake_fn)),
         raising=False,
     )
-    models.register_console_ctrl_handler()
-    assert models._RUNTIME.console_ctrl_handler_ref is not None
-    # Idempotent second call returns early
-    models.register_console_ctrl_handler()
+    with monkeypatch.context() as mp:
+        mp.setattr(models.os, "name", "nt")
+        models.register_console_ctrl_handler()
+        registered_ref = models._RUNTIME.console_ctrl_handler_ref
+        # Idempotent second call returns early
+        models.register_console_ctrl_handler()
+    assert registered_ref is not None
 
     monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
 
@@ -508,7 +512,9 @@ def test_register_console_ctrl_handler_registers_and_logs_errors(monkeypatch, ca
         raising=False,
     )
     with caplog.at_level(logging.DEBUG, logger="w1x"):
-        models.register_console_ctrl_handler()
+        with monkeypatch.context() as mp:
+            mp.setattr(models.os, "name", "nt")
+            models.register_console_ctrl_handler()
     assert any("Failed to register console ctrl handler" in rec.message for rec in caplog.records)
     monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
 
