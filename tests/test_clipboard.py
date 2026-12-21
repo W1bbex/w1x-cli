@@ -194,3 +194,139 @@ def test_posix_clipboard_passes_utf8_encoding(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert clipboard.read_clipboard_text() == "Привет"
     assert seen_kwargs and seen_kwargs[0].get("encoding") == "utf-8"
+
+
+def test_linux_clipboard_read_and_copy_fallback_chains(monkeypatch, caplog):
+    import logging
+
+    read_calls: list[list[str]] = []
+
+    def fake_read(cmd, **_kwargs):
+        read_calls.append(cmd)
+        if cmd[0] == "wl-paste":
+            raise FileNotFoundError("no wl-paste")
+        return SimpleNamespace(stdout="from xclip")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", fake_read)
+    assert clipboard.read_clipboard_text() == "from xclip"
+    assert [c[0] for c in read_calls] == ["wl-paste", "xclip"]
+
+    copy_calls: list[list[str]] = []
+
+    def fake_copy(cmd, **_kwargs):
+        copy_calls.append(cmd)
+        if cmd[0] in {"wl-copy", "xclip"}:
+            raise FileNotFoundError(f"no {cmd[0]}")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_copy)
+    with caplog.at_level(logging.DEBUG, logger="w1x"):
+        clipboard.copy_to_clipboard("hello linux")
+    assert [c[0] for c in copy_calls] == ["wl-copy", "xclip", "xsel"]
+    assert any("wl-copy" in rec.message for rec in caplog.records)
+    assert any("xclip" in rec.message for rec in caplog.records)
+
+
+def test_clipboard_tkinter_read_and_copy_fallback(monkeypatch):
+    events: list[str] = []
+
+    class FakeTk:
+        def withdraw(self):
+            events.append("withdraw")
+
+        def update(self):
+            events.append("update")
+
+        def clipboard_get(self):
+            return "from tkinter"
+
+        def clipboard_clear(self):
+            events.append("clear")
+
+        def clipboard_append(self, text):
+            events.append(f"append:{text}")
+
+        def destroy(self):
+            events.append("destroy")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("missing")),
+    )
+    monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(Tk=FakeTk))
+
+    assert clipboard.read_clipboard_text() == "from tkinter"
+    clipboard.copy_to_clipboard("tk copy")
+    assert "append:tk copy" in events
+    assert events.count("destroy") == 2
+
+
+def test_win32_powershell_fallback_logs_failure_and_open_retries(monkeypatch, caplog):
+    import logging
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(clipboard.time, "sleep", sleeps.append)
+    attempts = {"n": 0}
+
+    def fake_open(_hwnd):
+        attempts["n"] += 1
+        return 0
+
+    assert clipboard._open_clipboard_with_retry(SimpleNamespace(OpenClipboard=fake_open), retries=3) is False
+    assert attempts["n"] == 3
+    assert len(sleeps) == 2
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_win32_copy_to_clipboard", lambda _t: False)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ps missing")),
+    )
+    monkeypatch.setitem(sys.modules, "tkinter", None)
+
+    with caplog.at_level(logging.DEBUG, logger="w1x"):
+        with pytest.raises(RuntimeError):
+            clipboard.copy_to_clipboard("x")
+    assert any("PowerShell clipboard write fallback failed" in rec.message for rec in caplog.records)
+
+
+def test_win32_read_clipboard_edge_guards(monkeypatch):
+    import ctypes
+
+    class FakeFn:
+        argtypes = None
+        restype = None
+
+        def __init__(self, impl):
+            self._impl = impl
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    def make_windll(fmt_ok=1, open_ok=1, handle=1, lock_ptr=0):
+        user32 = SimpleNamespace(
+            IsClipboardFormatAvailable=FakeFn(lambda _f: fmt_ok),
+            OpenClipboard=FakeFn(lambda _h: open_ok),
+            GetClipboardData=FakeFn(lambda _f: handle),
+            CloseClipboard=FakeFn(lambda: 1),
+        )
+        kernel32 = SimpleNamespace(
+            GlobalLock=FakeFn(lambda _h: lock_ptr),
+            GlobalUnlock=FakeFn(lambda _h: 1),
+        )
+        return SimpleNamespace(user32=user32, kernel32=kernel32)
+
+    monkeypatch.setattr(ctypes, "windll", make_windll(fmt_ok=0), raising=False)
+    assert clipboard._read_clipboard_win32() == ""
+    monkeypatch.setattr(ctypes, "windll", make_windll(open_ok=0), raising=False)
+    assert clipboard._read_clipboard_win32() == ""
+    monkeypatch.setattr(ctypes, "windll", make_windll(handle=0), raising=False)
+    assert clipboard._read_clipboard_win32() == ""
+    monkeypatch.setattr(ctypes, "windll", make_windll(lock_ptr=0), raising=False)
+    assert clipboard._read_clipboard_win32() == ""
+    monkeypatch.setattr(ctypes, "windll", object(), raising=False)
+    assert clipboard._read_clipboard_win32() is None
