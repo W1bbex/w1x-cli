@@ -47,3 +47,22 @@ def test_paste_burst_detector_cooldown_and_reset(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(paste_detector, "_win32_console_has_paste_burst", lambda _ev: False)
     detector.reset()
     assert detector.is_multiline_paste(_make_event(["x"])) is False
+
+
+def test_has_paste_burst_key_events_variants() -> None:
+    assert paste_detector.has_paste_burst_key_events([]) is False
+    assert paste_detector.has_paste_burst_key_events([(1, True, "a")]) is False
+    assert paste_detector.has_paste_burst_key_events([(1, False, "a"), (1, False, "b")]) is False
+    assert paste_detector.has_paste_burst_key_events([(2, True, "a"), (2, True, "b")]) is False
+    assert paste_detector.has_paste_burst_key_events([(1, True, "\x00"), (1, True, "a")]) is False
+    assert paste_detector.has_paste_burst_key_events([(1, True, "a"), (1, True, "b")]) is True
+    assert paste_detector.has_paste_burst_key_events([(1, True, "\r")]) is True
+    assert paste_detector.has_paste_burst_key_events([(1, True, "\n")]) is True
+
+
+def test_win32_console_probe_guards_without_handle_or_nt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(paste_detector.os, "name", "posix")
+    assert paste_detector._win32_console_has_paste_burst(_make_event([])) is False
+
+    monkeypatch.setattr(paste_detector.os, "name", "nt")
+    assert paste_detector._win32_console_has_paste_burst(_make_event([])) is False

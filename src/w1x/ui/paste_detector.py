@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from prompt_toolkit.keys import Keys
@@ -19,6 +20,18 @@ def queue_contains_multiline_paste(event: Any) -> bool:
         or k.key in {Keys.ControlM, Keys.ControlJ, Keys.BracketedPaste}
         for k in input_queue
     )
+
+
+def has_paste_burst_key_events(events: Iterable[tuple[int, bool, str]]) -> bool:
+    """Return True if Win32 console (event_type, key_down, char) events indicate a paste burst."""
+    printable_keydowns = 0
+    for event_type, key_down, ch in events:
+        if event_type == 1 and key_down:
+            if ch in ("\r", "\n"):
+                return True
+            if ch and ch != "\x00":
+                printable_keydowns += 1
+    return printable_keydowns >= 2
 
 
 def _win32_console_has_paste_burst(event: Any) -> bool:
@@ -66,16 +79,15 @@ def _win32_console_has_paste_burst(event: Any) -> bool:
         read_count = wintypes.DWORD(0)
         if not peek_console(handle, records, buffer_size, ctypes.byref(read_count)):
             return False
-        printable_keydowns = 0
-        for idx in range(read_count.value):
-            rec = records[idx]
-            if rec.EventType == 1 and rec.Event.KeyEvent.bKeyDown:
-                ch = rec.Event.KeyEvent.uChar.UnicodeChar
-                if ch in ("\r", "\n"):
-                    return True
-                if ch and ch != "\x00":
-                    printable_keydowns += 1
-        return printable_keydowns >= 2
+        key_events = (
+            (
+                records[idx].EventType,
+                bool(records[idx].Event.KeyEvent.bKeyDown),
+                records[idx].Event.KeyEvent.uChar.UnicodeChar,
+            )
+            for idx in range(read_count.value)
+        )
+        return has_paste_burst_key_events(key_events)
     except Exception:
         return False
 
