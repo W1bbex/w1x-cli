@@ -51,15 +51,15 @@ def print_cli_help() -> None:
     )
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ParsedCliArgs:
     """Result of single-pass CLI argument parsing."""
 
     action: Literal["interactive", "help", "version", "unload", "config", "pull", "oneshot", "error"]
     debug: bool = False
     requested_model: str | None = None
-    question_parts: list[str] = field(default_factory=list)
-    pull_models: list[str] = field(default_factory=list)
+    question_parts: tuple[str, ...] = ()
+    pull_models: tuple[str, ...] = ()
     error_message: str = ""
     exit_code: int = 0
 
@@ -94,14 +94,14 @@ def _parse_pull_subcommand(
                 debug=pull_debug,
             )
         pull_models_clean.append(item)
-    return ParsedCliArgs(action="pull", debug=pull_debug, pull_models=pull_models_clean)
+    return ParsedCliArgs(action="pull", debug=pull_debug, pull_models=tuple(pull_models_clean))
 
 
 def _finalize_parsed_args(
     *,
     debug: bool,
     requested_model: str | None,
-    question_parts: list[str],
+    question_parts: Sequence[str],
     want_unload: bool,
     want_config: bool,
 ) -> ParsedCliArgs:
@@ -125,7 +125,7 @@ def _finalize_parsed_args(
         action="oneshot",
         debug=debug,
         requested_model=requested_model,
-        question_parts=question_parts,
+        question_parts=tuple(question_parts),
     )
 
 
@@ -337,7 +337,7 @@ def _run_unload_action() -> int:
     return 0
 
 
-def _run_pull_action(pull_models: list[str], deps: _ResolvedCliDeps) -> int:
+def _run_pull_action(pull_models: Sequence[str], deps: _ResolvedCliDeps) -> int:
     if not pull_models:
         models, list_err = _fetch_models(deps)
         if not models:
@@ -354,9 +354,10 @@ def _run_pull_action(pull_models: list[str], deps: _ResolvedCliDeps) -> int:
             if snap is not None and snap["status"] == "error":
                 return 1
         return 0
+    pull_list = list(pull_models)
     if deps.run_cli_pull_fn is not None:
-        return 0 if deps.run_cli_pull_fn(pull_models) else 1
-    return 0 if run_cli_pull(deps.pull_manager, pull_models, console_obj=console) else 1
+        return 0 if deps.run_cli_pull_fn(pull_list) else 1
+    return 0 if run_cli_pull(deps.pull_manager, pull_list, console_obj=console) else 1
 
 
 def _resolve_target_model(requested_model: str | None, deps: _ResolvedCliDeps) -> str | None:
@@ -387,7 +388,7 @@ def _resolve_target_model(requested_model: str | None, deps: _ResolvedCliDeps) -
 
 def _execute_oneshot_query(
     target_model: str,
-    question_parts: list[str],
+    question_parts: Sequence[str],
     deps: _ResolvedCliDeps,
 ) -> int:
     question = " ".join(question_parts).strip() or "Привет!"

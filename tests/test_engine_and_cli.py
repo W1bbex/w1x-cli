@@ -684,7 +684,7 @@ def test_parse_cli_args_pull_flags_and_missing_model_value():
     p_dbg = cli.parse_cli_args(["pull", "--debug", "qwen3:4b"])
     assert p_dbg.action == "pull"
     assert p_dbg.debug is True
-    assert p_dbg.pull_models == ["qwen3:4b"]
+    assert p_dbg.pull_models == ("qwen3:4b",)
 
     p_bad_pull = cli.parse_cli_args(["pull", "--bogus"])
     assert p_bad_pull.action == "error"
