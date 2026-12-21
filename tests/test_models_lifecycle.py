@@ -6,6 +6,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from w1x.core import models, pull_manager
 from w1x.core.pull_manager import AsyncPullManager
 from w1x.ui import models_ui
@@ -439,4 +441,143 @@ def test_get_last_model_does_not_substitute_other_size_in_same_family(monkeypatc
     monkeypatch.setattr(models, "running_models", lambda: ["toy:1b"])
     monkeypatch.setattr(models, "load_user_config", lambda: {})
     assert models.get_last_model(["other:4b", "toy:70b"]) == "other:4b"
+
+
+def test_running_and_unload_models_error_paths(monkeypatch):
+    monkeypatch.setattr(
+        models,
+        "ps",
+        lambda: SimpleNamespace(models=[{"invalid": True}, SimpleNamespace(model="ok:4b", size_vram=2048)]),
+    )
+    names, err = models.running_models_with_status(gpu_only=True)
+    assert err is None
+    assert names == ["ok:4b"]
+    assert models.running_models() == ["ok:4b"]
+
+    def fake_generate(**kwargs):
+        raise RuntimeError(f"cannot unload {kwargs['model']}")
+
+    monkeypatch.setattr(models, "generate", fake_generate)
+    unloaded, unload_err = models.unload_all_models_with_status()
+    assert unloaded == []
+    assert isinstance(unload_err, RuntimeError)
+
+    seen_errors: list[Exception] = []
+    monkeypatch.setattr(models, "ollama_list", lambda: (_ for _ in ()).throw(ConnectionError("down")))
+    found, list_err = models.get_installed_models_with_status(on_error=seen_errors.append)
+    assert found == []
+    assert isinstance(list_err, ConnectionError)
+    assert seen_errors == [list_err]
+
+
+def test_register_console_ctrl_handler_registers_and_logs_errors(monkeypatch, caplog):
+    import ctypes
+    import logging
+
+    monkeypatch.setattr(models.os, "name", "nt")
+    monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
+
+    class FakeSetHandler:
+        argtypes = None
+        restype = None
+
+        def __call__(self, handler, add):
+            return 1 if add else 0
+
+    fake_fn = FakeSetHandler()
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=SimpleNamespace(SetConsoleCtrlHandler=fake_fn)),
+        raising=False,
+    )
+    models.register_console_ctrl_handler()
+    assert models._RUNTIME.console_ctrl_handler_ref is not None
+    # Idempotent second call returns early
+    models.register_console_ctrl_handler()
+
+    monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
+
+    def broken_handler(_h, _add):
+        raise OSError("ctrl failed")
+
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=SimpleNamespace(SetConsoleCtrlHandler=broken_handler)),
+        raising=False,
+    )
+    with caplog.at_level(logging.DEBUG, logger="w1x"):
+        models.register_console_ctrl_handler()
+    assert any("Failed to register console ctrl handler" in rec.message for rec in caplog.records)
+    monkeypatch.setattr(models._RUNTIME, "console_ctrl_handler_ref", None)
+
+
+def test_wait_and_resolve_model_edge_cases(monkeypatch):
+    models.reset_runtime_state()
+    models.wait_for_model_ready("demo:4b")
+
+    task = models.PreloadTask("other:4b")
+    models._RUNTIME.current_preload = task
+    models.wait_for_model_ready("demo:4b")
+
+    task.error = RuntimeError("boom")
+    task.event.set()
+    with pytest.raises(RuntimeError, match="boom"):
+        models.wait_for_model_ready("other:4b")
+    assert models._RUNTIME.current_preload is None
+
+    pending = models.PreloadTask("slow:4b")
+    models._RUNTIME.current_preload = pending
+
+    def finish_later():
+        time.sleep(0.03)
+        pending.error = RuntimeError("late boom")
+        pending.event.set()
+
+    import threading
+
+    threading.Thread(target=finish_later, daemon=True).start()
+    with pytest.raises(RuntimeError, match="late boom"):
+        models.wait_for_model_ready("slow:4b")
+    assert models._RUNTIME.current_preload is None
+
+    assert models.resolve_installed_model(None, ["a:1b"]) is None
+    assert models.resolve_installed_model("   ", ["a:1b"]) is None
+    assert models.resolve_installed_model("missing:1b", ["a:1b"]) is None
+
+    assert models.get_last_model([]) is None
+    monkeypatch.setattr(models, "running_models", lambda: (_ for _ in ()).throw(RuntimeError("ps err")))
+    monkeypatch.setattr(models, "load_user_config", lambda: {})
+    assert models.get_last_model(["custom:1b", "llama3.2:3b"]) == "llama3.2:3b"
+    monkeypatch.setattr(models, "running_models", lambda: ["qwen"])
+    assert models.get_last_model(["other:1b", "qwen:latest"]) == "qwen:latest"
+
+
+def test_unload_with_deadline_captures_worker_exception(monkeypatch):
+    monkeypatch.setattr(
+        models,
+        "unload_all_models_with_status",
+        lambda: (_ for _ in ()).throw(RuntimeError("worker fail")),
+    )
+    unloaded, err = models._unload_with_deadline(time.monotonic() + 1.0, 1.0)
+    assert unloaded == []
+    assert isinstance(err, RuntimeError)
+
+
+def test_cancelled_preload_worker_logs_cleanup_error(monkeypatch, caplog):
+    import logging
+
+    models.reset_runtime_state()
+    task = models.PreloadTask("demo:4b")
+    task.cancelled = True
+    task.inherited_loaded = True
+    models._RUNTIME.active_preloads.append(task)
+
+    monkeypatch.setattr(models, "generate", lambda **_kw: (_ for _ in ()).throw(RuntimeError("unload fail")))
+    with caplog.at_level(logging.WARNING, logger="w1x"):
+        models._background_preload_worker(task)
+    assert task.event.is_set() is True
+    assert task not in models._RUNTIME.active_preloads
+    assert any("Cancelled preload cleanup failed" in rec.message for rec in caplog.records)
 

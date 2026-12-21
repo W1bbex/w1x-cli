@@ -352,3 +352,100 @@ def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monk
     custom_lines = [line for line in custom_block.splitlines() if line.startswith("- ")]
     assert len(custom_lines) == 5
     assert "Запись номер 5" in custom_lines[0]
+
+
+def test_memory_error_paths_dispatch_and_id_prefixes(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FACTS_PATH", None)
+    assert memory.load_facts_with_status() == ([], True)
+    assert memory.save_facts([{"id": "1", "fact": "x"}]) is False
+
+    facts_file = tmp_path / "facts.json"
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+    facts_file.write_text('{"not": "a list"}', encoding="utf-8")
+    assert memory.load_facts_with_status() == ([], True)
+    assert len(list(tmp_path.glob("facts.corrupted.*.json"))) == 1
+
+    # Reentrant lock depth path
+    with memory._facts_file_lock(facts_file):
+        with memory._facts_file_lock(facts_file):
+            assert memory.memory("remember", "Люблю чай") == "Запомнил: Люблю чай."
+
+    assert memory.remember_fact("Люблю чай") == "Уже помню: Люблю чай."
+    assert "не должен быть длиннее" in memory.remember_fact("x" * 501)
+    assert "Люблю чай" in memory.memory("recall", "чай")
+    assert memory.forget_facts("несуществующий термин") == "Подходящий факт в памяти не найден."
+
+    fact_id = memory.load_facts()[0]["id"]
+    assert memory.memory("forget", f"#{fact_id}") == "Забыл: Люблю чай."
+    memory.remember_fact("Люблю кофе")
+    fact_id2 = memory.load_facts()[0]["id"]
+    assert memory.forget_facts(f"id:{fact_id2}") == "Забыл: Люблю кофе."
+
+    # >10 ambiguous matches show overflow trailer
+    for i in range(12):
+        memory.remember_fact(f"общий токен запись {i}")
+    overflow = memory.forget_facts("общий токен")
+    assert "... и ещё 2" in overflow
+
+    monkeypatch.setattr(memory, "save_facts", lambda _facts: False)
+    assert memory.remember_fact("не сохранится") == "Ошибка: не удалось сохранить память."
+    assert memory.forget_facts("запись 0") == "Ошибка: не удалось обновить память."
+
+
+def test_memory_lock_and_double_check_error_paths(tmp_path, monkeypatch):
+    facts_file = tmp_path / "facts.json"
+    facts_file.write_text("{broken", encoding="utf-8")
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+
+    calls = {"n": 0}
+    real_read = memory._read_facts_raw
+
+    def flaky_read(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_read(path)
+        return [{"id": "abcd", "fact": "recovered"}], False, False
+
+    monkeypatch.setattr(memory, "_read_facts_raw", flaky_read)
+    assert memory.load_facts_with_status() == ([{"id": "abcd", "fact": "recovered"}], True)
+
+    calls["n"] = 0
+
+    def oserror_on_second(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("corrupt")
+        raise OSError("disk locked")
+
+    monkeypatch.setattr(memory, "_read_facts_raw", oserror_on_second)
+    assert memory.load_facts_with_status() == ([], False)
+
+    def timeout_lock(_path, _timeout=5.0):
+        raise TimeoutError("busy")
+
+    monkeypatch.setattr(memory, "_facts_file_lock", timeout_lock)
+    assert memory.load_facts_with_status() == ([], False)
+    assert "временно занят" in memory.forget_facts("кот")
+    assert memory.migrate_explicit_memory([{"role": "user", "content": "Запомни: тест"}]) == 0
+
+
+def test_memory_migration_handles_slash_forget_and_failures(tmp_path, monkeypatch):
+    facts_file = tmp_path / "facts.json"
+    monkeypatch.setattr(config, "FACTS_PATH", facts_file)
+    monkeypatch.setattr(memory, "is_memory_migrated", lambda: False)
+    monkeypatch.setattr(memory, "set_memory_migrated", lambda: False)
+
+    messages = [
+        {"role": "assistant", "content": "Запомни: игнор"},
+        {"role": "user", "content": "Запомни: " + "я" * 501},
+        {"role": "user", "content": "Запомни: у меня есть пёс"},
+        {"role": "user", "content": "/forget пёс"},
+        {"role": "user", "content": "Запомни: люблю джаз"},
+        {"role": "user", "content": "/forget несуществующее"},
+    ]
+    assert memory.migrate_explicit_memory(messages) == 1
+    assert [item["fact"] for item in memory.load_facts()] == ["люблю джаз"]
+
+    monkeypatch.setattr(memory, "save_facts", lambda _f: False)
+    assert memory.migrate_explicit_memory([{"role": "user", "content": "Запомни: не запишется"}]) == 0
+    assert memory.migrate_explicit_memory([]) == 0

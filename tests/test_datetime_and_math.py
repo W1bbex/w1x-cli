@@ -349,3 +349,66 @@ def test_invalid_rational_or_real_power_domains(expr, err_prefix):
 
 def test_parse_math_request_accepts_negative_odd_root():
     assert w1x_math.parse_math_request("(-2)**(1/3)") == "(-2)**(1/3)"
+
+
+def test_math_validation_and_magnitude_limits():
+    assert calculate_expression("").startswith("Ошибка: выражение пустое")
+    assert calculate_expression("1" * 301).startswith("Ошибка: выражение пустое")
+    assert calculate_expression("2**1001").startswith("Ошибка вычисления: ValueError:")
+    assert calculate_expression("1000**900").startswith("Ошибка вычисления: ValueError:")
+    assert calculate_expression("2**(2001/2)").startswith("Ошибка вычисления: ValueError:")
+    assert calculate_expression("8**(2000/3)").startswith("Ошибка вычисления: ValueError:")
+    assert calculate_expression("2**(1/101)").startswith("≈ 1.006886")
+    assert calculate_expression("0**2") == "0"
+    assert calculate_expression("0.0") == "0"
+    assert calculate_expression("10**(1/3)").startswith("≈ 2.154434")
+    assert calculate_expression("27**(1/3)") == "3"
+    assert calculate_expression("a + 1").startswith("Ошибка вычисления: ValueError:")
+
+
+def test_math_decimal_arithmetic_and_formatting_edges():
+    import ast
+    from decimal import Decimal
+
+    assert calculate_expression("+(2**0.5)").startswith("≈ 1.414213")
+    assert calculate_expression("-(2**0.5)").startswith("≈ -1.414213")
+    assert calculate_expression("(2**0.5) + 1").startswith("≈ 2.414213")
+    assert calculate_expression("(2**0.5) * 3").startswith("≈ 4.242640")
+    assert calculate_expression("(2**0.5) / 2").startswith("≈ 0.707106")
+    assert calculate_expression("(-(2**0.5)) // 1") == "≈ -2"
+    assert calculate_expression("(-(2**0.5)) % 1").startswith("≈ 0.585786")
+    assert calculate_expression("(2**0.5) ** 1.5").startswith("≈ 1.681792")
+    assert calculate_expression("(2**0.5) ** 1001.5").startswith("Ошибка вычисления: ValueError:")
+
+    with pytest.raises(ValueError, match="Неподдерживаемая операция"):
+        w1x_math._eval_decimal_binop(ast.BitXor(), Decimal("1"), True, Decimal("2"), True)
+    with pytest.raises(ValueError, match="Слишком большой порядок"):
+        w1x_math._check_decimal_magnitude(Decimal("1e1001"))
+
+    assert w1x_math._exact_decimal_places(0) is None
+    assert w1x_math._exact_int_root(-1, 2) is None
+    assert w1x_math._format_decimal_value(Decimal("Infinity")) == "Infinity"
+    assert w1x_math._format_decimal_value(Decimal("0E-5")) == "0"
+    assert w1x_math._format_decimal_value(Decimal("1E+1200")) == "1E+1200"
+    assert w1x_math._format_decimal_value(Decimal("1E+20")) == str(10**20)
+    assert w1x_math._format_math_result("raw") == "raw"
+
+    const_node = ast.parse("1.5", mode="eval").body
+    assert isinstance(const_node, ast.Constant)
+    assert w1x_math._eval_numeric_constant(const_node, "") == (w1x_math.Fraction(3, 2), True)
+
+
+def test_parse_math_request_rejects_dates_phones_and_extra_words():
+    assert w1x_math.is_non_math_literal("12.05.2026") is True
+    assert w1x_math.is_non_math_literal("+7 999 123-45-67") is True
+    assert w1x_math.parse_math_request("не используй калькулятор 2+2") is None
+    assert w1x_math.parse_math_request("2+2 яблоки") is None
+    assert w1x_math.parse_math_request("сколько будет ...2+2") == "2+2"
+
+    history = [
+        {"role": "user", "content": "10 + 20"},
+        {"role": "assistant", "content": "30"},
+        {"role": "user", "content": "привет"},
+    ]
+    assert w1x_math.previous_math_expression(history) == "10 + 20"
+    assert w1x_math.previous_math_expression([{"role": "assistant", "content": "2+2"}]) is None
