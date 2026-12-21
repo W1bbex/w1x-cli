@@ -74,6 +74,7 @@ _EXCLUDED_WORKSPACE_DIRS = {
 }
 
 _SECRET_OR_EXCLUDED_EXTS = {".pem", ".key", ".pfx", ".p12"}
+_SECRET_SSH_KEY_NAMES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
 
 
 def _is_path_allowed(path: Path, root: Path) -> bool:
@@ -90,7 +91,7 @@ def _is_path_allowed(path: Path, root: Path) -> bool:
     name_lower = path.name.lower()
     if any(name_lower.endswith(ext) for ext in _SECRET_OR_EXCLUDED_EXTS):
         return False
-    if "id_rsa" in name_lower or "id_ed25519" in name_lower:
+    if any(key_name in name_lower for key_name in _SECRET_SSH_KEY_NAMES):
         return False
     return True
 
