@@ -93,7 +93,7 @@ max-complexity = 10
 "src/w1x/ui/_testpy_runner.py" = ["T201"]
 
 [tool.coverage.run]
-branch = false
+branch = true
 omit = ["*/__main__.py"]
 
 [tool.coverage.report]
