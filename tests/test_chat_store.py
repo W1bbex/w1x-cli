@@ -99,3 +99,49 @@ def test_two_chat_session_stores_stay_isolated_in_same_process(tmp_path):
     assert res_b2.active_path == path_b
     assert store_b.get_active_chat_path() == path_b
     assert store_b.consume_conflict_notice() is None
+
+
+def test_saving_to_active_fork_acquires_lock_and_handles_timeout(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    primary = tmp_path / "current-chat.json"
+    store = chat_store.ChatSessionStore(primary)
+    _, msgs, ok = store.load_with_status()
+    assert ok is True
+    assert store.save_with_result("sys", [*msgs, {"role": "user", "content": "first"}]).saved is True
+
+    # Trigger conflict so subsequent saves target the active fork path.
+    primary.write_text(
+        json.dumps({"version": 1, "revision": "external-rev", "messages": []}),
+        encoding="utf-8",
+    )
+    fork_res = store.save_with_result("sys", [*msgs, {"role": "user", "content": "forked"}])
+    assert fork_res.saved is True and fork_res.conflict_path is not None
+    fork_path = fork_res.conflict_path
+
+    locked_paths: list[Path] = []
+    real_file_lock = config.file_lock
+
+    @contextmanager
+    def recording_lock(path, *args, **kwargs):
+        locked_paths.append(Path(path))
+        with real_file_lock(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(config, "file_lock", recording_lock)
+    follow_res = store.save_with_result("sys", [*msgs, {"role": "user", "content": "fork-update"}])
+    assert follow_res.saved is True and follow_res.active_path == fork_path
+    assert locked_paths == [fork_path]
+    assert "fork-update" in fork_path.read_text(encoding="utf-8")
+
+    # Timeout while acquiring the fork lock returns saved=False cleanly without overwriting.
+    @contextmanager
+    def timeout_lock(_path, *_args, **_kwargs):
+        raise TimeoutError("busy")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(config, "file_lock", timeout_lock)
+    blocked_res = store.save_with_result("sys", [*msgs, {"role": "user", "content": "lost-if-unlocked"}])
+    assert blocked_res.saved is False and blocked_res.active_path == fork_path
+    assert "lost-if-unlocked" not in fork_path.read_text(encoding="utf-8")
+    assert "fork-update" in fork_path.read_text(encoding="utf-8")

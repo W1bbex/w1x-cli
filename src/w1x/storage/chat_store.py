@@ -225,15 +225,17 @@ class ChatSessionStore:
     def _save_to_active_fork(self, primary_path: Path, payload: str, new_revision: str) -> SaveChatResult | None:
         if self._active_chat_target is None or self._active_chat_target.parent != primary_path.parent:
             return None
+        target = self._active_chat_target
         try:
-            config.atomic_write_text(self._active_chat_target, payload)
-            self._expected_chat_revision = new_revision
-            return SaveChatResult(saved=True, active_path=self._active_chat_target)
-        except OSError as error:
+            with config.file_lock(target):
+                config.atomic_write_text(target, payload)
+                self._expected_chat_revision = new_revision
+                return SaveChatResult(saved=True, active_path=target)
+        except (OSError, TimeoutError) as error:
             config.logger.warning(
-                "Failed to save forked chat history %s: %s", self._active_chat_target, error
+                "Failed to save forked chat history %s: %s", target, error
             )
-            return SaveChatResult(saved=False, active_path=self._active_chat_target)
+            return SaveChatResult(saved=False, active_path=target)
 
     def save_with_result(
         self,
