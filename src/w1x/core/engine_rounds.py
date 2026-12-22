@@ -46,7 +46,7 @@ class TurnState:
     raw_last_user_text: str
     last_user_text: str
     working_messages: list[dict[str, Any]]
-    presenter: Any
+    presenter: _RoundPresenter
     emitted_notices: set[str] = field(default_factory=set)
     aggregate_stats: StatsRecord | None = None
     tools_used: bool = False

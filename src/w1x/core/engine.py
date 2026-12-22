@@ -264,7 +264,7 @@ def generate_answer(
         return shortcut_reply.answer, shortcut_reply.stats, shortcut_reply.interrupted
     assert state is not None
 
-    state.presenter.assistant_header()
+    presenter.assistant_header()
     max_loop_attempts = MAX_TOOL_ROUNDS + 3
     agy_token = _ALLOW_ANTIGRAVITY_CTX.set(allow_antigravity)
     try:
@@ -276,7 +276,7 @@ def generate_answer(
                 think_mode,
                 state.force_final_answer,
                 state.followup_tool_functions,
-                presenter=state.presenter,
+                presenter=presenter,
             )
             if step.retry_no_tools:
                 _handle_retry_without_tools(state)
