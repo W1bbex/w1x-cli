@@ -13,17 +13,16 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import config
-from ..core.context_budget import trim_memory_block
-from ..core.memory_matcher import (
+from ..types import ChatMessage, MemoryFact
+from .memory_matcher import (
     forget_matches_fact as _forget_matches_fact,
 )
-from ..core.memory_matcher import (
+from .memory_matcher import (
     memory_words as _memory_words,
 )
-from ..core.memory_matcher import (
+from .memory_matcher import (
     rank_facts as _rank_facts_impl,
 )
-from ..types import ChatMessage, MemoryFact
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,13 +266,12 @@ def memory(action: str, text: str = "") -> str:
     return "Ошибка: action должен быть remember, recall или forget."
 
 
-def relevant_memory_block(
+def format_relevant_memory_block(
     query: str = "",
     *,
-    max_tokens: int | None = None,
     limits: MemoryLimits = DEFAULT_MEMORY_LIMITS,
 ) -> str:
-    """Build a memory context block honoring item and token limits."""
+    """Build an untrimmed memory context block honoring item limits."""
     facts = load_facts()
     if not facts:
         return ""
@@ -291,13 +289,9 @@ def relevant_memory_block(
             ][: limits.prompt_max_facts - len(selected)]
             selected.extend(reversed(recent_tail))
         candidates = selected[: limits.prompt_max_facts]
-    raw_block = "Факты из постоянной памяти о пользователе:\n" + "\n".join(
+    return "Факты из постоянной памяти о пользователе:\n" + "\n".join(
         f"- {fact}" for fact in candidates
     )
-    token_budget = (
-        limits.default_prompt_token_budget if max_tokens is None else max_tokens
-    )
-    return trim_memory_block(raw_block, token_budget)
 
 
 def _clean_extracted_memory_payload(raw_text: str, extracted: str) -> str:

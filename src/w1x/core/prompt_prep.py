@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from ..config import FORMAT_INSTRUCTIONS, TOOL_INSTRUCTIONS, get_max_history_chars
-from ..storage.memory import relevant_memory_block
+from ..storage.memory import DEFAULT_MEMORY_LIMITS, MemoryLimits, format_relevant_memory_block
 from ..tools.datetime_tool import datetime_answer, split_datetime_request
 from ..tools.math_tool import (
     calculate_expression,
@@ -58,10 +58,27 @@ __all__ = [
     "fit_messages_to_budget",
     "fit_tools_to_context",
     "prepare_turn_or_shortcut",
+    "relevant_memory_block",
     "trim_memory_block",
     "trim_messages_for_model",
     "truncate_text_to_token_budget",
 ]
+
+
+def relevant_memory_block(
+    query: str = "",
+    *,
+    max_tokens: int | None = None,
+    limits: MemoryLimits = DEFAULT_MEMORY_LIMITS,
+) -> str:
+    """Build a memory context block trimmed to the requested token budget."""
+    raw_block = format_relevant_memory_block(query, limits=limits)
+    if not raw_block:
+        return ""
+    token_budget = (
+        limits.default_prompt_token_budget if max_tokens is None else max_tokens
+    )
+    return trim_memory_block(raw_block, token_budget)
 
 
 def trim_messages_for_model(

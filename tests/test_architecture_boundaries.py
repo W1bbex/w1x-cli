@@ -19,7 +19,7 @@ PRIVATE_MODULE_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "core": ("w1x.ui", "rich", "prompt_toolkit"),
-    "storage": ("w1x.ui", "rich", "prompt_toolkit"),
+    "storage": ("w1x.core", "w1x.ui", "rich", "prompt_toolkit"),
     "tools": ("w1x.ui", "rich", "prompt_toolkit"),
 }
 

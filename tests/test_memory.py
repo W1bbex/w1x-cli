@@ -310,6 +310,7 @@ def test_memory_load_facts_rejects_partial_corruption_and_double_checks_under_lo
 
 
 def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monkeypatch):
+    from w1x.core import prompt_prep
     from w1x.core.context_budget import MEMORY_TRUNCATION_MARKER, estimate_tokens
 
     facts_file = tmp_path / "facts.json"
@@ -318,12 +319,12 @@ def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monk
         memory.remember_fact(f"Запись номер {i}")
 
     assert memory.DEFAULT_MEMORY_LIMITS.prompt_max_facts == 30
-    block_29 = memory.relevant_memory_block("неизвестный запрос")
+    block_29 = prompt_prep.relevant_memory_block("неизвестный запрос")
     lines_29 = [line for line in block_29.splitlines() if line.startswith("- ")]
     assert len(lines_29) == 29
 
     memory.remember_fact("Запись номер 29")
-    block_30 = memory.relevant_memory_block("неизвестный запрос")
+    block_30 = prompt_prep.relevant_memory_block("неизвестный запрос")
     lines_30 = [line for line in block_30.splitlines() if line.startswith("- ")]
     assert len(lines_30) == 30
 
@@ -331,24 +332,24 @@ def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monk
     assert memory._rank_facts(memory.load_facts(), "неизвестный запрос") == []
     assert "нет подходящего факта" in memory.recall_facts("неизвестный запрос")
 
-    block_31 = memory.relevant_memory_block("неизвестный запрос")
+    block_31 = prompt_prep.relevant_memory_block("неизвестный запрос")
     lines_31 = [line for line in block_31.splitlines() if line.startswith("- ")]
     assert len(lines_31) == 30
     assert any("Запись номер 30" in line for line in lines_31)
 
-    matched_block = memory.relevant_memory_block("номер 5")
+    matched_block = prompt_prep.relevant_memory_block("номер 5")
     matched_lines = [line for line in matched_block.splitlines() if line.startswith("- ")]
     assert len(matched_lines) == 30
     assert "Запись номер 5" in matched_lines[0]
 
-    budgeted_block = memory.relevant_memory_block("неизвестный запрос", max_tokens=120)
+    budgeted_block = prompt_prep.relevant_memory_block("неизвестный запрос", max_tokens=120)
     assert budgeted_block
     assert estimate_tokens(budgeted_block) <= 120
     assert MEMORY_TRUNCATION_MARKER in budgeted_block
-    assert memory.relevant_memory_block("неизвестный запрос", max_tokens=0) == ""
+    assert prompt_prep.relevant_memory_block("неизвестный запрос", max_tokens=0) == ""
 
     custom_limits = memory.MemoryLimits(prompt_max_facts=5, recall_ranked_limit=2)
-    custom_block = memory.relevant_memory_block("номер 5", limits=custom_limits)
+    custom_block = prompt_prep.relevant_memory_block("номер 5", limits=custom_limits)
     custom_lines = [line for line in custom_block.splitlines() if line.startswith("- ")]
     assert len(custom_lines) == 5
     assert "Запись номер 5" in custom_lines[0]
