@@ -116,7 +116,8 @@ def report_cli_pull_summary(
         target_console.print(f"[red]✗ Ошибка загрузки {escape_markup(name)}: {escape_markup(err)}[/red]")
     for name in missing:
         target_console.print(f"[red]✗ Задача загрузки {escape_markup(name)} потеряна или не найдена.[/red]")
-    target_console.print(f"[bold green]Готово: {succeeded}/{len(ordered_names)} моделей доступно[/bold green]\n")
+    summary_style = "bold green" if not failed and not missing and succeeded > 0 else ("bold yellow" if succeeded > 0 else "bold red")
+    target_console.print(f"[{summary_style}]Готово: {succeeded}/{len(ordered_names)} моделей доступно[/{summary_style}]\n")
     return not failed and not missing
 
 
@@ -143,6 +144,7 @@ def run_cli_pull(
     target_console.print(f"\n[cyan]Очередь загрузки:[/cyan] {len(ordered_names)} моделей")
     tracked: list[str] = []
     already_ok = 0
+    enqueue_failed = False
     for name in ordered_names:
         res = manager.enqueue(name)
         if res in ("already_installed", "already_completed"):
@@ -151,12 +153,18 @@ def run_cli_pull(
         elif res in ("enqueued", "already_in_progress"):
             target_console.print(f"  ▶ {escape_markup(name)} — в очереди")
             tracked.append(name)
+        else:
+            enqueue_failed = True
+            target_console.print(
+                f"  [red]✗ Не удалось поставить {escape_markup(name)} в очередь ({escape_markup(res)}).[/red]"
+            )
 
     if not tracked:
-        return True
+        return not enqueue_failed
     if not track_cli_progress(manager, tracked, console_obj=target_console):
         return False
-    manager.refresh_installed()
-    return report_cli_pull_summary(
+    ok = report_cli_pull_summary(
         manager, ordered_names, tracked, already_ok, console_obj=target_console
     )
+    manager.refresh_installed()
+    return ok and not enqueue_failed

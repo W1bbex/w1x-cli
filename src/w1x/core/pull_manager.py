@@ -7,91 +7,34 @@ import time
 from typing import Any
 
 from ..types import PullTaskSnapshot
+from .pull_helpers import (
+    CANCELLED_ERROR_MSG as _CANCELLED_ERROR_MSG,
+)
+from .pull_helpers import (
+    CANCELLED_STATUS_MSG as _CANCELLED_STATUS_MSG,
+)
+from .pull_helpers import (
+    DownloadTask,
+    dedupe_model_names,
+)
+from .pull_helpers import close_stream_quietly as _close_stream_quietly
+from .pull_helpers import extract_pull_chunk as _extract_pull_chunk
+from .pull_helpers import normalize_tag as _normalize_tag
 
-_CANCELLED_ERROR_MSG = "Загрузка отменена пользователем"
-_CANCELLED_STATUS_MSG = "Отменено"
+__all__ = [
+    "AsyncPullManager",
+    "DownloadTask",
+    "GLOBAL_PULL_MANAGER",
+    "dedupe_model_names",
+    "pull",
+]
 
 
 def pull(*args: Any, **kwargs: Any) -> Any:
-    """Lazy wrapper around ollama.pull without import-time network setup."""
-    from ollama import pull as _ollama_pull
+    """Lazy wrapper around ollama.pull with explicit timeout."""
+    from .ollama_client import pull as _ollama_pull
 
     return _ollama_pull(*args, **kwargs)
-
-
-def _close_stream_quietly(stream: Any) -> None:
-    if stream is None:
-        return
-    close = getattr(stream, "close", None)
-    if callable(close):
-        try:
-            close()
-        except (OSError, RuntimeError, ValueError, AttributeError):
-            pass
-
-
-class DownloadTask:
-    """Download state for a single Ollama model."""
-
-    def __init__(self, model_name: str):
-        self.model_name = model_name
-        self.status = "queued"
-        self.completed_bytes = 0
-        self.total_bytes = 0
-        self.percentage = 0.0
-        self.speed = "0.0 MB/s"
-        self.status_msg = "В очереди"
-        self.error_msg = ""
-        self.cancelled = False
-
-    @property
-    def error(self) -> str:
-        return self.error_msg
-
-
-def _extract_pull_chunk(chunk: Any) -> tuple[str, int, int]:
-    """Safely extract (status, completed, total) from an ollama.pull chunk."""
-    raw_status = getattr(chunk, "status", None)
-    if raw_status is None and isinstance(chunk, dict):
-        raw_status = chunk.get("status")
-    status = str(raw_status or "")
-
-    raw_completed = getattr(chunk, "completed", None)
-    if raw_completed is None and isinstance(chunk, dict):
-        raw_completed = chunk.get("completed")
-    try:
-        completed = max(0, int(raw_completed or 0))
-    except (TypeError, ValueError):
-        completed = 0
-
-    raw_total = getattr(chunk, "total", None)
-    if raw_total is None and isinstance(chunk, dict):
-        raw_total = chunk.get("total")
-    try:
-        total = max(0, int(raw_total or 0))
-    except (TypeError, ValueError):
-        total = 0
-
-    return status, completed, total
-
-
-def _normalize_tag(name: str) -> str:
-    name = name.strip()
-    return name if ":" in name else f"{name}:latest"
-
-
-def dedupe_model_names(model_names: list[str]) -> list[str]:
-    ordered_names: list[str] = []
-    seen_tags: set[str] = set()
-    for raw in model_names:
-        clean = raw.strip()
-        if not clean:
-            continue
-        norm = _normalize_tag(clean)
-        if norm not in seen_tags:
-            seen_tags.add(norm)
-            ordered_names.append(clean)
-    return ordered_names
 
 
 class AsyncPullManager:
@@ -142,7 +85,7 @@ class AsyncPullManager:
                 cached = set(self._installed_cache) if self._installed_cache is not None else set()
                 return cached, True
             pre_fetch_completed = {
-                name for name, t in self.tasks.items() if t.status == "completed"
+                name: t for name, t in self.tasks.items() if t.status == "completed"
             }
 
         fetched = self._fetch_installed_set()
@@ -153,7 +96,7 @@ class AsyncPullManager:
                 norm_fetched = {_normalize_tag(m) for m in fetched}
                 for name, task in list(self.tasks.items()):
                     if (
-                        name in pre_fetch_completed
+                        pre_fetch_completed.get(name) is task
                         and task.status == "completed"
                         and _normalize_tag(name) not in norm_fetched
                     ):
@@ -198,6 +141,28 @@ class AsyncPullManager:
                     return True
             return False
 
+    def _installed_for_enqueue(self) -> set[str] | None:
+        with self._lock:
+            has_cache = self._installed_cache is not None
+        if has_cache:
+            return self.get_installed()
+        installed, fetch_failed = self.refresh_installed_with_status()
+        return None if fetch_failed else installed
+
+    def _find_existing_task_status_locked(self, norm_clean: str) -> str | None:
+        stale_keys = []
+        for t_name, existing in self.tasks.items():
+            if _normalize_tag(t_name) != norm_clean:
+                continue
+            if existing.status in ("queued", "downloading"):
+                return "already_in_progress"
+            if existing.status == "completed":
+                return "already_completed"
+            stale_keys.append(t_name)
+        for k in stale_keys:
+            self.tasks.pop(k, None)
+        return None
+
     def enqueue(self, model_name: str) -> str:
         """Enqueue a model download if it is not already installed."""
         clean = model_name.strip()
@@ -205,9 +170,10 @@ class AsyncPullManager:
             return "empty"
 
         norm_clean = _normalize_tag(clean)
-        installed = self.get_installed()
+        installed = self._installed_for_enqueue()
+        if installed is None:
+            return "check_failed"
         with self._lock:
-            self._aborted = False
             norm_installed = {_normalize_tag(m) for m in installed}
             if norm_clean in norm_installed or (
                 self._installed_cache is not None
@@ -215,17 +181,11 @@ class AsyncPullManager:
             ):
                 return "already_installed"
 
-            stale_keys = []
-            for t_name, existing in self.tasks.items():
-                if _normalize_tag(t_name) == norm_clean:
-                    if existing.status in ("queued", "downloading"):
-                        return "already_in_progress"
-                    if existing.status == "completed":
-                        return "already_completed"
-                    stale_keys.append(t_name)
-            for k in stale_keys:
-                self.tasks.pop(k, None)
+            existing_status = self._find_existing_task_status_locked(norm_clean)
+            if existing_status is not None:
+                return existing_status
 
+            self._aborted = False
             task = DownloadTask(clean)
             self.tasks[clean] = task
             self.queue.append(clean)
@@ -416,8 +376,13 @@ class AsyncPullManager:
         incomplete_progress: bool,
         stop_event: threading.Event | None,
     ) -> None:
+        with self._lock:
+            need_server_check = (
+                not self._is_run_cancelled_locked(task, stop_event)
+                and not saw_success_status
+            )
         server_confirmed = False
-        if not self._aborted and not task.cancelled and not saw_success_status:
+        if need_server_check:
             fetched_after = self._fetch_installed_set()
             if fetched_after is not None:
                 norm_target = _normalize_tag(current_model)

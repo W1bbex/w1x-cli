@@ -56,6 +56,7 @@ def test_pull_manager_abort_after_last_chunk_marks_error_and_closes_stream(monke
 
 def test_pull_manager_enqueue_after_abort_does_not_revive_cancelled_task(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
+    mgr._installed_cache = set()
     monkeypatch.setattr(mgr, "get_installed", lambda: set())
 
     first_chunk = threading.Event()
@@ -294,6 +295,7 @@ def test_run_cli_pull_prints_error_when_ollama_offline(monkeypatch):
 
 def test_pull_manager_abort_preserves_cancel_message_on_stream_exception(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
+    mgr._installed_cache = set()
     monkeypatch.setattr(mgr, "get_installed", lambda: set())
     started = threading.Event()
 
@@ -363,13 +365,14 @@ def test_wait_for_download_queue_and_cli_pull_report_failure_status(monkeypatch)
         first_time_setup_wizard_fn=lambda: None,
     ) == 1
 
-    monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda: "bad:4b")
-    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: False)
+    monkeypatch.setattr(catalog_ui, "interactive_model_catalog", lambda **_kw: "bad:4b")
+    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda **_kw: False)
     assert cli.run_cli_oneshot(["pull"], installed_models_fn=lambda: ["ok:4b"]) == 1
 
 
 def test_pull_manager_marks_truncated_or_empty_stream_as_error_without_server_confirmation(monkeypatch):
     mgr = pull_manager.AsyncPullManager()
+    mgr._installed_cache = set()
     monkeypatch.setattr(mgr, "get_installed", lambda: set())
     monkeypatch.setattr(mgr, "_fetch_installed_set", lambda: None)
 
@@ -437,4 +440,68 @@ def test_pull_manager_abort_detaches_hung_worker_so_new_enqueue_runs(monkeypatch
 
     stall.set()
     assert snap is not None and snap["status"] == "completed"
+
+
+def test_pull_manager_enqueue_fails_when_initial_list_fails_and_preserves_abort():
+    mgr = AsyncPullManager()
+    mgr._fetch_installed_set = lambda: None  # type: ignore[method-assign]
+    assert mgr.enqueue("demo:4b") == "check_failed"
+    assert mgr.get_task_snapshot("demo:4b") is None
+
+    mgr._installed_cache = {"already:4b"}
+    mgr._aborted = True
+    assert mgr.enqueue("already:4b") == "already_installed"
+    assert mgr._aborted is True
+
+
+def test_pull_manager_extract_chunk_guards_bool_and_inf():
+    assert pull_manager._extract_pull_chunk({"status": "ok", "completed": float("inf"), "total": True}) == ("ok", 0, 0)
+
+
+def test_pull_manager_refresh_preserves_replaced_completed_task(monkeypatch):
+    mgr = AsyncPullManager()
+    old_task = DownloadTask("demo:4b")
+    old_task.status = "completed"
+    mgr.tasks["demo:4b"] = old_task
+
+    new_task = DownloadTask("demo:4b")
+    new_task.status = "completed"
+
+    def fake_fetch():
+        # Replace the completed task while ollama.list() is in flight
+        mgr.tasks["demo:4b"] = new_task
+        return set()
+
+    monkeypatch.setattr(mgr, "_fetch_installed_set", fake_fetch)
+    mgr.refresh_installed_with_status(force=True)
+    assert mgr.tasks["demo:4b"] is new_task
+
+
+def test_cli_pull_summary_before_refresh_and_red_color_for_zero(monkeypatch):
+    from w1x.ui import pull_ui
+
+    mgr = AsyncPullManager()
+    monkeypatch.setattr(mgr, "refresh_installed_with_status", lambda force=False: (set(), False))
+    monkeypatch.setattr(mgr, "get_installed", set)
+    monkeypatch.setattr(mgr, "_fetch_installed_set", set)  # lagging server omits just-pulled model
+    monkeypatch.setattr(
+        pull_manager,
+        "pull",
+        lambda _name, stream=True: iter([{"status": "success", "completed": 10, "total": 10}]),
+    )
+    buf = io.StringIO()
+    cons = Console(file=buf, force_terminal=False, color_system=None)
+    assert pull_ui.run_cli_pull(mgr, ["fresh:4b"], console_obj=cons) is True
+    assert "потеряна" not in buf.getvalue()
+
+    buf_zero = io.StringIO()
+    cons_zero = Console(file=buf_zero, force_terminal=True, color_system="standard")
+    ok = pull_ui.report_cli_pull_summary(mgr, ["missing:4b"], ["missing:4b"], 0, console_obj=cons_zero)
+    assert ok is False
+    raw_zero = buf_zero.getvalue()
+    assert "\x1b[1;31m" in raw_zero
+    import re as _re
+
+    plain_zero = _re.sub(r"\x1b\[[0-9;]*m", "", raw_zero)
+    assert "Готово: 0/1" in plain_zero
 
