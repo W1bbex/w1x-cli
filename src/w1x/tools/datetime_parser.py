@@ -175,6 +175,12 @@ def _first_direction(text: str) -> int | None:
 
 
 def _resolve_match_direction(normalized: str, match: re.Match[str], default_direction: int) -> int:
+    suffix = normalized[match.end() :]
+    sep_after = _CLAUSE_SEP_RE.search(suffix)
+    suffix_clause = suffix[: sep_after.start()] if sep_after is not None else suffix
+    dir_after = _first_direction(suffix_clause)
+    if dir_after is not None and re.match(r"^\s*(?:назад|впер[её]д|позже|раньше)\b", suffix_clause):
+        return dir_after
     prefix = normalized[: match.start()]
     last_sep = None
     for sep in _CLAUSE_SEP_RE.finditer(prefix):
@@ -182,9 +188,6 @@ def _resolve_match_direction(normalized: str, match: re.Match[str], default_dire
     dir_before = _last_direction(prefix[last_sep:] if last_sep is not None else prefix)
     if dir_before is not None:
         return dir_before
-    suffix = normalized[match.end() :]
-    sep_after = _CLAUSE_SEP_RE.search(suffix)
-    dir_after = _first_direction(suffix[: sep_after.start()] if sep_after is not None else suffix)
     if dir_after is not None:
         return dir_after
     prior_dir = _last_direction(prefix)

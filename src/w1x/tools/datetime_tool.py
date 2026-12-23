@@ -78,6 +78,9 @@ def _parse_offsets(
     minutes: int,
     seconds: int,
 ) -> tuple[int, int, int, int] | str:
+    raw_items = (days, hours, minutes, seconds)
+    if any(isinstance(v, bool) for v in raw_items):
+        return "Некорректные параметры смещения времени."
     try:
         d_val, h_val = int(float(days or 0)), int(float(hours or 0))
         m_val, s_val = int(float(minutes or 0)), int(float(seconds or 0))
@@ -109,7 +112,7 @@ def _parse_base_moment(base_datetime: str, env_zone: tzinfo | None) -> tuple[dat
             return parsed_dt.replace(tzinfo=_resolve_target_tz(parsed_dt), microsecond=0), True
         # An explicitly supplied ISO offset stays fixed across arithmetic.
         return parsed_dt.replace(microsecond=0), False
-    except ValueError:
+    except (ValueError, OSError):
         return "Неправильная исходная дата. Используй ISO 8601."
 
 
@@ -137,11 +140,12 @@ def calculate_datetime(
             result = result_utc.astimezone(env_zone) if env_zone is not None else result_utc.astimezone()
         else:
             result = now + delta
-    except OverflowError:
-        return json.dumps({"error": "Смещение даты слишком велико."}, ensure_ascii=False)
+    except (OverflowError, OSError):
+        return json.dumps({"error": "Смещение даты слишком велико или не поддерживается ОС."}, ensure_ascii=False)
 
     offset = result.strftime("%z") if delta != timedelta(0) else now.strftime("%z")
     offset = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    tz_label = config.get_configured_timezone() if env_zone is not None else "локальный часовой пояс системы"
     current_text = _format_datetime_ru(now)
     base_label = "Исходный момент" if base_datetime else "Сейчас"
     if delta == timedelta(0):
@@ -154,7 +158,7 @@ def calculate_datetime(
             "current": now.isoformat(),
             "offset": {"days": d_val, "hours": h_val, "minutes": m_val, "seconds": s_val},
             "result": result.isoformat(),
-            "timezone": "локальный часовой пояс системы",
+            "timezone": tz_label,
             "utc_offset": offset,
             "answer": answer,
             "instruction": "Вернуть поле answer дословно без пересчёта.",
