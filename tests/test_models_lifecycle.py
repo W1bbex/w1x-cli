@@ -191,15 +191,18 @@ def test_installed_models_show_error_suppression_and_lock(monkeypatch):
         raise RuntimeError("Connection refused [10061]")
 
     monkeypatch.setattr(models, "ollama_list", fake_list)
+    errors_seen: list[Exception] = []
 
-    # show_error=False must suppress console print and return []
-    res_silent = models.installed_models(show_error=False)
+    # show_error=False must suppress on_error callback and return []
+    res_silent = models.installed_models(show_error=False, on_error=errors_seen.append)
     assert res_silent == []
+    assert errors_seen == []
     assert models.get_last_list_error() is not None
 
-    # show_error=True prints error panel without raising MarkupError
-    res_verbose = models.installed_models(show_error=True)
+    # show_error=True invokes on_error callback with the raised error
+    res_verbose = models.installed_models(show_error=True, on_error=errors_seen.append)
     assert res_verbose == []
+    assert len(errors_seen) == 1 and "10061" in str(errors_seen[0])
 
 
 def test_get_installed_models_with_status_contract(monkeypatch):
@@ -259,6 +262,7 @@ def test_refresh_installed_force_preserves_task_completed_concurrently_during_fe
         return set()
 
     monkeypatch.setattr(mgr, "_fetch_installed_set", slow_fetch)
+    mgr._installed_cache = set()
     monkeypatch.setattr(mgr, "get_installed", lambda: set())
     monkeypatch.setattr(
         pull_manager,
@@ -332,7 +336,6 @@ def test_refresh_installed_non_force_prunes_externally_removed_model(monkeypatch
     mgr.tasks["stale-model:latest"] = removed
     mgr._installed_cache = {"stale-model:latest"}
 
-    monkeypatch.setattr(models, "get_installed_models_with_status", lambda **kwargs: ([], None))
     monkeypatch.setattr(models, "get_installed_models_with_status", lambda **_kw: ([], None))
     models.set_last_list_error(None)
 

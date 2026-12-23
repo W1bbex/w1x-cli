@@ -4,6 +4,8 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -14,7 +16,8 @@ TOOL_TRUNCATION_MARKER = "\n... [вывод инструмента сокращ�
 MEMORY_TRUNCATION_MARKER = "... (часть фактов памяти опущена из-за лимита контекста)"
 
 _TOOL_SCHEMA_CACHE_MAX = 128
-_TOOL_SCHEMA_TOKENS_CACHE: dict[tuple[str, str | None], int] = {}
+_TOOL_SCHEMA_CACHE_LOCK = threading.Lock()
+_TOOL_SCHEMA_TOKENS_CACHE: OrderedDict[tuple[str, str | None, str], int] = OrderedDict()
 
 
 def estimate_tokens(text: str) -> int:
@@ -51,11 +54,11 @@ def estimate_message_tokens(message: Mapping[str, Any]) -> int:
 
 
 def _annotation_to_json_type(annotation: Any) -> str:
-    if annotation is bool:
+    if annotation is bool or annotation == "bool":
         return "boolean"
-    if annotation is int:
+    if annotation is int or annotation == "int":
         return "integer"
-    if annotation is float:
+    if annotation is float or annotation == "float":
         return "number"
     return "string"
 
@@ -96,16 +99,26 @@ def tool_schema_tokens(tool_fn: Any) -> int:
     doc = getattr(tool_fn, "__doc__", None)
     fn_id = getattr(tool_fn, "__qualname__", None) or getattr(tool_fn, "__name__", None) or repr(tool_fn)
     mod_name = getattr(tool_fn, "__module__", "")
-    cache_key = (f"{mod_name}.{fn_id}", doc if isinstance(doc, str) else None)
-    cached = _TOOL_SCHEMA_TOKENS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    sig_key = ""
+    if callable(tool_fn):
+        try:
+            sig_key = str(inspect.signature(tool_fn))
+        except (TypeError, ValueError):
+            sig_key = ""
+    cache_key = (f"{mod_name}.{fn_id}", doc if isinstance(doc, str) else None, sig_key)
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        cached = _TOOL_SCHEMA_TOKENS_CACHE.get(cache_key)
+        if cached is not None:
+            _TOOL_SCHEMA_TOKENS_CACHE.move_to_end(cache_key)
+            return cached
 
     schema_obj = build_tool_schema_for_estimate(tool_fn)
     tokens = estimate_tokens(json.dumps(schema_obj, ensure_ascii=False, default=str))
-    if len(_TOOL_SCHEMA_TOKENS_CACHE) >= _TOOL_SCHEMA_CACHE_MAX:
-        _TOOL_SCHEMA_TOKENS_CACHE.clear()
-    _TOOL_SCHEMA_TOKENS_CACHE[cache_key] = tokens
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        _TOOL_SCHEMA_TOKENS_CACHE[cache_key] = tokens
+        _TOOL_SCHEMA_TOKENS_CACHE.move_to_end(cache_key)
+        while len(_TOOL_SCHEMA_TOKENS_CACHE) > _TOOL_SCHEMA_CACHE_MAX:
+            _TOOL_SCHEMA_TOKENS_CACHE.popitem(last=False)
     return tokens
 
 
@@ -118,7 +131,8 @@ def estimate_tools_tokens(tools: Sequence[Any] | None = None) -> int:
 
 def clear_tool_schema_cache() -> None:
     """Clear the cached tool-schema token counts."""
-    _TOOL_SCHEMA_TOKENS_CACHE.clear()
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        _TOOL_SCHEMA_TOKENS_CACHE.clear()
 
 
 def truncate_text_to_token_budget(

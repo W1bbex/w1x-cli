@@ -58,7 +58,7 @@ def _probe_macos_hardware(hw: HardwareInfo) -> bool:
     """Populate macOS hardware info; return True for Apple Silicon unified memory."""
     try:
         mem_raw = _run_sysctl("hw.memsize")
-        if mem_raw.isdigit():
+        if mem_raw.isascii() and mem_raw.isdigit():
             hw["ram_gb"] = round(int(mem_raw) / (1024 ** 3), 1)
         try:
             brand = _run_sysctl("machdep.cpu.brand_string")
@@ -113,7 +113,7 @@ def _probe_nvidia_gpus(hw: HardwareInfo) -> None:
     gpu_vrams: list[int] = []
     for raw_line in out.strip().splitlines():
         parts = [p.strip() for p in raw_line.split(",")]
-        if len(parts) >= 2 and parts[1].isdigit():
+        if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
             gpu_names.append(parts[0])
             gpu_vrams.append(int(parts[1]))
     if gpu_names and gpu_vrams:
@@ -142,9 +142,13 @@ def classify_model_fit(vram_min: float, size_gb: float, hw: HardwareInfo) -> str
     """Classify model load tier: green, orange, red, or custom."""
     if size_gb <= 0 or vram_min <= 0:
         return "custom"
-    vram_gb = hw.get("vram_gb", 0.0)
-    ram_gb = hw.get("ram_gb", 8.0)
-    if "Apple Silicon" in hw.get("gpu_name", ""):
+    raw_vram = hw.get("vram_gb")
+    raw_ram = hw.get("ram_gb")
+    raw_gpu = hw.get("gpu_name")
+    vram_gb = 0.0 if raw_vram is None else float(raw_vram)
+    ram_gb = 8.0 if raw_ram is None else float(raw_ram)
+    gpu_name = "" if raw_gpu is None else str(raw_gpu)
+    if "Apple Silicon" in gpu_name:
         return "green" if vram_min <= max(0.0, ram_gb - 2.5) else "red"
     eff_vram = max(0.0, vram_gb - 1.0)
     eff_total = eff_vram + max(0.0, ram_gb - 3.5)

@@ -86,22 +86,22 @@ def reset_runtime_state() -> None:
 
 
 def generate(*args: Any, **kwargs: Any) -> Any:
-    """Lazy wrapper around ollama.generate without import-time network setup."""
-    from ollama import generate as _ollama_generate
+    """Lazy wrapper around ollama.generate with explicit timeout."""
+    from .ollama_client import generate as _ollama_generate
 
     return _ollama_generate(*args, **kwargs)
 
 
 def ps(*args: Any, **kwargs: Any) -> Any:
-    """Lazy wrapper around ollama.ps without import-time network setup."""
-    from ollama import ps as _ollama_ps
+    """Lazy wrapper around ollama.ps with explicit timeout."""
+    from .ollama_client import ps as _ollama_ps
 
     return _ollama_ps(*args, **kwargs)
 
 
 def ollama_list(*args: Any, **kwargs: Any) -> Any:
-    """Lazy wrapper around ollama.list without import-time network setup."""
-    from ollama import list as _ollama_list
+    """Lazy wrapper around ollama.list with explicit timeout."""
+    from .ollama_client import list_models as _ollama_list
 
     return _ollama_list(*args, **kwargs)
 
@@ -165,7 +165,7 @@ def running_models_with_status(*, gpu_only: bool = False) -> tuple[list[str], Ex
                     if isinstance(item, dict)
                     else getattr(item, "size_vram", None)
                 )
-                if size_vram is not None and int(size_vram) <= 0:
+                if size_vram is None or int(size_vram) <= 0:
                     continue
             names.append(name)
         return names, None
@@ -316,11 +316,24 @@ def _handoff_or_should_unload_locked(task: PreloadTask, key: str) -> bool:
     return True
 
 
+def _get_or_create_model_lock_locked(key: str) -> threading.Lock:
+    existing = _RUNTIME.model_preload_locks.get(key)
+    if existing is not None:
+        return existing
+    if len(_RUNTIME.model_preload_locks) >= 128:
+        stale = [k for k, lk in _RUNTIME.model_preload_locks.items() if not lk.locked()]
+        for k in stale[: len(_RUNTIME.model_preload_locks) - 127]:
+            _RUNTIME.model_preload_locks.pop(k, None)
+    lock = threading.Lock()
+    _RUNTIME.model_preload_locks[key] = lock
+    return lock
+
+
 def _background_preload_worker(task: PreloadTask) -> None:
     try:
         key = normalize_model_tag(task.name)
         with _RUNTIME.preload_lock:
-            model_lock = _RUNTIME.model_preload_locks.setdefault(key, threading.Lock())
+            model_lock = _get_or_create_model_lock_locked(key)
         with model_lock:
             with _RUNTIME.preload_lock:
                 cancelled_before_load = task.cancelled
@@ -471,10 +484,10 @@ def get_last_model(models: Sequence[str]) -> str | None:
     resolved_saved = resolve_installed_model(saved if isinstance(saved, str) else None, models)
     if resolved_saved is not None:
         return resolved_saved
+    by_norm = {normalize_model_tag(m): m for m in reversed(models)}
     for pref in ("qwen3.5:4b", "qwen2.5:7b", "qwen2.5:3b", "llama3.2:3b"):
-        for m in models:
-            if pref in m:
-                return m
+        if (match := by_norm.get(normalize_model_tag(pref))) is not None:
+            return match
     return models[0]
 
 

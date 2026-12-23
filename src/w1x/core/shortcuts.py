@@ -71,7 +71,11 @@ def precompute_math_block(
         )
         if only_hyphen_range and not has_explicit_math_intent:
             continue
-        normalized_expr = cand_clean.replace(",", ".")
+        normalized_expr = (
+            cand_clean
+            if re.search(r"\b\d{1,3}(?:,\d{3})+\b", cand_clean)
+            else cand_clean.replace(",", ".")
+        )
         if (
             re.search(r"[+\-*/%]", normalized_expr)
             and re.search(r"\d", normalized_expr)

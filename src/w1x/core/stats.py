@@ -10,7 +10,12 @@ from ..types import SessionTotals, StatsRecord
 
 def format_duration(nanoseconds: int | float | None) -> str:
     """Format a duration from nanoseconds into a human-readable string."""
-    if nanoseconds is None or not math.isfinite(nanoseconds) or nanoseconds < 0:
+    if (
+        nanoseconds is None
+        or isinstance(nanoseconds, bool)
+        or not math.isfinite(nanoseconds)
+        or nanoseconds < 0
+    ):
         return "—"
     if nanoseconds < 1_000_000:
         return "<1 мс"
@@ -21,16 +26,27 @@ def format_duration(nanoseconds: int | float | None) -> str:
     return f"{seconds:.2f} с"
 
 
+def _safe_nonneg_metric(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def collect_stats(response: Any) -> StatsRecord | None:
     """Extract token counts and speed metrics from an Ollama response."""
     if response is None:
         return None
-    prompt_tokens = int(getattr(response, "prompt_eval_count", None) or 0)
-    output_tokens = int(getattr(response, "eval_count", None) or 0)
-    eval_duration = int(getattr(response, "eval_duration", None) or 0)
+    prompt_tokens = _safe_nonneg_metric(getattr(response, "prompt_eval_count", None))
+    output_tokens = _safe_nonneg_metric(getattr(response, "eval_count", None))
+    eval_duration = _safe_nonneg_metric(getattr(response, "eval_duration", None))
     speed = (
         output_tokens / (eval_duration / 1_000_000_000)
-        if output_tokens and eval_duration
+        if output_tokens > 0 and eval_duration > 0
         else 0.0
     )
     record: StatsRecord = {
@@ -127,7 +143,7 @@ def finalize_stats(aggregate: StatsRecord | None, started_ns: int) -> StatsRecor
     output_tokens = aggregate.get("output_tokens") or 0
     speed = (
         output_tokens / (eval_duration / 1_000_000_000)
-        if output_tokens and eval_duration
+        if output_tokens > 0 and eval_duration > 0
         else 0.0
     )
     aggregate["total_duration"] = total_duration
