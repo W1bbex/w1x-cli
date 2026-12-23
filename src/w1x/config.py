@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
+import secrets
 import shutil
 import tempfile
 import time
@@ -17,9 +19,6 @@ from .core.prompts_text import (
 )
 from .core.prompts_text import (
     DEFAULT_SYSTEM_PROMPT as DEFAULT_SYSTEM_PROMPT,
-)
-from .core.prompts_text import (
-    FORMAT_INSTRUCTIONS as FORMAT_INSTRUCTIONS,
 )
 from .core.prompts_text import (
     TOOL_INSTRUCTIONS as TOOL_INSTRUCTIONS,
@@ -83,10 +82,13 @@ def load_user_config() -> UserConfig:
 
 
 def quarantine_corrupted_file(target_path: Path) -> bool:
-    """Move a corrupted state file to quarantine with a unique timestamp."""
+    """Move a corrupted state file to quarantine with a unique name."""
     try:
         if target_path.exists():
-            corrupt_p = target_path.with_name(f"{target_path.stem}.corrupted.{time.time_ns()}.json")
+            suffix = target_path.suffix or ".corrupt"
+            corrupt_p = target_path.with_name(
+                f"{target_path.stem}.corrupted.{time.time_ns()}.{secrets.token_hex(4)}{suffix}"
+            )
             shutil.move(target_path, corrupt_p)
         return True
     except (OSError, shutil.Error) as exc:
@@ -168,6 +170,9 @@ def is_stats_enabled(cfg: Mapping[str, Any] | UserConfig) -> bool:
     return cfg.get("stats_enabled", False) is True
 
 
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
+
+
 def acquire_with_deadline(
     try_lock: Callable[[], None],
     lock_path: Path,
@@ -179,6 +184,8 @@ def acquire_with_deadline(
             try_lock()
             return
         except OSError as exc:
+            if exc.errno is not None and exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                raise
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out locking {lock_path}") from exc
             time.sleep(0.02)

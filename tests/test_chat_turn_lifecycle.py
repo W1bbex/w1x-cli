@@ -504,7 +504,7 @@ def test_execute_chat_turn_transition_matrix(monkeypatch, mode, outcome):
         assert state.last_stats == prior_stats
     else:
         if mode == "new":
-            assert len(persisted_snapshots) == 1
+            assert persisted_snapshots == []
             assert contents == [("system", "sys"), ("user", "base-q"), ("assistant", "base-a")]
             assert state.cancelled_prompt == ("fresh-q" if outcome == "interrupt" else "")
             if outcome == "interrupt":

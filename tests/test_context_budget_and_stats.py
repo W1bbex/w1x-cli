@@ -45,16 +45,24 @@ def test_memory_shortcut_ignores_disk_error(monkeypatch):
 
 
 def test_logging_setup_closes_previous_file_handlers(tmp_path, monkeypatch):
+    import logging as _logging
+
+    base_logger = _logging.getLogger("w1x")
+    orig_handlers = list(base_logger.handlers)
+    orig_level = base_logger.level
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    logger1 = logging_setup.setup_logging(debug=True)
-    first_handlers = list(logger1.handlers)
-    logger2 = logging_setup.setup_logging(debug=False)
-    for h in first_handlers:
-        if isinstance(h, logging.FileHandler):
-            assert h.stream is None or h.stream.closed
-    for h in list(logger2.handlers):
-        h.close()
-    logger2.handlers.clear()
+    try:
+        logger1 = logging_setup.setup_logging(debug=True)
+        first_handlers = list(logger1.handlers)
+        logger2 = logging_setup.setup_logging(debug=False)
+        for h in first_handlers:
+            if isinstance(h, logging.FileHandler):
+                assert h.stream is None or h.stream.closed
+        for h in list(logger2.handlers):
+            h.close()
+    finally:
+        base_logger.handlers[:] = orig_handlers
+        base_logger.setLevel(orig_level)
 
 
 def test_stats_format_duration_zero_and_merge_none_fields():
@@ -110,7 +118,7 @@ def test_oversized_user_prompt_truncates_with_marker_warning_and_consistent_payl
             answer="",
             thinking="",
             tool_calls=[SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2+2"}))],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -118,13 +126,13 @@ def test_oversized_user_prompt_truncates_with_marker_warning_and_consistent_payl
             answer="Готовый ответ",
             thinking="",
             tool_calls=[],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
     ])
 
-    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None):
+    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None, **_kw):
         sent_payloads.append([dict(m) for m in working_messages])
         return next(calls)
 
@@ -169,7 +177,7 @@ def test_tool_loop_compresses_oversized_tool_output_on_subsequent_step(monkeypat
             answer="",
             thinking="",
             tool_calls=[SimpleNamespace(function=SimpleNamespace(name="search_web", arguments={"query": "test"}))],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -177,13 +185,13 @@ def test_tool_loop_compresses_oversized_tool_output_on_subsequent_step(monkeypat
             answer="Сводка готова",
             thinking="",
             tool_calls=[],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
     ])
 
-    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None):
+    def fake_stream(model, working_messages, think_mode, force_final, followup, on_chunk=None, *, presenter=None, **_kw):
         sent_payloads.append([dict(m) for m in working_messages])
         return next(calls)
 
@@ -261,7 +269,11 @@ def test_model_prompt_precomputes_math_without_dates_or_phone_numbers(monkeypatc
     monkeypatch.setattr(prompt_prep, "relevant_memory_block", lambda *_a, **_kw: "")
     monkeypatch.setattr(config, "get_keep_alive", lambda: "0")
     monkeypatch.setattr(config, "get_context_tokens", lambda: 8192)
-    chat = MagicMock(return_value=iter([]))
+    chat = MagicMock(
+        return_value=iter(
+            [SimpleNamespace(message=SimpleNamespace(thinking="", content="100", tool_calls=[]), done=True, done_reason="stop")]
+        )
+    )
     calculator = MagicMock(wraps=calculate_expression)
     monkeypatch.setattr(engine, "chat", chat)
     monkeypatch.setattr(prompt_prep, "calculate_expression", calculator)
@@ -433,7 +445,7 @@ def test_engine_budget_and_tool_limit_failure_and_passthrough_partial(monkeypatc
             answer="",
             thinking="",
             tool_calls=[call_search],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -447,6 +459,38 @@ def test_engine_budget_and_tool_limit_failure_and_passthrough_partial(monkeypatc
         wait_for_model_ready_fn=lambda _: None,
         generate_answer_fn=lambda *_a, **_kw: (ans_lim, stats_lim, False),
     ) == 1
+
+
+def test_phase4_core_stats_token_estimator_shortcuts_and_turn_planner():
+    from w1x.core import hardware, session, shortcuts, stats, token_estimator, turn_planner
+
+    # stats: bool duration and negative eval_duration
+    assert stats.format_duration(False) == "—"
+    assert stats.collect_stats(SimpleNamespace(prompt_eval_count="bad", eval_count=10, eval_duration=-5))["speed"] == 0.0  # type: ignore[index]
+
+    # hardware: explicit None and non-ASCII digits
+    assert hardware.classify_model_fit(2.0, 2.0, {"gpu_name": None, "vram_gb": None, "ram_gb": None}) in {"green", "orange", "red"}  # type: ignore[typeddict-item]
+
+    # shortcuts: English thousands comma not rewritten to decimal point
+    assert "1.000" not in shortcuts.precompute_math_block("1,000 + 2")
+
+    # token_estimator: string annotations under from __future__ import annotations
+    def sample_tool(flag: bool, count: int, ratio: float, label: str = "") -> str:
+        return label
+
+    schema = token_estimator.build_tool_schema_for_estimate(sample_tool)
+    props = schema["function"]["parameters"]["properties"]
+    assert props["flag"]["type"] == "boolean"
+    assert props["count"]["type"] == "integer"
+    assert props["ratio"]["type"] == "number"
+
+    # turn_planner: plain notices (no BBCode injection) and persist=False on failure
+    st = session.SessionState("demo", "sys", [{"role": "system", "content": "sys"}])
+    plan = turn_planner.plan_chat_turn("hi", retrying=False, state=st)
+    assert plan is not None
+    eff = turn_planner.apply_turn_failure(plan, st, reason="error", error_text="[red]inject[/red]")
+    assert eff.persist is False
+    assert all("[bold red]" not in n and "[yellow]" not in n for n in eff.notices)
 
 
 def test_undo_restores_previous_turn_stats_or_clears_when_empty():

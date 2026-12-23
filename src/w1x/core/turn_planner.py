@@ -23,10 +23,11 @@ class TurnPlan:
 
 @dataclass(frozen=True, slots=True)
 class TurnEffect:
-    """Post-turn persistence and notification effect."""
+    """Post-turn persistence and plain-text notification effect."""
 
     persist: bool
     notices: tuple[str, ...] = ()
+    notice_kinds: tuple[str, ...] = ()
 
 
 def plan_chat_turn(
@@ -73,32 +74,40 @@ def apply_turn_failure(
             state.set_cancelled_prompt(plan.user_prompt, allow_antigravity=plan.allow_antigravity)
         else:
             state.pop_cancelled_prompt()
-    persist = plan.mode == "new"
 
     notices: list[str] = []
+    kinds: list[str] = []
     if reason == "interrupt":
         if plan.mode == "retry_replace":
-            notices.append("[yellow]Генерация остановлена. Предыдущие вопрос и ответ сохранены.[/yellow]")
+            notices.append("Генерация остановлена. Предыдущие вопрос и ответ сохранены.")
+            kinds.append("warn")
         elif plan.mode == "retry_unanswered":
-            notices.append("[yellow]Генерация остановлена. Сохранённый вопрос остался в истории.[/yellow]")
+            notices.append("Генерация остановлена. Сохранённый вопрос остался в истории.")
+            kinds.append("warn")
         elif plan.mode == "retry_cancelled":
             notices.append(
-                "[yellow]Генерация остановлена. Исходный вопрос сохранён — "
-                "можешь нажать [cyan]Ctrl+S[/cyan] или повторить `/retry`.[/yellow]"
+                "Генерация остановлена. Исходный вопрос сохранён — "
+                "можешь нажать Ctrl+S или повторить /retry."
             )
+            kinds.append("warn")
         else:
-            notices.append("[yellow]Генерация остановлена. Запрос удалён из памяти модели (будто не писали).[/yellow]")
-            notices.append("[dim]💡 Нажми [cyan]Ctrl+S[/cyan], чтобы вернуть отменённый запрос в строку ввода.[/dim]")
-        return TurnEffect(persist=persist, notices=tuple(notices))
+            notices.append("Генерация остановлена. Запрос удалён из памяти модели (будто не писали).")
+            kinds.append("warn")
+            notices.append("Нажми Ctrl+S, чтобы вернуть отменённый запрос в строку ввода.")
+            kinds.append("hint")
+        return TurnEffect(persist=False, notices=tuple(notices), notice_kinds=tuple(kinds))
 
     if reason == "error":
-        notices.append(f"\n[bold red]Ошибка Ollama:[/bold red] {error_text}")
+        notices.append(f"Ошибка Ollama: {error_text}")
+        kinds.append("error")
     elif reason == "empty":
-        notices.append("[yellow]Модель не вернула текст.[/yellow]")
+        notices.append("Модель не вернула текст.")
+        kinds.append("warn")
 
     if plan.mode == "retry_replace":
-        notices.append("[dim]Предыдущие вопрос и ответ сохранены.[/dim]")
-    return TurnEffect(persist=persist, notices=tuple(notices))
+        notices.append("Предыдущие вопрос и ответ сохранены.")
+        kinds.append("hint")
+    return TurnEffect(persist=False, notices=tuple(notices), notice_kinds=tuple(kinds))
 
 
 def apply_turn_success(
