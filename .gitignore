@@ -37,11 +37,23 @@ venv.bak/
 .w1x/
 Ollama Chats/
 *.db*
+*.sqlite*
+*-wal
+*-shm
 logs/
 *.tmp
 *.log
+junit.xml
 .coverage
 .coverage.*
+cookies*.txt
+*.session
+proxies.*
+secrets.h
+*.pem
+*.key
+id_rsa*
+id_ed25519*
 
 # IDEs
 .vscode/

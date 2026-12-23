@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 65001 >nul
 title Установка W1x CLI
 
