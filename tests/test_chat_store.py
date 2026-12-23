@@ -145,3 +145,95 @@ def test_saving_to_active_fork_acquires_lock_and_handles_timeout(tmp_path, monke
     assert blocked_res.saved is False and blocked_res.active_path == fork_path
     assert "lost-if-unlocked" not in fork_path.read_text(encoding="utf-8")
     assert "fork-update" in fork_path.read_text(encoding="utf-8")
+
+
+def test_persist_session_chat_consumes_pending_conflict_notice_on_both_paths(tmp_path, monkeypatch):
+    from w1x.core.session import persist_session_chat
+
+    primary = tmp_path / "current-chat.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", primary)
+    chat_store.reset_session_tracking()
+    _, msgs, ok = chat_store.load_current_chat_with_status()
+    assert ok is True
+    assert chat_store.save_current_chat("sys", [*msgs, {"role": "user", "content": "turn1"}]) is True
+
+    # Simulate another process changing primary revision, then Ctrl+S / save_current_chat forks silently.
+    primary.write_text(json.dumps({"version": 1, "revision": "external", "messages": []}), encoding="utf-8")
+    assert chat_store.save_current_chat("sys", [*msgs, {"role": "user", "content": "forked"}]) is True
+
+    seen_none: list[Path | None] = []
+    persist_session_chat(
+        "sys",
+        [*msgs, {"role": "user", "content": "follow1"}],
+        consume_notice_fn=chat_store.consume_conflict_notice,
+        on_result=lambda _s, conflict: seen_none.append(conflict),
+    )
+    assert len(seen_none) == 1 and seen_none[0] is not None
+
+    seen_none_again: list[Path | None] = []
+    persist_session_chat(
+        "sys",
+        [*msgs, {"role": "user", "content": "follow2"}],
+        consume_notice_fn=chat_store.consume_conflict_notice,
+        on_result=lambda _s, conflict: seen_none_again.append(conflict),
+    )
+    assert seen_none_again == [None]
+
+    # Now repeat with explicit save_fn returning SaveChatResult
+    chat_store.reset_session_tracking()
+    chat_store.load_current_chat_with_status()
+    chat_store.save_current_chat("sys", [*msgs, {"role": "user", "content": "turn1"}])
+    primary.write_text(json.dumps({"version": 1, "revision": "external2", "messages": []}), encoding="utf-8")
+    assert chat_store.save_current_chat("sys", [*msgs, {"role": "user", "content": "forked2"}]) is True
+
+    seen_explicit: list[Path | None] = []
+    persist_session_chat(
+        "sys",
+        [*msgs, {"role": "user", "content": "follow3"}],
+        save_fn=chat_store.save_current_chat_with_result,
+        consume_notice_fn=chat_store.consume_conflict_notice,
+        on_result=lambda _s, conflict: seen_explicit.append(conflict),
+    )
+    assert len(seen_explicit) == 1 and seen_explicit[0] is not None
+
+
+@pytest.mark.parametrize("bad_name", ["foo/bar/", "dir/...", ".md", "..."])
+def test_save_chat_rejects_invalid_nonempty_names(tmp_path, monkeypatch, bad_name):
+    monkeypatch.setattr(config, "CHAT_DIR", tmp_path)
+    with pytest.raises(ValueError, match="Некорректное имя"):
+        chat_store.save_chat([{"role": "user", "content": "hi"}], bad_name)
+
+
+def test_chat_store_bool_version_tool_role_and_primary_change(tmp_path, monkeypatch):
+    # Bool True must be rejected as schema version
+    primary = tmp_path / "chat-a.json"
+    primary.write_text(json.dumps({"version": True, "messages": []}), encoding="utf-8")
+    store = chat_store.ChatSessionStore(primary)
+    _, _, ok = store.load_with_status()
+    assert ok is False
+
+    # save_chat labels tool role and skips non-dict entries
+    monkeypatch.setattr(config, "CHAT_DIR", tmp_path / "exports")
+    exported = chat_store.save_chat(
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            {"role": "user", "content": "q"},
+            {"role": "tool", "content": "tool-out"},
+            {"role": "assistant", "content": "a"},
+        ],
+        "notes.md",
+    )
+    md = exported.read_text(encoding="utf-8")
+    assert "## Инструмент" in md and "tool-out" in md and "## Ассистент" in md
+
+    # Switching CURRENT_CHAT_PATH to another file in same directory stops returning old fork path
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", primary)
+    primary.write_text(json.dumps({"version": 1, "revision": "r1", "messages": []}), encoding="utf-8")
+    chat_store.reset_session_tracking()
+    chat_store.load_current_chat_with_status()
+    primary.write_text(json.dumps({"version": 1, "revision": "r2", "messages": []}), encoding="utf-8")
+    res = chat_store.save_current_chat_with_result("sys", [{"role": "user", "content": "fork"}])
+    assert res.conflict_path is not None
+    other = tmp_path / "chat-b.json"
+    monkeypatch.setattr(config, "CURRENT_CHAT_PATH", other)
+    assert chat_store.get_active_chat_path() == other

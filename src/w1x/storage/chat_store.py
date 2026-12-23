@@ -61,26 +61,26 @@ _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 def _resolve_safe_chat_filename(requested_name: str) -> str | None:
     """Validate and normalize the exported Markdown chat filename."""
-    if not requested_name:
+    if not requested_name or requested_name.strip() in {"", "."}:
         return None
 
     raw_leaf = requested_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if raw_leaf.strip(" .") == "":
-        return None
+        raise ValueError("Некорректное имя файла для экспорта.")
 
     if _INVALID_FILENAME_CHARS_RE.search(raw_leaf):
         raise ValueError("Имя файла содержит недопустимые символы.")
 
     cleaned = raw_leaf.rstrip(" .")
     if not cleaned:
-        return None
+        raise ValueError("Некорректное имя файла для экспорта.")
 
     if not cleaned.lower().endswith(".md"):
         cleaned += ".md"
     else:
         stem = cleaned[:-3].rstrip(" .")
         if not stem:
-            return None
+            raise ValueError("Некорректное имя файла для экспорта.")
         cleaned = f"{stem}.md"
 
     base_stem = cleaned.split(".", 1)[0].strip()
@@ -92,6 +92,25 @@ def _resolve_safe_chat_filename(requested_name: str) -> str | None:
 def new_context(system_prompt: str) -> list[ChatMessage]:
     """Create a fresh conversation context with the system prompt."""
     return [{"role": "system", "content": system_prompt}]
+
+
+def _format_chat_markdown(messages: Sequence[ChatMessage]) -> str:
+    lines = ["# Ollama chat", ""]
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "system":
+            continue
+        if role == "user":
+            title = "Вы"
+        elif role == "tool":
+            title = "Инструмент"
+        else:
+            title = "Ассистент"
+        raw_content = message.get("content")
+        lines.extend([f"## {title}", "", "" if raw_content is None else str(raw_content), ""])
+    return "\n".join(lines)
 
 
 def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path:
@@ -107,13 +126,7 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
             raise ValueError("Invalid chat export path.")
         return target
 
-    lines = ["# Ollama chat", ""]
-    for message in messages:
-        if message["role"] == "system":
-            continue
-        title = "Вы" if message["role"] == "user" else "Ассистент"
-        lines.extend([f"## {title}", "", message["content"], ""])
-    content = "\n".join(lines)
+    content = _format_chat_markdown(messages)
     with config.file_lock(base_dir / ".chat-export"):
         if safe_name is not None:
             path = resolve_target(safe_name)
@@ -126,11 +139,6 @@ def save_chat(messages: Sequence[ChatMessage], requested_name: str = "") -> Path
                 config.atomic_write_text(path, content)
                 return path
         raise FileExistsError("No available name for automatic chat export.")
-
-
-def _quarantine_corrupted_chat(target_path: Path) -> bool:
-    """Move a corrupted chat file to quarantine before resetting."""
-    return config.quarantine_corrupted_file(target_path)
 
 
 class ChatSessionStore:
@@ -167,7 +175,11 @@ class ChatSessionStore:
     def get_active_chat_path(self) -> Path:
         """Return the actual file path used to persist this session."""
         primary_path = self._primary()
-        if self._active_chat_target is not None and self._active_chat_target.parent == primary_path.parent:
+        if (
+            self._active_chat_target is not None
+            and (self._tracked_primary_path is None or self._tracked_primary_path == primary_path)
+            and self._active_chat_target.parent == primary_path.parent
+        ):
             return self._active_chat_target
         return primary_path
 
@@ -311,7 +323,7 @@ class ChatSessionStore:
         target_path: Path,
     ) -> tuple[str, list[ChatMessage], bool]:
         version = state.get("version")
-        if version is not None and version != 1:
+        if version is not None and (type(version) is not int or version != 1):
             self.reset()
             config.logger.warning(
                 "Unsupported chat history version %r in %s; keeping file untouched", version, target_path
@@ -369,7 +381,7 @@ class ChatSessionStore:
             if not quarantine:
                 raise
             self.reset()
-            quarantined = _quarantine_corrupted_chat(target_path)
+            quarantined = config.quarantine_corrupted_file(target_path)
             if quarantined:
                 self._tracked_primary_path = target_path
                 self._expected_chat_revision = ""
