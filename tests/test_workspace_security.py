@@ -118,3 +118,73 @@ def test_list_project_files_reports_only_skipped_objects(tmp_path, monkeypatch: 
     out = workspace.list_project_files(".")
     assert "доступных файлов не найдено" in out
     assert "Пропущено недоступных объектов: 1" in out
+
+
+def test_workspace_blocks_ntfs_stream_and_trailing_dot_space_bypasses(tmp_path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "sub").mkdir()
+    workspace.set_file_workspace(str(proj))
+
+    for bad_path in (
+        "secret.pem.",
+        "secret.pem ",
+        "secret.pem::$DATA",
+        "sub/secret.key.",
+        "sub/secret.key::$DATA",
+        "secret.p12 ",
+        "id_rsa.",
+        "id_rsa::$DATA",
+        ".env.",
+    ):
+        assert "Ошибка доступа" in workspace.read_project_file(bad_path), bad_path
+
+
+def test_workspace_exact_200_files_not_marked_truncated(tmp_path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    exact_dir = proj / "exact200"
+    exact_dir.mkdir()
+    for i in range(200):
+        (exact_dir / f"f{i:03d}.txt").write_text("1", encoding="utf-8")
+    workspace.set_file_workspace(str(proj))
+
+    listing = workspace.list_project_files("exact200")
+    assert "ограничен 200 файлами" not in listing
+
+    (exact_dir / "f200.txt").write_text("1", encoding="utf-8")
+    listing_over = workspace.list_project_files("exact200")
+    assert "ограничен 200 файлами" in listing_over
+
+
+def test_workspace_handles_oserror_on_exists_and_bounded_read_after_stat(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    target = proj / "grow.txt"
+    target.write_bytes(b"a" * 2_000_001)
+    workspace.set_file_workspace(str(proj))
+
+    import stat as stat_mod
+
+    orig_stat = workspace.Path.stat
+
+    class FakeStat:
+        st_mode = stat_mod.S_IFREG | 0o644
+        st_size = 0
+
+    def fake_stat(self, *args, **kwargs):
+        if self == target.resolve():
+            return FakeStat()
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(workspace.Path, "stat", fake_stat)
+    assert "больше 2 МБ" in workspace.read_project_file("grow.txt")
+
+    def boom_exists(self):
+        if self == (proj / "locked").resolve():
+            raise PermissionError("denied")
+        return False
+
+    monkeypatch.setattr(workspace.Path, "exists", boom_exists)
+    assert "Ошибка доступа" in workspace.list_project_files("locked")
+    assert "Ошибка чтения" in workspace.read_project_file("locked")

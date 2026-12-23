@@ -31,7 +31,10 @@ class WorkspaceScope:
         root = self.root
         if root is None:
             raise ValueError("Папка проекта не выбрана. Используй /workspace ПУТЬ.")
-        raw_path = Path(str(relative_path or "."))
+        raw_text = str(relative_path or ".")
+        if _has_ntfs_stream_syntax(raw_text):
+            raise ValueError("Доступ к альтернативным потокам данных запрещён.")
+        raw_path = Path(raw_text)
         candidate = (
             raw_path.resolve(strict=False)
             if raw_path.is_absolute()
@@ -73,8 +76,20 @@ _EXCLUDED_WORKSPACE_DIRS = {
     ".tox",
 }
 
+_MAX_READ_BYTES = 2_000_000
+_MAX_LIST_FILES = 200
 _SECRET_OR_EXCLUDED_EXTS = {".pem", ".key", ".pfx", ".p12"}
 _SECRET_SSH_KEY_NAMES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+
+
+def _has_ntfs_stream_syntax(raw_text: str) -> bool:
+    """Reject NTFS alternate data stream syntax (colon after optional drive prefix)."""
+    body = raw_text
+    if len(body) >= 2 and body[0].isascii() and body[0].isalpha() and body[1] == ":":
+        body = body[2:]
+    if os.name == "nt":
+        return ":" in body
+    return "::" in body or body.casefold().endswith(":$data")
 
 
 def _is_path_allowed(path: Path, root: Path) -> bool:
@@ -82,13 +97,15 @@ def _is_path_allowed(path: Path, root: Path) -> bool:
         relative = path.relative_to(root)
     except ValueError:
         return False
-    parts = relative.parts
-    for part in parts:
-        if part.casefold() in _EXCLUDED_WORKSPACE_DIRS:
+    for part in relative.parts:
+        if _has_ntfs_stream_syntax(part):
             return False
-        if part.startswith("."):
+        norm_part = part.rstrip(". ")
+        if not norm_part or norm_part.casefold() in _EXCLUDED_WORKSPACE_DIRS:
             return False
-    name_lower = path.name.lower()
+        if part.startswith(".") or norm_part.startswith("."):
+            return False
+    name_lower = path.name.lower().rstrip(". ")
     if any(name_lower.endswith(ext) for ext in _SECRET_OR_EXCLUDED_EXTS):
         return False
     if any(key_name in name_lower for key_name in _SECRET_SSH_KEY_NAMES):
@@ -158,15 +175,21 @@ def list_project_files(relative_path: str = ".") -> str:
         root, directory = _safe_workspace_path(relative_path)
     except Exception as error:
         return f"Ошибка доступа: {error}"
-    if not directory.exists() or not directory.is_dir():
-        return "Ошибка: папка не существует."
-    files, skipped_errors = _collect_workspace_files(directory, root, limit=200)
+    try:
+        if not directory.exists() or not directory.is_dir():
+            return "Ошибка: папка не существует."
+    except OSError as error:
+        return f"Ошибка доступа: {error}"
+    files, skipped_errors = _collect_workspace_files(directory, root, limit=_MAX_LIST_FILES + 1)
+    truncated = len(files) > _MAX_LIST_FILES
+    if truncated:
+        files = files[:_MAX_LIST_FILES]
     error_note = f"\n⚠ Пропущено недоступных объектов: {skipped_errors}" if skipped_errors else ""
     if not files:
         if skipped_errors:
             return f"В выбранной папке доступных файлов не найдено.{error_note}"
         return "В выбранной папке файлов не найдено."
-    limit_note = "\n… список ограничен 200 файлами" if len(files) == 200 else ""
+    limit_note = f"\n… список ограничен {_MAX_LIST_FILES} файлами" if truncated else ""
     return "Файлы проекта:\n" + "\n".join(f"- {item}" for item in files) + limit_note + error_note
 
 
@@ -176,19 +199,29 @@ def read_project_file(relative_path: str) -> str:
         root, path = _safe_workspace_path(relative_path)
     except Exception as error:
         return f"Ошибка доступа: {error}"
-    if not path.exists() or not path.is_file():
-        return "Ошибка: файл не существует."
     try:
-        if path.stat().st_size > 2_000_000:
+        if not path.exists() or not path.is_file():
+            return "Ошибка: файл не существует."
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root)
+        if not _is_path_allowed(resolved, root):
+            return "Ошибка доступа: Доступ к служебным или скрытым файлам/директориям запрещён."
+        if resolved.stat().st_size > _MAX_READ_BYTES:
             return "Ошибка: файл больше 2 МБ и не будет прочитан."
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with resolved.open("rb") as handle:
+            raw_bytes = handle.read(_MAX_READ_BYTES + 1)
+    except ValueError:
+        return "Ошибка доступа: Путь выходит за пределы выбранной папки проекта."
     except OSError as error:
         return f"Ошибка чтения: {error}"
-    if "\x00" in text[:2000]:
+    if len(raw_bytes) > _MAX_READ_BYTES:
+        return "Ошибка: файл больше 2 МБ и не будет прочитан."
+    if b"\x00" in raw_bytes[:2000]:
         return "Ошибка: файл похож на бинарный."
+    text = raw_bytes.decode("utf-8", errors="replace")
     if len(text) > 16000:
         text = text[:16000] + "\n\n… файл обрезан до 16000 символов"
-    return f"Файл: {path.relative_to(root)}\n\n{text}"
+    return f"Файл: {resolved.relative_to(root)}\n\n{text}"
 
 
 def project_files(action: str, path: str = ".") -> str:
