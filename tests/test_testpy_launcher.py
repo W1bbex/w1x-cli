@@ -51,14 +51,30 @@ def test_testpy_extracts_try_except():
 
 
 def test_python_runner_handles_trailing_newline_in_inputs(monkeypatch):
-    captured_inputs = []
+    import io
 
-    def fake_sub_run(*args, **kwargs):
-        captured_inputs.append(kwargs.get("input"))
-        return SimpleNamespace(returncode=0, stdout=b"ok", stderr=b"")
+    captured_inputs: list[bytes] = []
+
+    class RecordingStdin(io.BytesIO):
+        def close(self) -> None:
+            captured_inputs.append(self.getvalue())
+            super().close()
+
+    class FakeProc:
+        def __init__(self, *_args, **_kwargs):
+            self.returncode = 0
+            self.stdin = RecordingStdin()
+            self.stdout = io.BytesIO(b"ok")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
 
     monkeypatch.setattr(presenter.secondary_session, "prompt", lambda *a, **kw: "y")
-    monkeypatch.setattr(python_runner.subprocess, "run", fake_sub_run)
+    monkeypatch.setattr(python_runner.subprocess, "Popen", FakeProc)
     python_runner.execute_python_code(
         "print(input())",
         "test",
@@ -137,14 +153,14 @@ def test_testpy_extract_skips_non_python_blocks():
 def test_run_python_code_uses_devnull_when_no_inputs(monkeypatch):
     monkeypatch.setattr(presenter.secondary_session, "prompt", lambda *a, **kw: "y")
 
-    calls = []
-    real_run = subprocess.run
+    stdin_modes = []
+    real_popen = subprocess.Popen
 
-    def spying_run(*args, **kwargs):
-        calls.append({"input": kwargs.get("input"), "stdin": kwargs.get("stdin")})
-        return real_run(*args, **kwargs)
+    def spying_popen(*args, **kwargs):
+        stdin_modes.append(kwargs.get("stdin"))
+        return real_popen(*args, **kwargs)
 
-    monkeypatch.setattr(python_runner.subprocess, "run", spying_run)
+    monkeypatch.setattr(python_runner.subprocess, "Popen", spying_popen)
 
     eof_result = python_runner.execute_python_code(
         "input('name: ')",
@@ -152,7 +168,7 @@ def test_run_python_code_uses_devnull_when_no_inputs(monkeypatch):
         inputs="",
         confirm_fn=presenter.confirm_python_execution,
     )
-    assert calls[0] == {"input": None, "stdin": subprocess.DEVNULL}
+    assert stdin_modes[0] == subprocess.DEVNULL
     assert "EOFError" in eof_result
 
     ok_result = python_runner.execute_python_code(
@@ -161,7 +177,7 @@ def test_run_python_code_uses_devnull_when_no_inputs(monkeypatch):
         inputs="42",
         confirm_fn=presenter.confirm_python_execution,
     )
-    assert calls[1] == {"input": b"42\n", "stdin": None}
+    assert stdin_modes[1] == subprocess.PIPE
     assert "42" in ok_result
 
 
