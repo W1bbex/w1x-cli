@@ -36,21 +36,28 @@ def _tool_name_of(tool: Callable[..., Any] | str) -> str:
     return str(getattr(tool, "__name__", ""))
 
 
+def _clean_label_value(value: object) -> str:
+    if value is None:
+        return ""
+    cleaned = " ".join(str(value).replace("\x1b", "").split())
+    return cleaned[:120]
+
+
 def _format_tool_label(name: str, arguments: dict[str, Any]) -> str:
     labels = {
-        "search_web": f"Ищу в интернете: {arguments.get('query', '')}",
+        "search_web": f"Ищу в интернете: {_clean_label_value(arguments.get('query'))}",
         "calculate_datetime": "Вычисляю точные дату и время",
-        "calculate_expression": f"Считаю: {arguments.get('expression', '')}",
+        "calculate_expression": f"Считаю: {_clean_label_value(arguments.get('expression'))}",
         "run_python_code": "Модель хочет проверить Python-код",
-        "memory": f"Постоянная память: {arguments.get('action', '')}",
-        "project_files": f"Файлы проекта, только чтение: {arguments.get('action', '')}",
+        "memory": f"Постоянная память: {_clean_label_value(arguments.get('action'))}",
+        "project_files": f"Файлы проекта, только чтение: {_clean_label_value(arguments.get('action'))}",
         "ask_antigravity": "Передаю сложную задачу Antigravity",
     }
     return labels.get(name, name)
 
 
 def _normalize_tool_arguments(name: str, raw_args: Any) -> dict[str, Any] | str:
-    arguments = raw_args or {}
+    arguments: Any = {} if raw_args is None else raw_args
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
@@ -106,7 +113,11 @@ def execute_tool_call(
     on_search_results: Callable[[str, Sequence[Mapping[str, object]]], None] | None = None,
 ) -> str:
     """Execute one model tool call with unified validation and error handling."""
-    name = call.function.name
+    fn_obj = getattr(call, "function", None)
+    raw_name = getattr(fn_obj, "name", None) if fn_obj is not None else None
+    if not isinstance(raw_name, str) or not raw_name:
+        return "Ошибка: модель передала некорректный вызов инструмента (отсутствует имя функции)."
+    name = raw_name
     if name == "ask_antigravity" and not allow_antigravity:
         return (
             "Инструмент ask_antigravity отключён для этого запроса: "
@@ -118,7 +129,7 @@ def execute_tool_call(
             f"Инструмент {name} не разрешён на этом шаге диалога. "
             "Ответь на основе уже полученных данных."
         )
-    arguments = _normalize_tool_arguments(name, call.function.arguments)
+    arguments = _normalize_tool_arguments(name, getattr(fn_obj, "arguments", None))
     if isinstance(arguments, str):
         return arguments
     function = AVAILABLE_TOOLS.get(name)
