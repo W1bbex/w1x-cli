@@ -14,12 +14,12 @@ _MEMORY_STOPWORDS = {
     "пожалуйста", "пж", "плиз", "удали", "забудь", "стереть",
 }
 _GENERAL_MEMORY_PATTERNS = (
-    r"обо?\s+мне",
-    r"(?:что\s+(?:ты\s+)?(?:знаешь|помнишь))\s*(?:обо?\s+мне|все|всё)?[?!.]*$",
-    r"покажи\s+память",
-    r"все\s+факты",
-    r"список\s+фактов",
-    r"что\s+в\s+памяти",
+    r"^(?:расскажи\s+|скажи\s+|что\s+(?:ты\s+)?(?:знаешь|помнишь)\s+)?обо?\s+мне[?!.\s]*$",
+    r"^(?:что\s+(?:ты\s+)?(?:знаешь|помнишь))\s*(?:обо?\s+мне|про\s+меня|все|всё)?[?!.\s]*$",
+    r"^(?:покажи\s+)?(?:всю\s+)?память[?!.\s]*$",
+    r"^(?:покажи\s+|выведи\s+|дай\s+)?все\s+(?:мои\s+)?факты(?:\s+обо?\s+мне)?[?!.\s]*$",
+    r"^(?:покажи\s+|выведи\s+)?список\s+фактов[?!.\s]*$",
+    r"^что\s+в\s+памяти[?!.\s]*$",
 )
 
 
@@ -93,15 +93,25 @@ def rank_facts(
     return [fact for _, _, fact in ranked[:ranked_limit]]
 
 
+def forget_match_kind(
+    query_words: set[str],
+    item: MemoryFact,
+    raw_query_id: str,
+) -> tuple[bool, bool]:
+    """Return (matched, matched_by_id) for a fact candidate."""
+    item_id = str(item.get("id") or "").strip().casefold()
+    if raw_query_id and item_id and raw_query_id == item_id:
+        return True, True
+    if not query_words:
+        return False, False
+    return query_words.issubset(memory_words(item["fact"])), False
+
+
 def forget_matches_fact(
     query_words: set[str],
     item: MemoryFact,
     raw_query_id: str,
 ) -> bool:
     """Return True when a fact matches an explicit ID or contains all query stems."""
-    item_id = str(item.get("id") or "").strip().casefold()
-    if raw_query_id and item_id and raw_query_id == item_id:
-        return True
-    if not query_words:
-        return False
-    return query_words.issubset(memory_words(item["fact"]))
+    matched, _ = forget_match_kind(query_words, item, raw_query_id)
+    return matched

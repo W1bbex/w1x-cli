@@ -15,7 +15,7 @@ from pathlib import Path
 from .. import config
 from ..types import ChatMessage, MemoryFact
 from .memory_matcher import (
-    forget_matches_fact as _forget_matches_fact,
+    forget_match_kind as _forget_match_kind,
 )
 from .memory_matcher import (
     memory_words as _memory_words,
@@ -40,7 +40,7 @@ class MemoryLimits:
 DEFAULT_MEMORY_LIMITS = MemoryLimits()
 
 _MEMORY_LOCK = threading.Lock()
-_FACTS_LOCK_DEPTH = threading.local()
+_FACTS_LOCK_PATHS = threading.local()
 logger = logging.getLogger("w1x")
 acquire_with_deadline = config.acquire_with_deadline
 
@@ -48,29 +48,37 @@ acquire_with_deadline = config.acquire_with_deadline
 @contextmanager
 def _facts_file_lock(facts_path: Path | None, timeout_seconds: float = 5.0) -> Iterator[None]:
     """Acquire a reentrant inter-process lock adjacent to memory-facts.json."""
-    depth = getattr(_FACTS_LOCK_DEPTH, "depth", 0)
-    if depth > 0:
+    lock_key: Path | None = None
+    if isinstance(facts_path, Path):
+        try:
+            lock_key = facts_path.resolve(strict=False)
+        except OSError:
+            lock_key = facts_path
+    held_paths: set[Path | None] = getattr(_FACTS_LOCK_PATHS, "paths", None) or set()
+    if lock_key in held_paths:
         yield
         return
     with config.file_lock(facts_path, timeout_seconds, acquire_fn=acquire_with_deadline):
-        _FACTS_LOCK_DEPTH.depth = 1
+        updated = set(held_paths)
+        updated.add(lock_key)
+        _FACTS_LOCK_PATHS.paths = updated
         try:
             yield
         finally:
-            _FACTS_LOCK_DEPTH.depth = 0
+            _FACTS_LOCK_PATHS.paths = held_paths
 
 
 def _get_facts_path() -> Path | None:
     return getattr(config, "FACTS_PATH", None)
 
 
-def _read_facts_raw(facts_p: Path) -> tuple[list[MemoryFact] | None, bool, bool]:
-    """Read facts.json and return (facts_or_None, is_corrupted, is_oserror)."""
+def _read_facts_raw(facts_p: Path) -> tuple[list[MemoryFact] | None, bool]:
+    """Read facts.json and return (facts_or_None, is_corrupted)."""
     if not facts_p.exists():
-        return [], False, False
+        return [], False
     payload = json.loads(facts_p.read_text(encoding="utf-8"))
     if not isinstance(payload, list):
-        return None, True, False
+        return None, True
     valid_items: list[MemoryFact] = []
     for item in payload:
         if (
@@ -80,17 +88,17 @@ def _read_facts_raw(facts_p: Path) -> tuple[list[MemoryFact] | None, bool, bool]
         ):
             valid_items.append(item)  # type: ignore[arg-type]
         else:
-            return None, True, False
-    return valid_items, False, False
+            return None, True
+    return valid_items, False
 
 
 def load_facts_with_status() -> tuple[list[MemoryFact], bool]:
     """Load persistent facts with locked double-check before quarantine."""
     facts_p = _get_facts_path()
     if not facts_p:
-        return [], True
+        return [], False
     try:
-        facts, corrupted, _ = _read_facts_raw(facts_p)
+        facts, corrupted = _read_facts_raw(facts_p)
         if not corrupted and facts is not None:
             return facts, True
     except (ValueError, UnicodeDecodeError, TypeError):
@@ -103,7 +111,7 @@ def load_facts_with_status() -> tuple[list[MemoryFact], bool]:
         try:
             with _facts_file_lock(facts_p):
                 try:
-                    facts2, corrupted2, _ = _read_facts_raw(facts_p)
+                    facts2, corrupted2 = _read_facts_raw(facts_p)
                     if not corrupted2 and facts2 is not None:
                         return facts2, True
                 except (ValueError, UnicodeDecodeError, TypeError):
@@ -206,13 +214,34 @@ def recall_facts(query: str = "") -> str:
     )
 
 
+def _resolve_forget_indices(
+    facts: Sequence[MemoryFact],
+    query_words: set[str],
+    raw_query_id: str,
+    *,
+    has_id_prefix: bool,
+) -> list[int]:
+    id_matches: list[int] = []
+    text_matches: list[int] = []
+    for idx, item in enumerate(facts):
+        matched, matched_by_id = _forget_match_kind(query_words, item, raw_query_id)
+        if matched_by_id:
+            id_matches.append(idx)
+        elif matched and not has_id_prefix:
+            text_matches.append(idx)
+    return id_matches if id_matches else text_matches
+
+
 def forget_facts(query: str) -> str:
     """Delete matching facts from persistent memory by ID or query."""
     raw_clean = ("" if query is None else str(query)).strip()
+    has_id_prefix = False
     if raw_clean.startswith("#"):
         raw_clean = raw_clean[1:].strip()
+        has_id_prefix = True
     if raw_clean.casefold().startswith("id:"):
         raw_clean = raw_clean[3:].strip()
+        has_id_prefix = True
     raw_query_id = raw_clean.casefold() if re.fullmatch(r"[0-9a-f]{4,16}", raw_clean, re.IGNORECASE) else ""
     query_words = _memory_words(raw_clean)
     if not query_words and not raw_query_id:
@@ -223,14 +252,12 @@ def forget_facts(query: str) -> str:
                 facts, ok = load_facts_with_status()
                 if not ok:
                     return "Ошибка: не удалось прочитать память (файл заблокирован)."
-                matched_indices: list[int] = [
-                    idx
-                    for idx, item in enumerate(facts)
-                    if _forget_matches_fact(query_words, item, raw_query_id)
-                ]
+                matched_indices = _resolve_forget_indices(
+                    facts, query_words, raw_query_id, has_id_prefix=has_id_prefix
+                )
                 if not matched_indices:
                     return "Подходящий факт в памяти не найден."
-                if len(matched_indices) > 1 and not raw_query_id:
+                if len(matched_indices) > 1:
                     lines = [
                         f"- [{facts[idx].get('id') or idx}] {facts[idx]['fact']}"
                         for idx in matched_indices[:10]

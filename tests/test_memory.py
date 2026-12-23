@@ -357,7 +357,7 @@ def test_relevant_memory_block_boundary_29_30_31_and_token_budget(tmp_path, monk
 
 def test_memory_error_paths_dispatch_and_id_prefixes(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "FACTS_PATH", None)
-    assert memory.load_facts_with_status() == ([], True)
+    assert memory.load_facts_with_status() == ([], False)
     assert memory.save_facts([{"id": "1", "fact": "x"}]) is False
 
     facts_file = tmp_path / "facts.json"
@@ -405,7 +405,7 @@ def test_memory_lock_and_double_check_error_paths(tmp_path, monkeypatch):
         calls["n"] += 1
         if calls["n"] == 1:
             return real_read(path)
-        return [{"id": "abcd", "fact": "recovered"}], False, False
+        return [{"id": "abcd", "fact": "recovered"}], False
 
     monkeypatch.setattr(memory, "_read_facts_raw", flaky_read)
     assert memory.load_facts_with_status() == ([{"id": "abcd", "fact": "recovered"}], True)
@@ -450,3 +450,54 @@ def test_memory_migration_handles_slash_forget_and_failures(tmp_path, monkeypatc
     monkeypatch.setattr(memory, "save_facts", lambda _f: False)
     assert memory.migrate_explicit_memory([{"role": "user", "content": "Запомни: не запишется"}]) == 0
     assert memory.migrate_explicit_memory([]) == 0
+
+
+def test_forget_facts_disambiguates_unprefixed_hex_and_year_words(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    memory.remember_fact("Отпуск в 2025 году в Сочи")
+    memory.remember_fact("Релиз проекта в 2025 году")
+    memory.remember_fact("Любимое место cafe Утро")
+    memory.remember_fact("Встреча в cafe Вечер")
+
+    res_year = memory.forget_facts("2025")
+    assert "Найдено несколько подходящих фактов (2)" in res_year
+    res_hex = memory.forget_facts("cafe")
+    assert "Найдено несколько подходящих фактов (2)" in res_hex
+    assert len(memory.load_facts()) == 4
+
+
+def test_recall_facts_ranks_topic_when_phrased_with_general_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FACTS_PATH", tmp_path / "facts.json")
+    memory.remember_fact("Моего кота зовут Барсик")
+    for i in range(25):
+        memory.remember_fact(f"Другая запись номер {i}")
+
+    for query in (
+        "все факты про кота",
+        "покажи память про кота",
+        "расскажи обо мне и моем коте",
+    ):
+        recalled = memory.recall_facts(query)
+        assert "Барсик" in recalled, query
+
+
+def test_facts_file_lock_tracks_distinct_paths_when_nested(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    path_a = tmp_path / "a.json"
+    path_b = tmp_path / "b.json"
+    locked: list[Path] = []
+    real_lock = config.file_lock
+
+    @contextmanager
+    def spying_lock(target, *args, **kwargs):
+        locked.append(Path(target).resolve())
+        with real_lock(target, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(config, "file_lock", spying_lock)
+    with memory._facts_file_lock(path_a):
+        with memory._facts_file_lock(path_a):
+            with memory._facts_file_lock(path_b):
+                pass
+    assert locked == [path_a.resolve(), path_b.resolve()]
