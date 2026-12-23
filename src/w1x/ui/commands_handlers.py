@@ -45,10 +45,11 @@ def build_memory_panel_text(
             if len(facts) > 10
             else fact_lines
         )
+    facts_count_label = str(len(facts)) if facts_ok else "недоступно"
     return (
         f"Сообщений пользователя в сессии: [bold]{session_turns}[/bold] "
         f"(сохраняется до {config.MAX_SAVED_MESSAGES} записей диалога, в снимке: [bold]{saved_turns}[/bold])\n"
-        f"Постоянных фактов: [bold]{len(facts)}[/bold]\n"
+        f"Постоянных фактов: [bold]{facts_count_label}[/bold]\n"
         f"Файл диалога: {escape_markup(str(active_chat_path))}\n"
         f"Файл фактов: {escape_markup(str(config.FACTS_PATH))}\n\n"
         f"{fact_block}\n\n"
@@ -134,7 +135,7 @@ def handle_stats_cmd(state: SessionState, out: Any) -> None:
     state.stats_session_override = True
     out.print(f"[green]Статистика {'включена' if state.stats_enabled else 'выключена'}.[/green]")
     if state.stats_enabled:
-        print_stats(state.last_stats)
+        print_stats(state.last_stats, console_obj=out)
 
 
 def run_config_and_sync(

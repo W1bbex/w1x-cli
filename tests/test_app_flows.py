@@ -95,9 +95,13 @@ def test_execute_chat_turn_edge_outcomes(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(app, "generate_answer", lambda *_a, **_kw: ("ok", {"failed": True}, False))
     app._execute_chat_turn("hi", retrying=False, state=state)
+    assert len(state.messages) == 1
+    assert state.last_response == ""
 
     monkeypatch.setattr(app, "generate_answer", lambda *_a, **_kw: ("   ", None, False))
     app._execute_chat_turn("hi2", retrying=False, state=state)
+    assert len(state.messages) == 1
+    assert any("не вернула текст" in line for line in printed)
 
     stats_calls: list[dict] = []
     monkeypatch.setattr(app, "print_stats", stats_calls.append)

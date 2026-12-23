@@ -315,15 +315,16 @@ def run_with_spinner(
     return cast(_T, result["value"])
 
 
-def print_stats(stats: StatsRecord | None) -> None:
+def print_stats(stats: StatsRecord | None, *, console_obj: Any | None = None) -> None:
     """Print token and latency telemetry for the last reply."""
     if stats is None:
         return
+    out = console if console_obj is None else console_obj
 
     if stats.get("source") == "direct_tool":
         duration = format_duration(stats.get("total_duration"))
         tool_label = escape_markup(str(stats.get("tool_name") or "инструмент"))
-        console.print(f"[dim]Ответ: {tool_label}  •  время: {duration}[/dim]")
+        out.print(f"[dim]Ответ: {tool_label}  •  время: {duration}[/dim]")
         return
 
     duration = format_duration(stats.get("total_duration"))
@@ -331,7 +332,7 @@ def print_stats(stats: StatsRecord | None) -> None:
     prompt_tokens = stats.get("prompt_tokens") or 0
     output_tokens = stats.get("output_tokens") or 0
     speed = stats.get("speed") or 0.0
-    console.print(
+    out.print(
         f"[dim]Токены: {prompt_tokens} ввод + {output_tokens} ответ  •  "
         f"скорость: {speed:.1f} т/с  •  время: {duration} (генерация {eval_time})[/dim]"
     )

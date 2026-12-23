@@ -129,7 +129,7 @@ def test_first_run_wizard_skipped_on_ollama_offline(monkeypatch):
     assert wizard_called is False
 
 
-def test_first_run_simulator_integration_with_dynamic_model_resolution(monkeypatch):
+def test_installed_models_wrappers_delegate_to_core_models(monkeypatch):
     fake_list = ["custom-model:8b"]
     monkeypatch.setattr(w1x_models, "installed_models", lambda **_kw: fake_list)
 
@@ -344,7 +344,7 @@ def test_interactive_chat_runs_shutdown_on_unexpected_exception(monkeypatch):
     monkeypatch.setattr(w1x_app, "start_background_preload", lambda _: None)
     monkeypatch.setattr(w1x_app, "load_current_chat_with_status", lambda: ("sys", [{"role": "system", "content": "sys"}], True))
     monkeypatch.setattr(w1x_app, "migrate_explicit_memory", lambda _: 0)
-    monkeypatch.setattr(w1x_app, "save_current_chat", lambda *_a, **_kw: True)
+    monkeypatch.setattr(w1x_app, "save_current_chat_with_result", lambda *_a, **_kw: True)
     monkeypatch.setattr(w1x_app, "print_header", lambda _: None)
     monkeypatch.setattr(w1x_app, "shutdown", lambda: shutdown_calls.append(True))
     monkeypatch.setattr(w1x_app, "read_input", lambda: "/help")
@@ -666,8 +666,8 @@ def test_dispatch_slash_command_uses_explicit_save_chat_fn(tmp_path, monkeypatch
     monkeypatch.setattr(commands, "run_interactive_python_test", lambda _code: (0, "ok"))
     monkeypatch.setattr(
         w1x_app,
-        "save_current_chat",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("w1x.ui.app.save_current_chat should not be called")),
+        "save_current_chat_with_result",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("w1x.ui.app.save_current_chat_with_result should not be called")),
     )
 
     calls: list[tuple[str, list]] = []

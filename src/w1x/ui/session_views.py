@@ -101,7 +101,7 @@ Enter               отправить сообщение
 Shift+Enter          новая строка
 Ctrl+Enter           новая строка
 Alt+Enter            запасной вариант новой строки
-Ctrl+S               вернуть прошлый вопрос в строку ввода и стереть из памяти
+Ctrl+S               вернуть прошлый вопрос в строку ввода и удалить из диалога (не /memory)
 Ctrl+Q               выгрузить все модели и выйти
 Ctrl+Backspace       удалить слово слева
 Ctrl+Delete          удалить слово справа
@@ -113,15 +113,14 @@ Ctrl+V               вставить текст из буфера обмена
 
 [bold]Команды[/bold]
 [cyan]/model[/cyan]             сменить модель (стрелки ↑/↓ или Enter)
-[cyan]/pull [модели...][/cyan]  скачать модели из библиотеки Ollama
+[cyan]/pull [модели...][/cyan]  скачать модели (алиасы: /download, /скачать)
 [cyan]/unload[/cyan], [cyan]/free[/cyan]    выгрузить активные модели из VRAM
-[cyan]/config[/cyan]            настройки контекста, VRAM и модели
+[cyan]/config[/cyan]            настройки контекста, VRAM и модели (алиасы: /settings, /настройки)
 [cyan]/models[/cyan]            список установленных моделей
-[cyan]/new[/cyan], [cyan]/clear[/cyan]       начать новый диалог
+[cyan]/new[/cyan], [cyan]/clear[/cyan]       начать новый диалог (факты /memory сохраняются)
 [cyan]/undo[/cyan]              удалить последний вопрос и ответ
 [cyan]/retry[/cyan]             заново ответить на последний вопрос
-[cyan]/think[/cyan]             включить/выключить размышления
-[cyan]/think low|medium|high[/cyan]  выбрать уровень размышлений
+[cyan]/think [on|off|low|medium|high][/cyan]  режим размышлений
 [cyan]/tools[/cyan]             доступные инструменты
 [cyan]/agy задача[/cyan]        передать задачу Antigravity напрямую
 [cyan]/workspace путь[/cyan]    выбрать папку проекта для безопасного чтения
@@ -135,7 +134,7 @@ Ctrl+V               вставить текст из буфера обмена
 [cyan]/memory[/cyan] [all]      показать постоянную память (последние 10 или все факты)
 [cyan]/forget текст[/cyan]      удалить подходящий факт из памяти
 [cyan]/cls[/cyan]               очистить экран
-[cyan]/help[/cyan]              эта справка
-[cyan]q[/cyan], [cyan]/exit[/cyan]           выгрузить модели и выйти
+[cyan]/help[/cyan], [cyan]/?[/cyan]          эта справка
+[cyan]q[/cyan], [cyan]/exit[/cyan], [cyan]/quit[/cyan]    выгрузить модели и выйти
 """
     )

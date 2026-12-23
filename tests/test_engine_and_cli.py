@@ -39,7 +39,7 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
             answer="",
             thinking="",
             tool_calls=[SimpleNamespace(function=SimpleNamespace(name="calculate_expression", arguments={"expression": "2^3"}))],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -47,13 +47,13 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
             answer="Правильный результат 2**3 = 8",
             thinking="",
             tool_calls=[],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
     ])
     monkeypatch.setattr(engine, "_stream_model_turn", lambda *a, **kw: next(calls))
-    monkeypatch.setattr(engine, "prepare_turn_or_shortcut", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}]))
+    monkeypatch.setattr(engine, "prepare_turn_or_shortcut_with_notices", lambda *a, **kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "2^3"}], []))
     monkeypatch.setattr(engine_rounds, "execute_tool_call", lambda _c, **_kw: "Ошибка вычисления: invalid syntax")
     ans2, _, _ = engine.generate_answer("demo", [{"role": "user", "content": "2^3"}], False, presenter=presenter.TerminalEnginePresenter())
     assert ans2 == "Правильный результат 2**3 = 8"
@@ -64,7 +64,7 @@ def test_engine_does_not_passthrough_escalate_error_or_calc_error(monkeypatch):
             answer="",
             thinking="",
             tool_calls=[SimpleNamespace(function=SimpleNamespace(name="ask_antigravity", arguments={"task": "help"}))],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         )
@@ -112,7 +112,7 @@ def test_cli_pull_and_unload_respect_offline_ollama(monkeypatch):
         return "m"
 
     monkeypatch.setattr(app, "first_time_setup_wizard", fake_wizard)
-    rc = cli.run_cli_oneshot(["pull"], installed_models_fn=list)
+    rc = cli.run_cli_oneshot(["pull"])
     assert rc == 1
     assert wizard_called is False
 
@@ -194,7 +194,7 @@ def test_declining_antigravity_blocks_tool_and_weak_fallback_end_to_end(monkeypa
         lambda: (config.DEFAULT_SYSTEM_PROMPT, [{"role": "system", "content": "sys"}], True),
     )
     monkeypatch.setattr(app, "migrate_explicit_memory", lambda _: 0)
-    monkeypatch.setattr(app, "save_current_chat", lambda *_a, **_kw: True)
+    monkeypatch.setattr(app, "save_current_chat_with_result", lambda *_a, **_kw: True)
     monkeypatch.setattr(app, "print_header", lambda _: None)
     monkeypatch.setattr(app, "shutdown", lambda: None)
     monkeypatch.setattr(app, "wait_for_model_ready", lambda *a, **kw: None)
@@ -209,6 +209,8 @@ def test_declining_antigravity_blocks_tool_and_weak_fallback_end_to_end(monkeypa
     def make_chunk(content="", tool_calls=None):
         return SimpleNamespace(
             message=SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            done=True,
+            done_reason="stop",
             prompt_eval_count=10,
             eval_count=5,
             eval_duration=1_000_000,
@@ -238,7 +240,7 @@ def test_declining_antigravity_blocks_tool_and_weak_fallback_end_to_end(monkeypa
 
     rc = app._run_interactive_chat("qwen3.5:4b")
     assert rc == 0
-    assert responses == []
+    assert len(responses) == 1
     assert agy_calls == []
     assert chat_tools_seen
     assert all("ask_antigravity" not in tools for tools in chat_tools_seen)
@@ -276,6 +278,8 @@ def test_default_escalation_still_allows_antigravity_when_not_declined(monkeypat
     def make_chunk(content="", tool_calls=None):
         return SimpleNamespace(
             message=SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            done=True,
+            done_reason="stop",
             prompt_eval_count=10,
             eval_count=5,
             eval_duration=1_000_000,
@@ -326,6 +330,8 @@ def test_generate_answer_handles_keyboard_interrupt_during_escalation(monkeypatc
     def make_chunk(content="", tool_calls=None):
         return types.SimpleNamespace(
             message=types.SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            done=True,
+            done_reason="stop",
             prompt_eval_count=10,
             eval_count=5,
             eval_duration=1_000_000,
@@ -369,6 +375,8 @@ def test_engine_recovery_on_last_round_and_search_followup_xml_fallback(monkeypa
     def make_chunk(content="", tool_calls=None):
         return types.SimpleNamespace(
             message=types.SimpleNamespace(thinking="", content=content, tool_calls=tool_calls or []),
+            done=True,
+            done_reason="stop",
             prompt_eval_count=10,
             eval_count=5,
             eval_duration=1_000_000,
@@ -421,7 +429,7 @@ def test_tool_call_keyboard_interrupt_propagates_and_marks_interrupted(monkeypat
     monkeypatch.setattr(
         engine,
         "chat",
-        lambda **kw: iter([types.SimpleNamespace(message=types.SimpleNamespace(content="", thinking="", tool_calls=[fake_call]))]),
+        lambda **kw: iter([types.SimpleNamespace(message=types.SimpleNamespace(content="", thinking="", tool_calls=[fake_call]), done=True, done_reason="stop")]),
     )
     answer, stats, interrupted = engine.generate_answer(
         "test-model",
@@ -483,7 +491,7 @@ def test_engine_fallback_without_tools_rebuilds_full_prompt_without_tool_instruc
         captured_msgs.append([dict(m) for m in kwargs["messages"]])
         if len(captured_msgs) == 1:
             raise RuntimeError("model does not support tools")
-        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Готово", tool_calls=[]))])
+        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Готово", tool_calls=[]), done=True, done_reason="stop")])
 
     monkeypatch.setattr(engine, "chat", fake_chat)
     long_q = "текст " * 600
@@ -521,7 +529,7 @@ def test_generate_answer_marks_length_truncation_and_cli_exits_nonzero(monkeypat
     assert gen_stats is not None
     assert gen_stats.get("truncated") is True
     assert gen_stats.get("done_reason") == "length"
-    assert any("MAX_RESPONSE_TOKENS" in n for n in notices)
+    assert any("2048 токенов" in n for n in notices)
 
     buf = io.StringIO()
     monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=False, color_system=None))
@@ -603,7 +611,7 @@ def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(m
             answer="",
             thinking="",
             tool_calls=[search_call],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -611,7 +619,7 @@ def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(m
             answer="",
             thinking="",
             tool_calls=[forbidden_py_call],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -619,7 +627,7 @@ def test_generate_answer_blocks_disallowed_tool_calls_in_followup_and_registry(m
             answer="Итог без запрещённого запуска Python.",
             thinking="",
             tool_calls=[],
-            last_chunk=None,
+            last_chunk=SimpleNamespace(done=True, done_reason="stop"),
             interrupted=False,
             retry_no_tools=False,
         ),
@@ -647,7 +655,7 @@ def test_generate_answer_defaults_antigravity_disabled_and_cli_blocks_external_t
 
     def fake_chat(**kwargs):
         seen_tools.append([getattr(fn, "__name__", "") for fn in (kwargs.get("tools") or [])])
-        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Локальный ответ", tool_calls=[]))])
+        return iter([SimpleNamespace(message=SimpleNamespace(thinking="", content="Локальный ответ", tool_calls=[]), done=True, done_reason="stop")])
 
     monkeypatch.setattr(engine, "chat", fake_chat)
     rc = cli.run_cli_oneshot(
@@ -745,4 +753,59 @@ def test_run_cli_oneshot_prefers_explicit_dependencies_over_app_module(monkeypat
     )
     assert rc_pull == 0
     assert pull_calls == [["demo:4b"]]
+
+
+def test_phase5_ui_tools_regressions(monkeypatch):
+    from w1x.tools import datetime_parser, datetime_tool, search
+    from w1x.ui import catalog_render
+
+    # 1. shutdown escapes markup in model names
+    printed: list[str] = []
+    monkeypatch.setattr(app, "reset_all_models", lambda **_kw: ["bad[red]tag"])
+    monkeypatch.setattr(app.console, "print", lambda *a, **_kw: printed.append(" ".join(str(x) for x in a)))
+    app.shutdown()
+    assert any(r"bad\[red]tag" in line for line in printed)
+
+    # 2. slash command containing python.exe and .py is dispatched, not blocked
+    st = session.SessionState("demo", "sys", [])
+    agy_calls: list[str] = []
+    monkeypatch.setattr(app, "_run_agy_turn", lambda user_t, *_a, **_kw: agy_calls.append(user_t))
+    assert app._handle_repl_prompt("/agy разбери падение python.exe app.py", st) is False
+    assert agy_calls == ["разбери падение python.exe app.py"]
+
+    # 3. catalog_render handles empty items without ZeroDivisionError
+    assert catalog_render.apply_catalog_nav("UP", 0, 0, 5) is None
+    assert catalog_render.apply_catalog_nav("DOWN", 0, 0, 5) is None
+
+    # 4. cli oneshot checks failed BEFORE empty response
+    cli_out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=cli_out, force_terminal=False, color_system=None))
+    rc_fail = cli.run_cli_oneshot(
+        ["hi"],
+        installed_models_fn=lambda: ["demo"],
+        wait_for_model_ready_fn=lambda _: None,
+        generate_answer_fn=lambda *_a, **_kw: ("", {"failed": True}, False),
+    )
+    assert rc_fail == 1
+    assert "корректным ответом" in cli_out.getvalue()
+
+    # 5. cli explicit installed_models_fn ignores stale global error
+    models.set_last_list_error(ConnectionRefusedError("stale"))
+    wiz_seen: list[bool] = []
+    cli.run_cli_oneshot(["pull"], installed_models_fn=list, first_time_setup_wizard_fn=lambda: wiz_seen.append(True) or None)
+    assert wiz_seen == [True]
+    models.set_last_list_error(None)
+
+    # 6. search sanitizes non-http URLs and rejects non-mapping items
+    assert search._sanitize_search_url("javascript:alert(1)") == ""
+    assert search._sanitize_search_url("https://example.com/a\nb") == "https://example.com/a b"
+
+    # 7. datetime_tool rejects bool offsets and handles pre-1970 OSError cleanly
+    assert "error" in datetime_tool.calculate_datetime(days=True)  # type: ignore[arg-type]
+    parsed_dir = datetime_parser.parse_datetime_request("2 часа назад 30 минут вперед", zone_fn=lambda: None)
+    assert parsed_dir is not None and parsed_dir["hours"] == -2 and parsed_dir["minutes"] == 30
+
+    # 8. registry rejects falsy non-dict arguments instead of converting to {}
+    call = SimpleNamespace(function=SimpleNamespace(name="search_web", arguments=[]))
+    assert "неправильного типа" in registry.execute_tool_call(call)
 

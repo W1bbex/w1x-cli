@@ -45,7 +45,7 @@ from .models_ui import choose_model, interactive_config_menu, print_models
 from .presenter import render_model_list_error, render_reset_outcome
 from .pull_ui import run_cli_pull
 from .session_views import print_header, print_help, print_persist_warnings, print_status
-from .terminal import console, render_message
+from .terminal import console
 from .testpy import inspect_latest_python_code, run_interactive_python_test
 
 
@@ -109,9 +109,10 @@ def looks_like_launch_command(text: str) -> bool:
     )
 
 
-def print_tools_panel() -> None:
+def print_tools_panel(*, console_obj: Any | None = None) -> None:
     """Render the available tools reference panel."""
-    console.print(
+    out = console if console_obj is None else console_obj
+    out.print(
         Panel(
             "[bold]search_web[/bold] — поиск свежей информации\n"
             "[bold]calculate_datetime[/bold] — дата, время и точные смещения\n"
@@ -127,10 +128,11 @@ def print_tools_panel() -> None:
     )
 
 
-def handle_workspace_cmd(argument: str) -> None:
+def handle_workspace_cmd(argument: str, *, console_obj: Any | None = None) -> None:
+    out = console if console_obj is None else console_obj
     current_root = get_file_workspace()
     if not argument:
-        console.print(
+        out.print(
             f"[dim]Текущая папка: {escape_markup(str(current_root)) if current_root else 'не выбрана'}[/dim]\n"
             "Используй: [cyan]/workspace C:\\путь\\к\\проекту[/cyan] "
             "или [cyan]/workspace off[/cyan]"
@@ -138,18 +140,19 @@ def handle_workspace_cmd(argument: str) -> None:
         return
     if argument.casefold() in {"off", "none", "выкл"}:
         clear_file_workspace()
-        console.print("[green]Доступ к папке проекта отключён.[/green]")
+        out.print("[green]Доступ к папке проекта отключён.[/green]")
         return
     try:
         selected_root = set_file_workspace(argument.strip('"'))
-        console.print(
+        out.print(
             f"[green]Папка проекта выбрана только для чтения:[/green] {escape_markup(str(selected_root))}"
         )
     except Exception as error:
-        console.print(f"[red]Не удалось выбрать папку: {escape_markup(str(error))}[/red]")
+        out.print(f"[red]Не удалось выбрать папку: {escape_markup(str(error))}[/red]")
 
 
-def handle_think_cmd(argument: str, think_mode: bool | str) -> bool | str:
+def handle_think_cmd(argument: str, think_mode: bool | str, *, console_obj: Any | None = None) -> bool | str:
+    out = console if console_obj is None else console_obj
     value = argument.lower()
     if not value:
         think_mode = False if think_mode else True
@@ -160,17 +163,18 @@ def handle_think_cmd(argument: str, think_mode: bool | str) -> bool | str:
     elif value in {"low", "medium", "high"}:
         think_mode = value
     else:
-        console.print("[red]Используй: /think off|on|low|medium|high[/red]")
+        out.print("[red]Используй: /think off|on|low|medium|high[/red]")
         return think_mode
     label = "выключен" if not think_mode else str(think_mode)
-    console.print(f"[green]Thinking: {label}.[/green]")
+    out.print(f"[green]Thinking: {label}.[/green]")
     return think_mode
 
 
-def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "") -> None:
+def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "", *, console_obj: Any | None = None) -> None:
+    out = console if console_obj is None else console_obj
     normalized_arg = ("" if argument is None else str(argument)).strip().casefold()
     if normalized_arg and normalized_arg not in {"all", "все"}:
-        console.print("[red]Используй: /memory или /memory all[/red]")
+        out.print("[red]Используй: /memory или /memory all[/red]")
         return
 
     facts, facts_ok = load_facts_with_status()
@@ -181,7 +185,7 @@ def handle_memory_cmd(messages: Sequence[ChatMessage], argument: str = "") -> No
         show_all=normalized_arg in {"all", "все"},
         active_chat_path=get_active_chat_path(),
     )
-    console.print(Panel(body, title="Постоянная память", border_style="cyan"))
+    out.print(Panel(body, title="Постоянная память", border_style="cyan"))
 
 
 def handle_testpy_cmd(
@@ -193,40 +197,44 @@ def handle_testpy_cmd(
     can_persist: bool = True,
     save_chat_fn: Callable[[str, Sequence[ChatMessage]], bool | SaveChatResult] | None = None,
     run_testpy_fn: Callable[[str], tuple[int, str]] | None = None,
+    console_obj: Any | None = None,
 ) -> str:
-    if argument:
-        code_to_test = argument
+    out = console if console_obj is None else console_obj
+    cleaned_arg = argument.strip()
+    if cleaned_arg:
+        code_to_test = cleaned_arg
         syntax_error: str | None = None
     else:
         code_to_test, syntax_error = inspect_latest_python_code(messages)
     if not code_to_test:
         if syntax_error:
-            console.print(
+            out.print(
                 "[yellow]Последний Python-блок содержит синтаксическую ошибку "
                 f"({escape_markup(syntax_error)}) и не был запущен.[/yellow]"
             )
             return last_response
-        console.print("[yellow]В диалоге не найдено исполняемого Python-кода для тестирования.[/yellow]")
-        console.print("[dim]Подсказка: вы можете передать код напрямую: /testpy print('hello')[/dim]")
+        out.print("[yellow]В диалоге не найдено исполняемого Python-кода для тестирования.[/yellow]")
+        out.print("[dim]Подсказка: вы можете передать код напрямую: /testpy print('hello')[/dim]")
         return last_response
 
     lines_count = len(code_to_test.splitlines())
     first_line = code_to_test.splitlines()[0][:60]
-    console.print(f"[dim]Тестирую Python-код ({lines_count} строк: '{escape_markup(first_line)}')...[/dim]")
+    out.print(f"[dim]Тестирую Python-код ({lines_count} строк: '{escape_markup(first_line)}')...[/dim]")
 
     test_runner = run_testpy_fn or run_interactive_python_test
     exit_code, log_content = test_runner(code_to_test)
-    if exit_code == 0:
-        console.print("[green]✓ Тестирование завершено (код 0). Результат сохранён в диалог.[/green]")
-    else:
-        console.print(f"[yellow]⚠ Тестирование завершилось с кодом {exit_code}. Результат сохранён в диалог.[/yellow]")
-
     clean_log = redact_secrets(log_content) if log_content else ""
     user_report, ack = format_testpy_report(exit_code, clean_log)
     messages.append({"role": "user", "content": user_report})
     messages.append({"role": "assistant", "content": ack})
+    persisted = False
     if can_persist:
-        _persist_chat_in_cmd(system_prompt, messages, save_chat_fn=save_chat_fn)
+        persisted = _persist_chat_in_cmd(system_prompt, messages, save_chat_fn=save_chat_fn, target_console=out)
+    status_tail = "Результат сохранён в диалог." if persisted else "Результат добавлен только в память сессии."
+    if exit_code == 0:
+        out.print(f"[green]✓ Тестирование завершено (код 0). {status_tail}[/green]")
+    else:
+        out.print(f"[yellow]⚠ Тестирование завершилось с кодом {exit_code}. {status_tail}[/yellow]")
     return messages[-1]["content"]
 
 
@@ -240,12 +248,15 @@ def handle_pull_cmd(
     print_header_fn: Callable[[str], Any] | None = None,
     pull_manager: Any | None = None,
     run_cli_pull_fn: Callable[[list[str]], bool] | None = None,
+    console_obj: Any | None = None,
 ) -> str:
+    out = console if console_obj is None else console_obj
     models_to_pull = argument.split()
+    pull_mgr = pull_manager if pull_manager is not None else GLOBAL_PULL_MANAGER
     if not models_to_pull:
         if installed_models_fn is not None:
             installed = installed_models_fn()
-            list_err = None if installed else models_mod.get_last_list_error()
+            list_err = None
         else:
             installed, list_err = models_mod.get_installed_models_with_status(on_error=render_model_list_error)
         if not installed:
@@ -258,14 +269,13 @@ def handle_pull_cmd(
                 (print_header_fn or print_header)(model)
         else:
             from .catalog_ui import interactive_model_catalog, wait_for_download_queue
-            interactive_model_catalog()
-            wait_for_download_queue()
+            interactive_model_catalog(pull_manager=pull_mgr)
+            wait_for_download_queue(pull_manager=pull_mgr)
     else:
         if run_cli_pull_fn is not None:
             run_cli_pull_fn(models_to_pull)
         else:
-            pull_mgr = pull_manager if pull_manager is not None else GLOBAL_PULL_MANAGER
-            run_cli_pull(pull_mgr, models_to_pull, console_obj=console)
+            run_cli_pull(pull_mgr, models_to_pull, console_obj=out)
     return model
 
 
@@ -304,7 +314,7 @@ def _handle_system_cmd(
     out: Any,
 ) -> None:
     if not argument:
-        out.print(Panel(escape_markup(state.system_prompt), title="System prompt"))
+        out.print(Panel(escape_markup(state.system_prompt), title="Системная инструкция"))
         return
     state.system_prompt = argument
     if state.messages and state.messages[0].get("role") == "system":
@@ -339,7 +349,7 @@ def _resolve_command_deps(d: CommandDeps, out: Any) -> dict[str, Any]:
         "print_status": d.print_status_fn or (
             lambda model, think, stats, msgs, totals: print_status(model, think, stats, msgs, totals, console=out)
         ),
-        "tools_panel": d.print_tools_panel_fn or print_tools_panel,
+        "tools_panel": d.print_tools_panel_fn or (lambda: print_tools_panel(console_obj=out)),
         "copy": d.copy_to_clipboard_fn or copy_to_clipboard,
         "choose_model": d.choose_model_fn or choose_model,
     }
@@ -371,6 +381,7 @@ def _build_slash_handlers(
             print_header_fn=d.print_header_fn,
             pull_manager=d.pull_manager,
             run_cli_pull_fn=d.run_cli_pull_fn,
+            console_obj=out,
         )
 
     def _on_new() -> None:
@@ -383,12 +394,14 @@ def _build_slash_handlers(
 
     def _on_forget() -> None:
         result = forget_facts(argument)
-        render_message(result, role="notice" if result.startswith("Ошибка") else "assistant")
+        is_notice = result.startswith(("Ошибка", "Найдено несколько", "Подходящий факт"))
+        out.print(escape_markup(result), style="yellow" if is_notice else "")
 
     def _on_testpy() -> None:
         state.last_response = handle_testpy_cmd(
             argument, state.messages, state.system_prompt, state.last_response,
             can_persist=state.chat_loaded_ok, save_chat_fn=eff_save_chat, run_testpy_fn=d.run_testpy_fn,
+            console_obj=out,
         )
 
     def _on_model() -> None:
@@ -400,12 +413,12 @@ def _build_slash_handlers(
     return {
         "/help": eff["help"], "/?": eff["help"],
         "/config": _on_config, "/settings": _on_config, "/настройки": _on_config,
-        "/unload": lambda: eff["reset_models"](show_message=True),
-        "/free": lambda: eff["reset_models"](show_message=True),
+        "/unload": lambda: eff["reset_models"](show_message=True, wait_timeout=5.0),
+        "/free": lambda: eff["reset_models"](show_message=True, wait_timeout=5.0),
         "/models": lambda: eff["print_models"](eff["installed"]()),
         "/tools": eff["tools_panel"],
-        "/workspace": lambda: handle_workspace_cmd(argument),
-        "/memory": lambda: handle_memory_cmd(state.messages, argument),
+        "/workspace": lambda: handle_workspace_cmd(argument, console_obj=out),
+        "/memory": lambda: handle_memory_cmd(state.messages, argument, console_obj=out),
         "/status": lambda: eff["print_status"](state.model, state.think_mode, state.stats_enabled, state.messages, state.totals),
         "/pull": _on_pull, "/download": _on_pull, "/скачать": _on_pull,
         "/model": _on_model,
@@ -413,7 +426,7 @@ def _build_slash_handlers(
         "/cls": lambda: (out.clear(), eff["header"](state.model)),
         "/stats": lambda: handle_stats_cmd(state, out),
         "/agy": lambda: handle_agy_cmd(argument, state, run_agy_turn_fn, out),
-        "/think": lambda: setattr(state, "think_mode", handle_think_cmd(argument, state.think_mode)),
+        "/think": lambda: setattr(state, "think_mode", handle_think_cmd(argument, state.think_mode, console_obj=out)),
         "/forget": _on_forget,
         "/system": lambda: _handle_system_cmd(argument, state, eff_save_chat, out),
         "/copy": lambda: handle_copy_cmd(state, eff["copy"], out),

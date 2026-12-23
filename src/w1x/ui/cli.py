@@ -41,8 +41,8 @@ def print_cli_help() -> None:
         "  w1x                       Запустить интерактивный чат\n"
         "  w1x [флаги] <вопрос>      Задать одиночный вопрос\n"
         "  w1x pull [модели...]      Скачать модели в очереди\n"
-        "  w1x --config              Открыть меню настроек\n"
-        "  w1x --unload              Выгрузить все модели из VRAM\n\n"
+        "  w1x --config (-c)         Открыть меню настроек\n"
+        "  w1x --unload (-q)         Выгрузить все модели из VRAM\n\n"
         "Флаги:\n"
         "  -m, --model <имя>         Выбрать установленную модель\n"
         "  -v, --version             Показать версию\n"
@@ -323,8 +323,7 @@ def _resolve_cli_deps(
 def _fetch_models(deps: _ResolvedCliDeps) -> tuple[list[str], Exception | None]:
     if not deps.explicit_installed_fn:
         return models_mod.get_installed_models_with_status(on_error=render_model_list_error)
-    res = deps.installed_models_fn()
-    return res, (None if res else models_mod.get_last_list_error())
+    return deps.installed_models_fn(), None
 
 
 def _run_unload_action() -> int:
@@ -346,8 +345,8 @@ def _run_pull_action(pull_models: Sequence[str], deps: _ResolvedCliDeps) -> int:
             return 0 if deps.wizard_fn() else 1
         from .catalog_ui import interactive_model_catalog, wait_for_download_queue
 
-        selected = interactive_model_catalog()
-        if wait_for_download_queue() is False:
+        selected = interactive_model_catalog(pull_manager=deps.pull_manager)
+        if wait_for_download_queue(pull_manager=deps.pull_manager) is False:
             return 1
         if selected:
             snap = deps.pull_manager.get_task_snapshot(selected)
@@ -357,7 +356,10 @@ def _run_pull_action(pull_models: Sequence[str], deps: _ResolvedCliDeps) -> int:
     pull_list = list(pull_models)
     if deps.run_cli_pull_fn is not None:
         return 0 if deps.run_cli_pull_fn(pull_list) else 1
-    return 0 if run_cli_pull(deps.pull_manager, pull_list, console_obj=console) else 1
+    try:
+        return 0 if run_cli_pull(deps.pull_manager, pull_list, console_obj=console) else 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _resolve_target_model(requested_model: str | None, deps: _ResolvedCliDeps) -> str | None:
@@ -407,14 +409,14 @@ def _execute_oneshot_query(
         if interrupted:
             console.print("\n[yellow]Прервано пользователем.[/yellow]")
             return 130
-        if not str(response or "").strip():
-            console.print("[red]Ошибка: модель не вернула ответ.[/red]")
-            return 1
         if isinstance(response_stats, dict) and response_stats.get("failed"):
             console.print("[red]Ошибка: генерация не завершилась корректным ответом.[/red]")
             return 1
         if isinstance(response_stats, dict) and response_stats.get("truncated"):
             console.print("[red]Ошибка: ответ модели обрезан по лимиту длины.[/red]")
+            return 1
+        if not str(response or "").strip():
+            console.print("[red]Ошибка: модель не вернула ответ.[/red]")
             return 1
         return 0
     except KeyboardInterrupt:

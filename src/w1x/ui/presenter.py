@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
@@ -70,7 +71,7 @@ def render_search_tree(query: str, results: Sequence[Mapping[str, object]]) -> N
         tree = Tree(f"[bold cyan]🔍 Поиск в интернете:[/bold cyan] [white]{escape_markup(query)}[/white]")
         for item in results:
             url = str(item.get("href") or item.get("url") or "").strip()
-            domain = urlparse(url).netloc.replace("www.", "") or url
+            domain = urlparse(url).netloc.removeprefix("www.") or url
             title = str(item.get("title") or domain).strip()
             snippet = " ".join(str(item.get("body") or "").split()).strip()
             if len(snippet) > 130:
@@ -166,7 +167,7 @@ class TerminalEnginePresenter:
 def render_model_list_error(error: Exception) -> None:
     """Render an Ollama model listing error panel or concise message."""
     err_str = str(error).lower()
-    if any(w in err_str for w in ("connection", "connect", "refused", "111", "10061")):
+    if any(w in err_str for w in ("connection", "connect", "refused")) or re.search(r"\b(?:111|10061)\b", err_str):
         console.print(
             Panel(
                 "[bold red]❌ Не удалось подключиться к серверу Ollama.[/bold red]\n\n"

@@ -241,8 +241,8 @@ def undo_and_restore_prompt(event: Any) -> None:
             session_state, "chat_loaded_ok", True
         ):
             saved = persist_cb(session_state.system_prompt, session_state.messages)
-            if saved is False:
-                session_state.last_persist_error = True
+            saved_ok = saved.saved if hasattr(saved, "saved") else (saved is not False)
+            session_state.last_persist_error = not saved_ok
         if last_user_prompt:
             buffer = event.app.current_buffer
             buffer.text = last_user_prompt

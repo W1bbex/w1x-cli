@@ -34,7 +34,6 @@ from ..logging_setup import setup_logging
 from ..storage.chat_store import (
     consume_conflict_notice,
     load_current_chat_with_status,
-    save_current_chat,
     save_current_chat_with_result,
 )
 from ..storage.memory import (
@@ -59,7 +58,12 @@ from .commands import (
     looks_like_launch_command,
 )
 from .models_ui import choose_model, interactive_config_menu, print_models
-from .presenter import TerminalEnginePresenter, render_model_list_error, run_agy_for_user
+from .presenter import (
+    TerminalEnginePresenter,
+    render_model_list_error,
+    render_reset_outcome,
+    run_agy_for_user,
+)
 from .prompts import (
     bind_session_state,
     install_win32_key_bindings,
@@ -100,9 +104,14 @@ def installed_models() -> list[str]:
 def shutdown() -> None:
     """Unload active models before exiting the CLI."""
     console.print()
-    unloaded = reset_all_models(wait_timeout=5.0)
+    unloaded = reset_all_models(
+        show_message=True,
+        wait_timeout=5.0,
+        on_report=render_reset_outcome,
+    )
     if unloaded:
-        console.print(f"[dim]Модели выгружены из памяти: {', '.join(unloaded)}[/dim]")
+        safe_names = ", ".join(escape_markup(name) for name in unloaded)
+        console.print(f"[dim]Модели выгружены из памяти: {safe_names}[/dim]")
     else:
         console.print("[dim]Сессия завершена.[/dim]")
 
@@ -256,8 +265,15 @@ def _finish_turn_failure(
     effect = apply_turn_failure(plan, state, reason=reason, error_text=error_text)
     if effect.persist:
         _persist_session_chat(state)
-    for notice in effect.notices:
-        console.print(notice)
+    for idx, notice in enumerate(effect.notices):
+        kind = effect.notice_kinds[idx] if idx < len(effect.notice_kinds) else "warn"
+        safe_text = escape_markup(notice)
+        if kind == "error":
+            console.print(f"\n[bold red]{safe_text}[/bold red]")
+        elif kind == "hint":
+            console.print(f"[dim]{safe_text}[/dim]")
+        else:
+            console.print(f"[yellow]{safe_text}[/yellow]")
 
 
 def _execute_chat_turn(
@@ -291,7 +307,7 @@ def _execute_chat_turn(
         _finish_turn_failure(plan, state, "interrupt")
         return
     except Exception as error:
-        _finish_turn_failure(plan, state, "error", f"{type(error).__name__}: {escape_markup(str(error))}")
+        _finish_turn_failure(plan, state, "error", f"{type(error).__name__}: {error}")
         return
 
     if interrupted:
@@ -330,7 +346,16 @@ def _init_interactive_session(model: str) -> SessionState:
         last_response=last_response,
         chat_loaded_ok=chat_loaded_ok,
     )
-    bind_session_state(state, persist_fn=save_current_chat)
+    bind_session_state(
+        state,
+        persist_fn=lambda sys_p, msgs: persist_session_chat(
+            sys_p,
+            msgs,
+            save_fn=save_current_chat_with_result,
+            consume_notice_fn=consume_conflict_notice,
+            on_result=lambda saved, conflict: print_persist_warnings(saved, conflict, console=console),
+        ),
+    )
     print_header(state.model)
     if not state.chat_loaded_ok:
         console.print(
@@ -350,12 +375,6 @@ def _handle_repl_prompt(prompt: str, state: SessionState) -> bool:
     """Process one non-empty REPL prompt. Return True to exit the chat loop."""
     if prompt.lower() in EXIT_COMMANDS:
         return True
-    if looks_like_launch_command(prompt):
-        console.print(
-            "[yellow]Это команда запуска Python. Сейчас ты внутри чата: "
-            "введи q, а затем выполни команду в CMD или PowerShell.[/yellow]"
-        )
-        return False
 
     command_line = prompt.split(maxsplit=1)
     command = command_line[0].lower()
@@ -367,6 +386,12 @@ def _handle_repl_prompt(prompt: str, state: SessionState) -> bool:
         run_agy_turn_fn=_run_agy_turn,
         save_chat_fn=save_current_chat_with_result,
     ):
+        return False
+    if looks_like_launch_command(prompt):
+        console.print(
+            "[yellow]Это команда запуска Python. Сейчас ты внутри чата: "
+            "введи q, а затем выполни команду в CMD или PowerShell.[/yellow]"
+        )
         return False
     if _try_memory_shortcut(prompt, state):
         return False
@@ -386,6 +411,10 @@ def _handle_repl_prompt(prompt: str, state: SessionState) -> bool:
         else:
             _execute_chat_turn(prompt, retrying=False, state=state, allow_antigravity=False)
         return False
+    if command == "/retry" and argument:
+        console.print(
+            "[yellow]Команда /retry не принимает аргументы — повторяю последний запрос.[/yellow]"
+        )
     _execute_chat_turn(prompt, retrying=(command == "/retry"), state=state)
     return False
 
