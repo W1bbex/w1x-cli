@@ -8,7 +8,7 @@
 
 Если вы столкнулись с ошибкой или сбоем:
 1. Перейдите в раздел **[GitHub Issues](https://github.com/w1bbex/w1x-cli/issues)**.
-2. Нажмите **New Issue** -> выберите **Bug Report**.
+2. Нажмите **New Issue**.
 3. Укажите:
    - Версию ОС (Windows, Linux, macOS)
    - Версию Python (`python --version`)
@@ -20,7 +20,7 @@
 ## Предложить идею (Feature Request)
 
 Хотите новый инструмент, команду или улучшение интерфейса?  
-Создайте тикет в **[GitHub Issues](https://github.com/w1bbex/w1x-cli/issues)** с тегом `enhancement`.
+Создайте тикет в **[GitHub Issues](https://github.com/w1bbex/w1x-cli/issues)**.
 
 ---
 

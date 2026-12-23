@@ -27,9 +27,9 @@ W1x подключается к локальному Ollama и предоста�
 | Слой | Назначение |
 | :--- | :--- |
 | `src/w1x/` | Корень пакета: `config.py`, `logging_setup.py`, `types.py`, `__init__.py`, `__main__.py`, `py.typed` |
-| `src/w1x/core/` | Ядро без UI-зависимостей: `engine.py`, `engine_rounds.py`, `turn_stream.py`, `turn_planner.py`, `prompt_prep.py`, `prompts_text.py`, `context_budget.py`, `token_estimator.py`, `shortcuts.py`, `session.py`, `models.py`, `pull_manager.py`, `catalog.py`, `hardware.py`, `memory_matcher.py`, `stats.py` |
-| `src/w1x/storage/` | Хранение без UI-зависимостей: `chat_store.py`, `memory.py` |
-| `src/w1x/tools/` | Инструменты без UI-зависимостей: `registry.py`, `search.py`, `datetime_tool.py`, `datetime_parser.py`, `math_tool.py`, `workspace.py`, `python_runner.py`, `antigravity.py` |
+| `src/w1x/core/` | Ядро без UI-зависимостей: `engine.py`, `engine_rounds.py`, `turn_stream.py`, `turn_planner.py`, `prompt_prep.py`, `prompts_text.py`, `context_budget.py`, `context_compaction.py`, `token_estimator.py`, `shortcuts.py`, `session.py`, `models.py`, `ollama_client.py`, `pull_manager.py`, `pull_helpers.py`, `catalog.py`, `hardware.py`, `stats.py` |
+| `src/w1x/storage/` | Хранение без UI-зависимостей: `chat_store.py`, `memory.py`, `memory_matcher.py` |
+| `src/w1x/tools/` | Инструменты без UI-зависимостей: `registry.py`, `search.py`, `datetime_tool.py`, `datetime_parser.py`, `math_tool.py`, `workspace.py`, `python_runner.py`, `subprocess_utils.py`, `antigravity.py` |
 | `src/w1x/ui/` | Терминальный интерфейс и ввод: `app.py`, `cli.py`, `commands.py`, `commands_handlers.py`, `presenter.py`, `session_views.py`, `catalog_ui.py`, `catalog_render.py`, `models_ui.py`, `pull_ui.py`, `prompts.py`, `paste_detector.py`, `key_input.py`, `clipboard.py`, `terminal.py`, `testpy.py`, `testpy_runner.py` |
 | `tests/`, `scripts/` | Набор тестов `pytest` (включая механические AST-проверки границ слоёв) и утилиты обслуживания |
 
@@ -64,8 +64,8 @@ w1x                                     # интерактивный чат
 w1x -m qwen2.5-coder:7b                 # запуск с выбранной моделью
 w1x "как распарсить JSON в Python?"     # одиночный запрос
 w1x pull qwen3.5:4b deepseek-r1:7b      # фоновая загрузка моделей в очередь
-w1x --config                            # меню настроек
-w1x --unload                            # выгрузка моделей из VRAM
+w1x --config                            # меню настроек (алиас: -c)
+w1x --unload                            # выгрузка моделей из VRAM (алиас: -q)
 w1x --debug                             # запуск с отладочным логом
 ```
 
@@ -74,7 +74,7 @@ w1x --debug                             # запуск с отладочным �
 | Сочетание | Действие |
 | :--- | :--- |
 | `Enter` | Отправить сообщение |
-| `Shift+Enter` / `Ctrl+Enter` | Новая строка (многострочный ввод) |
+| `Shift+Enter` / `Ctrl+Enter` / `Alt+Enter` | Новая строка (многострочный ввод) |
 | `Ctrl+Q` | Выход и выгрузка активных моделей из VRAM |
 | `Ctrl+S` | Отменить последний запрос, удалить из памяти и вернуть в строку ввода |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` | Вырезать / копировать или остановить генерацию / вставить / выделить всё |
@@ -84,7 +84,7 @@ w1x --debug                             # запуск с отладочным �
 ### Команды чата
 
 - `/pull`, `/model`, `/models`, `/unload`, `/free` — управление моделями Ollama и VRAM.
-- `/config`, `/status`, `/system [текст]`, `/think [low|medium|high]`, `/stats` — настройки сессии и режима.
+- `/config`, `/status`, `/system [текст]`, `/think [on|off|low|medium|high]`, `/stats` — настройки сессии и режима.
 - `/new`, `/clear`, `/undo`, `/retry`, `/cls` — управление историей диалога и экраном.
 - `/tools`, `/workspace <путь>`, `/testpy`, `/agy <задача>` — инструменты, локальный запуск Python и эскалация.
 - `/memory [all]`, `/forget <текст>` — просмотр и удаление фактов долговременной памяти.
