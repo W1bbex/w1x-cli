@@ -81,8 +81,19 @@ def _exact_int_root(value: int, degree: int) -> int | None:
     return None
 
 
+def _approx_decimal_digits(value: int) -> int:
+    """Upper-safe decimal digit count without materializing huge base-10 strings."""
+    abs_val = abs(value)
+    if abs_val == 0:
+        return 1
+    return int(abs_val.bit_length() * 0.3010299956639812) + 1
+
+
 def _check_fraction_magnitude(val: Fraction) -> None:
-    if len(str(abs(val.numerator))) > _MAX_FRACTION_DIGITS or len(str(val.denominator)) > _MAX_FRACTION_DIGITS:
+    if (
+        _approx_decimal_digits(val.numerator) > _MAX_FRACTION_DIGITS
+        or _approx_decimal_digits(val.denominator) > _MAX_FRACTION_DIGITS
+    ):
         raise ValueError("Слишком большой порядок результата")
 
 
@@ -107,6 +118,8 @@ def _decimal_power_with_exact_flags(
     ctx = decimal.getcontext()
     ctx.flags[decimal.Inexact] = False
     ctx.flags[decimal.Rounded] = False
+    if base == 0 and exponent == 0:
+        return Decimal(1 if sign >= 0 else -1), inputs_exact
     mag_dec = base ** exponent
     result_dec = -mag_dec if sign < 0 else mag_dec
     _check_decimal_magnitude(result_dec)
@@ -120,7 +133,7 @@ def _decimal_power_with_exact_flags(
 
 def _check_fraction_pow_est(num: int, den: int, exp_int: int) -> None:
     if (num > 1 or den > 1) and abs(exp_int) > 10:
-        est_log = max(len(str(num)), len(str(den))) * abs(exp_int)
+        est_log = max(_approx_decimal_digits(num), _approx_decimal_digits(den)) * abs(exp_int)
         if est_log > _MAX_FRACTION_DIGITS:
             raise ValueError("Слишком большой порядок результата")
 
@@ -174,10 +187,20 @@ def _eval_rational_power(
             _check_fraction_magnitude(abs_res)
             return (-abs_res if result_sign < 0 else abs_res), inputs_exact
 
+    ctx = decimal.getcontext()
+    ctx.flags[decimal.Inexact] = False
+    ctx.flags[decimal.Rounded] = False
+    dec_left = abs(_to_decimal(left))
+    dec_right = _to_decimal(right)
+    conversion_exact = (
+        inputs_exact
+        and not ctx.flags[decimal.Inexact]
+        and not ctx.flags[decimal.Rounded]
+    )
     return _decimal_power_with_exact_flags(
-        abs(_to_decimal(left)),
-        _to_decimal(right),
-        inputs_exact=inputs_exact,
+        dec_left,
+        dec_right,
+        inputs_exact=conversion_exact,
         sign=result_sign,
     )
 
@@ -249,14 +272,30 @@ def _eval_decimal_binop(
     return res_dec, res_exact
 
 
+def _decimal_literal_to_fraction(raw: str) -> Fraction:
+    try:
+        dec = Decimal(raw)
+    except decimal.InvalidOperation as err:
+        raise ValueError("Некорректный числовой литерал") from err
+    if not dec.is_finite():
+        raise ValueError("Слишком большой порядок результата")
+    if dec != 0 and abs(dec.adjusted()) > _MAX_FRACTION_DIGITS:
+        raise ValueError("Слишком большой порядок результата")
+    frac = Fraction(dec)
+    _check_fraction_magnitude(frac)
+    return frac
+
+
 def _eval_numeric_constant(node: ast.Constant, source: str) -> tuple[Fraction, bool]:
     if isinstance(node.value, int):
-        return Fraction(node.value), True
+        val = Fraction(node.value)
+        _check_fraction_magnitude(val)
+        return val, True
     if source:
         segment = ast.get_source_segment(source, node)
         if segment:
-            return Fraction(Decimal(segment.strip().replace("_", ""))), True
-    return Fraction(Decimal(str(node.value))), True
+            return _decimal_literal_to_fraction(segment.strip().replace("_", "")), True
+    return _decimal_literal_to_fraction(str(node.value)), True
 
 
 def _eval_binary_node(node: ast.BinOp, source: str) -> tuple[Fraction | Decimal, bool]:
@@ -409,7 +448,7 @@ def previous_math_expression(messages: Sequence[ChatMessage]) -> str | None:
     for message in reversed(messages):
         if message.get("role") != "user":
             continue
-        expression = parse_math_request(message.get("content", ""))
+        expression = parse_math_request(str(message.get("content") or ""))
         if expression:
             return expression
     return None

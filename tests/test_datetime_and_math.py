@@ -412,3 +412,15 @@ def test_parse_math_request_rejects_dates_phones_and_extra_words():
     ]
     assert w1x_math.previous_math_expression(history) == "10 + 20"
     assert w1x_math.previous_math_expression([{"role": "assistant", "content": "2+2"}]) is None
+    assert w1x_math.previous_math_expression([{"role": "user", "content": None}]) is None  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize("expr", ["1e999999", "1e-999999", "1e2501", "1e99999999"])
+def test_math_rejects_huge_decimal_exponents_before_fraction_materialization(expr):
+    res = calculate_expression(expr)
+    assert res.startswith("Ошибка вычисления: ValueError: Слишком большой порядок")
+
+
+def test_math_zero_power_zero_decimal_and_rational_power_exactness():
+    assert calculate_expression("(2**0.5 - 2**0.5) ** 0") == "≈ 1"
+    assert calculate_expression("0 ** 0") == "1"
