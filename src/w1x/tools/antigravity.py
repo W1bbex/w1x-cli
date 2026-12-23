@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -15,22 +14,37 @@ from typing import Any
 
 from .. import config
 from ..types import ChatMessage
+from .subprocess_utils import communicate_bounded, kill_process_tree
 
-_SECRET_PATTERNS = [
-    re.compile(
-        r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization)\b"
-        r"\s*[:=]\s*(?:bearer\s+)?([^\s,;]{8,})"
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"),
+        r"\1[СЕКРЕТ СКРЫТ]@",
     ),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"\b(?:sk|ghp|github_pat)[_-][A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----"),
+    (
+        re.compile(r"(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|secret|password|sig)=)([^&#\s]+)"),
+        r"\1[СЕКРЕТ СКРЫТ]",
+    ),
+    (
+        re.compile(
+            r"""(?i)((?:[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|authorization))"""
+            r"""["']?\s*[:=]\s*(?:bearer\s+)?["']?)([^\s,;"'}{)\]]{8,})"""
+        ),
+        r"\1[СЕКРЕТ СКРЫТ]",
+    ),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[СЕКРЕТ СКРЫТ]"),
+    (re.compile(r"\b(?:sk|ghp|github_pat)[_-][A-Za-z0-9_-]{16,}\b"), "[СЕКРЕТ СКРЫТ]"),
+    (
+        re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----"),
+        "[СЕКРЕТ СКРЫТ]",
+    ),
 ]
 
 
 def redact_secrets(text: str) -> str:
     redacted = str(text)
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub("[СЕКРЕТ СКРЫТ]", redacted)
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
     return redacted
 
 
@@ -98,32 +112,7 @@ def agy_cancellation_scope() -> Iterator[tuple[threading.Event, Callable[[], Non
 
 def _kill_process_tree(process: Any) -> None:
     """Terminate the agy process together with its child process tree."""
-    pid = getattr(process, "pid", None)
-    if os.name == "nt" and isinstance(pid, int) and pid > 0:
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
-    elif os.name != "nt" and isinstance(pid, int) and pid > 0:
-        try:
-            getpgid_fn = getattr(os, "getpgid", None)
-            killpg_fn = getattr(os, "killpg", None)
-            if callable(getpgid_fn) and callable(killpg_fn):
-                pgid = getpgid_fn(pid)
-                killpg_fn(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
-    try:
-        process.kill()
-    except OSError:
-        pass
+    kill_process_tree(process)
 
 
 def cancel_active_agy() -> None:
@@ -175,7 +164,7 @@ def prepare_agy_payload(task: str, context: str = "") -> PreparedAgyPayload:
     fixed_len = len(_AGY_HEADER) + len(task_prefix) + len(clean_task)
     ctx_overhead = len("Краткий контекст:\n\n\n")
     max_ctx_for_prompt = config.AGY_MAX_PROMPT_CHARS - fixed_len - ctx_overhead
-    if max_ctx_for_prompt <= 20:
+    if max_ctx_for_prompt <= 25:
         clean_context = ""
     elif clean_context and len(clean_context) > max_ctx_for_prompt:
         clean_context = "… [контекст сокращён]\n" + clean_context[-(max_ctx_for_prompt - 25):]
@@ -218,14 +207,26 @@ def _acquire_agy_cancel_event() -> tuple[threading.Event, bool]:
         return cancel_event, True
 
 
+def _safe_search_path() -> str:
+    raw_path = config.build_sanitized_subprocess_env({"PATH"}).get("PATH", "")
+    entries: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in {".", ".\\", "./"}:
+            continue
+        entries.append(cleaned)
+    return os.pathsep.join(entries)
+
+
 def _resolve_agy_executable(cancel_event: threading.Event) -> tuple[str | None, AgyResult | None]:
-    executable = shutil.which("agy")
+    safe_path = _safe_search_path()
+    executable = shutil.which("agy", path=safe_path) if safe_path else None
     if cancel_event.is_set():
         return None, AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
     if not executable:
         return None, AgyResult(ok=False, error="команда agy не найдена в PATH.")
     if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
-        native_exe = shutil.which("agy.exe")
+        native_exe = shutil.which("agy.exe", path=safe_path) if safe_path else None
         if cancel_event.is_set():
             return None, AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
         if native_exe and not native_exe.lower().endswith((".cmd", ".bat")):
@@ -245,28 +246,42 @@ def _spawn_and_register_agy(
     prompt: str,
     popen_kwargs: dict[str, Any],
     cancel_event: threading.Event,
-) -> subprocess.Popen[str] | None:
+) -> subprocess.Popen[Any] | None:
     with _AGY_STATE.lock:
         if cancel_event.is_set() or _AGY_STATE.cancelled:
             return None
-        process = subprocess.Popen([executable, "-p", prompt], **popen_kwargs)
+    process = subprocess.Popen([executable, "-p", prompt], **popen_kwargs)
+    should_kill = False
+    with _AGY_STATE.lock:
         if cancel_event.is_set() or _AGY_STATE.cancelled:
-            _kill_process_tree(process)
-            return None
-        _AGY_STATE.active_process = process
-        return process
+            should_kill = True
+        else:
+            _AGY_STATE.active_process = process
+    if should_kill:
+        _kill_process_tree(process)
+        return None
+    return process
 
 
-def _cleanup_agy_process(process: subprocess.Popen[str] | None) -> None:
+def _cleanup_agy_process(process: subprocess.Popen[Any] | None) -> None:
     if process is not None and process.poll() is None:
         try:
             _kill_process_tree(process)
-            process.communicate(timeout=2)
+            process.wait(timeout=2)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     with _AGY_STATE.lock:
         if process is not None and _AGY_STATE.active_process is process:
             _AGY_STATE.active_process = None
+
+
+def _is_agy_cancelled(cancel_event: threading.Event) -> bool:
+    with _AGY_STATE.lock:
+        return cancel_event.is_set() or _AGY_STATE.cancelled
+
+
+_AGY_MAX_STDOUT_BYTES = 256_000
+_AGY_MAX_STDERR_BYTES = 64_000
 
 
 def _run_agy_subprocess(
@@ -276,14 +291,11 @@ def _run_agy_subprocess(
 ) -> tuple[str, str, int] | AgyResult:
     safe_environment = config.build_sanitized_subprocess_env(_AGY_ALLOWED_ENV_NAMES)
     with tempfile.TemporaryDirectory(prefix="w1x-agy-", ignore_cleanup_errors=True) as temp_dir:
-        process: subprocess.Popen[str] | None = None
+        process: subprocess.Popen[Any] | None = None
         popen_kwargs: dict[str, Any] = {
             "cwd": temp_dir,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
             "env": safe_environment,
             "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
         }
@@ -293,17 +305,26 @@ def _run_agy_subprocess(
             process = _spawn_and_register_agy(executable, prompt, popen_kwargs, cancel_event)
             if process is None:
                 return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
-            stdout, stderr = process.communicate(timeout=config.AGY_TIMEOUT_SECONDS)
-            return (stdout or "").strip(), (stderr or "").strip(), process.returncode
-        except subprocess.TimeoutExpired:
-            if process is not None:
-                _kill_process_tree(process)
-                try:
-                    process.communicate(timeout=2)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
-            return AgyResult(ok=False, error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.")
+            result = communicate_bounded(
+                process,
+                timeout=config.AGY_TIMEOUT_SECONDS,
+                max_stdout_bytes=_AGY_MAX_STDOUT_BYTES,
+                max_stderr_bytes=_AGY_MAX_STDERR_BYTES,
+                stdout_keep="head",
+                stderr_keep="tail",
+            )
+            if _is_agy_cancelled(cancel_event):
+                return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
+            if result.timed_out:
+                return AgyResult(
+                    ok=False,
+                    error=f"Antigravity не ответила за {config.AGY_TIMEOUT_SECONDS} секунд.",
+                )
+            rc = 1 if result.returncode is None else result.returncode
+            return result.stdout.strip(), result.stderr.strip(), rc
         except (OSError, PermissionError) as error:
+            if _is_agy_cancelled(cancel_event):
+                return AgyResult(ok=False, error="Antigravity отменена пользователем.", cancelled=True)
             return AgyResult(ok=False, error=f"не удалось запустить agy: {error}")
         finally:
             _cleanup_agy_process(process)
@@ -317,7 +338,7 @@ def _format_agy_output(output: str, error_text: str, return_code: int, *, trimme
                 ok=False,
                 error="Antigravity запросила запрещённое действие; доступ не выдан.",
             )
-        details = redact_secrets((error_text or output or "без описания")[-1200:])
+        details = redact_secrets(error_text or output or "без описания")[-1200:]
         return AgyResult(ok=False, error=f"agy завершилась с кодом {return_code}: {details}")
     if not output:
         return AgyResult(ok=False, error="Antigravity не вернула текст.")
@@ -383,11 +404,16 @@ _AGY_NEGATION_VERB_PATTERN = (
     r"обрат(?:и|ите|ить)(?:ся)?|"
     r"ask|escalate|delegate|send|use)"
 )
+_AGY_FILLER_WORDS = (
+    r"(?:это|эту|этот|файл|файлы|данные|логи|код|проект|текст|"
+    r"задачу|вопрос|проблему|пожалуйста|плиз|у|в|к|на|через|случайно|"
+    r"to|this|the|that|file|code|data|please|in|with|via)"
+)
 _AGY_NEGATION_RE = re.compile(
-    rf"\bне(?:\s+(?:надо|нужно|стоит))?\s+{_AGY_NEGATION_VERB_PATTERN}"
-    rf"(?:[\s,]+(?:это|эту|этот|задачу|вопрос|проблему|код|у|в|к|на|через|случайно|to|this)){{0,4}}"
-    rf"\s+{_AGY_TARGET_PATTERN}\b"
-    rf"|\b(?:без|не\s+(?:через|в|к|у|для)|избегай(?:те)?)\s+{_AGY_TARGET_PATTERN}\b"
+    rf"\b(?:не(?:\s+(?:надо|нужно|стоит))?|don't|dont|do\s+not|never)\s+{_AGY_NEGATION_VERB_PATTERN}"
+    rf"(?:[\s,]+{_AGY_FILLER_WORDS}){{0,6}}"
+    rf"[\s,]+{_AGY_TARGET_PATTERN}\b"
+    rf"|\b(?:без|не\s+(?:через|в|к|у|для)|избегай(?:те)?|without|no)\s+{_AGY_TARGET_PATTERN}\b"
 )
 _AGY_IMPERATIVE_VERB_PATTERN = (
     r"(?:(?:передай|эскалируй|спроси|отдай|отправь|перенаправь|делегируй|подключи|вызови)(?:те)?|"
@@ -400,15 +426,18 @@ _AGY_EXPLICIT_REQUEST_RE = re.compile(
 )
 
 
+def _normalize_agy_prompt(text: str) -> str:
+    return " ".join(text.replace("’", "'").casefold().split())
+
+
 def is_agy_declined_in_text(text: str) -> bool:
     """Detect an explicit user refusal to escalate to Antigravity."""
-    normalized = " ".join(text.casefold().split())
-    return bool(_AGY_NEGATION_RE.search(normalized))
+    return bool(_AGY_NEGATION_RE.search(_normalize_agy_prompt(text)))
 
 
 def is_explicit_agy_request(text: str) -> bool:
     """Detect an explicit user request to escalate to Antigravity."""
-    normalized = " ".join(text.casefold().split())
+    normalized = _normalize_agy_prompt(text)
     if _AGY_NEGATION_RE.search(normalized):
         return False
     return bool(_AGY_EXPLICIT_REQUEST_RE.search(normalized))
@@ -440,9 +469,10 @@ def recent_context_for_agy(messages: Sequence[ChatMessage]) -> str:
     skip_next_assistant = False
     for message in messages:
         role = message.get("role")
-        content = message.get("content", "")
+        raw_content = message.get("content")
+        content = "" if raw_content is None else str(raw_content)
         if role == "user":
-            if message.get("allow_antigravity") is False or is_agy_declined_in_text(str(content)):
+            if message.get("allow_antigravity") is False or is_agy_declined_in_text(content):
                 skip_next_assistant = True
                 continue
             skip_next_assistant = False
@@ -452,4 +482,4 @@ def recent_context_for_agy(messages: Sequence[ChatMessage]) -> str:
                 skip_next_assistant = False
                 continue
             recent.append(f"assistant: {content}")
-    return "\n".join(recent[-3:])[-1200:]
+    return redact_secrets("\n".join(recent[-3:]))[-1200:]

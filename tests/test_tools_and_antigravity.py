@@ -53,7 +53,7 @@ def test_ask_antigravity_kills_process_before_tempdir_cleanup_on_timeout(tmp_pat
             self._killed = True
             events.append("killed")
 
-    monkeypatch.setattr(antigravity.shutil, "which", lambda name: "C:/fake/agy.exe")
+    monkeypatch.setattr(antigravity.shutil, "which", lambda name, **_kw: "C:/fake/agy.exe")
     monkeypatch.setattr(antigravity.tempfile, "TemporaryDirectory", FakeTempDir)
     monkeypatch.setattr(antigravity.subprocess, "Popen", lambda *a, **kw: FakeProcess())
 
@@ -113,7 +113,7 @@ def test_ask_antigravity_allows_permission_denied_in_successful_output(monkeypat
         def poll(self):
             return self.returncode
 
-    monkeypatch.setattr(antigravity.shutil, "which", lambda cmd: "agy")
+    monkeypatch.setattr(antigravity.shutil, "which", lambda cmd, **_kw: "agy")
 
     # 1. Successful run mentioning permission denied in text explanation
     monkeypatch.setattr(
@@ -180,7 +180,7 @@ def test_ask_antigravity_cancel_during_communicate_returns_cancel_message(monkey
         def kill(self):
             pass
 
-    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.exe")
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _, **_kw: "C:/fake/agy.exe")
     monkeypatch.setattr(antigravity.subprocess, "Popen", lambda *a, **kw: FakeProc())
     monkeypatch.setattr(antigravity, "_kill_process_tree", lambda _p: None)
 
@@ -230,7 +230,7 @@ def test_ask_antigravity_early_cancel_during_which_prevents_popen(monkeypatch):
     popen_calls: list[object] = []
     worker_results: list[str] = []
 
-    def slow_which(_cmd: str) -> str:
+    def slow_which(_cmd: str, **_kw) -> str:
         entered_which.set()
         assert cancel_issued.wait(timeout=2.0)
         return "C:/fake/agy.exe"
@@ -342,3 +342,102 @@ def test_prepare_agy_payload_truncation_and_format_output_fence_repair():
     assert res.ok is True
     assert res.text.count("```") % 2 == 0
     assert "обрезан по лимиту" in res.text
+
+
+def test_redact_secrets_covers_env_json_urls_and_runs_before_truncation():
+    samples = [
+        ("GITHUB_TOKEN=abcdefghijklmnop", "abcdefghijklmnop"),
+        ("bot_token=1234567890:ABCdefGHIjklMNOpqrSTUvwxYZ123456789", "ABCdefGHIjklMNOpqrSTUvwxYZ"),
+        ("DB_PASSWORD=supersecretpassword", "supersecretpassword"),
+        ('{"api_key": "abcdefghijkl1234"}', "abcdefghijkl1234"),
+        ("http://user:secretpass@proxy.local:8080", "secretpass"),
+        ("https://api.example.com?key=abcdefghijkl1234", "abcdefghijkl1234"),
+    ]
+    for raw, secret in samples:
+        redacted = antigravity.redact_secrets(raw)
+        assert secret not in redacted, raw
+        assert "[СЕКРЕТ СКРЫТ]" in redacted, raw
+
+    ctx_messages = [
+        {"role": "user", "content": "token=" + ("A" * 1250) + " " + ("x" * 1190)},
+        {"role": "assistant", "content": None},
+    ]
+    ctx = antigravity.recent_context_for_agy(ctx_messages)
+    assert "A" * 20 not in ctx
+    assert "None" not in ctx
+
+    err_res = antigravity._format_agy_output("", "token=" + ("Z" * 1300), 1, trimmed=False)
+    assert err_res.ok is False
+    assert "Z" * 20 not in err_res.error
+    assert "[СЕКРЕТ СКРЫТ]" in err_res.error
+
+
+def test_agy_negation_handles_english_and_russian_filler_words():
+    declined_samples = [
+        "don't ask agy about this",
+        "don’t ask agy",
+        "do not escalate to antigravity",
+        "не используй, пожалуйста, antigravity",
+        "не передавай этот файл в antigravity",
+    ]
+    for prompt in declined_samples:
+        assert antigravity.is_agy_declined_in_text(prompt) is True, prompt
+        assert antigravity.is_explicit_agy_request(prompt) is False, prompt
+        assert antigravity.should_auto_escalate(prompt) is False, prompt
+
+
+def test_safe_search_path_strips_cwd_and_spawn_releases_lock_during_popen(monkeypatch):
+    import os
+
+    monkeypatch.setenv("PATH", f".{os.pathsep}{os.pathsep}./{os.pathsep}C:\\bin")
+    safe_path = antigravity._safe_search_path()
+    parts = safe_path.split(os.pathsep)
+    assert "." not in parts
+    assert "./" not in parts
+    assert "" not in parts
+    assert "C:\\bin" in parts
+
+    lock_held_during_popen: list[bool] = []
+
+    class DummyProc:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    def fake_popen(*_a, **_kw):
+        acquired = antigravity._AGY_STATE.lock.acquire(blocking=False)
+        lock_held_during_popen.append(not acquired)
+        if acquired:
+            antigravity._AGY_STATE.lock.release()
+        return DummyProc()
+
+    import threading
+
+    monkeypatch.setattr(antigravity.subprocess, "Popen", fake_popen)
+    antigravity.reset_agy_state()
+    proc = antigravity._spawn_and_register_agy("agy.exe", "hi", {}, threading.Event())
+    assert proc is not None
+    assert lock_held_during_popen == [False]
+    antigravity.reset_agy_state()
+
+
+def test_python_runner_sanitizes_env_and_caps_output(monkeypatch):
+    monkeypatch.setenv("W1X_TEST_SECRET_ENV", "top-secret-value")
+    out = python_runner.execute_python_code(
+        "import os; print(os.environ.get('W1X_TEST_SECRET_ENV', 'MISSING'))",
+        "check env isolation",
+        inputs=None,  # type: ignore[arg-type]
+        confirm_fn=lambda _c, _p, inp: isinstance(inp, str),
+    )
+    assert "Код завершения: 0" in out
+    assert "MISSING" in out
+    assert "top-secret-value" not in out
+
+    spam = python_runner.execute_python_code(
+        "print('x' * 200000)",
+        "check bounded output",
+        confirm_fn=lambda _c, _p, _i: True,
+    )
+    assert "вывод обрезан" in spam
+    assert len(spam) < 13_000
