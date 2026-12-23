@@ -101,9 +101,13 @@ jobs:
       - name: Check distribution metadata
         run: twine check dist/*
 
-      - name: Verify wheel contents
+      - name: Verify wheel contents and smoke test
         shell: python
         run: |
+          import os
+          import subprocess
+          import tempfile
+          import venv
           import zipfile
           from pathlib import Path
 
@@ -111,14 +115,26 @@ jobs:
           if len(wheels) != 1:
               raise SystemExit(f"Expected 1 wheel in dist/, found {wheels}")
 
-          required = {"w1x/py.typed", "w1x/ui/app.py"}
+          required = {"w1x/py.typed", "w1x/ui/app.py", "w1x/ui/testpy_runner.py"}
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
           missing = sorted(required - names)
           if missing:
               raise SystemExit(f"Wheel {wheels[0].name} is missing required files: {missing}")
 
-          print(f"Wheel contents verified: {wheels[0].name}")
+          with tempfile.TemporaryDirectory(prefix="w1x-pub-smoke-") as tmp:
+              tmp_path = Path(tmp)
+              venv_dir = tmp_path / "venv"
+              venv.EnvBuilder(with_pip=True).create(str(venv_dir))
+              scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              vpy = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+              w1x_bin = scripts_dir / ("w1x.exe" if os.name == "nt" else "w1x")
+              subprocess.run([str(vpy), "-m", "pip", "install", str(wheels[0].resolve())], check=True)
+              subprocess.run([str(w1x_bin), "--version"], check=True, cwd=str(tmp_path))
+              subprocess.run([str(w1x_bin), "--help"], check=True, cwd=str(tmp_path))
+              subprocess.run([str(vpy), "-m", "w1x", "--version"], check=True, cwd=str(tmp_path))
+
+          print(f"Wheel contents and smoke test verified: {wheels[0].name}")
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -130,6 +146,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    environment: pypi
     timeout-minutes: 10
     permissions:
       id-token: write

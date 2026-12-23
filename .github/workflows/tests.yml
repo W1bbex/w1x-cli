@@ -97,6 +97,7 @@ jobs:
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         env:
           GIST_SECRET: ${{ secrets.GIST_SECRET }}
+          JOB_STATUS: ${{ job.status }}
         shell: python
         run: |
           import json
@@ -121,11 +122,18 @@ jobs:
           skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
           failed = failures + errors
           passed = max(0, total - failed - skipped)
+          job_ok = os.environ.get("JOB_STATUS", "") == "success"
+          is_green = job_ok and failed == 0 and total > 0
+          message = (
+              f"{passed} passed"
+              if is_green
+              else (f"{passed} passed, {failed} failed" if failed > 0 else "failed")
+          )
           payload = {
               "schemaVersion": 1,
               "label": "tests",
-              "message": f"{passed} passed" if failed == 0 else f"{passed} passed, {failed} failed",
-              "color": "22C55E" if failed == 0 else "EF4444",
+              "message": message,
+              "color": "22C55E" if is_green else "EF4444",
           }
           req = urllib.request.Request(
               "https://api.github.com/gists/459f378489d53b17ac5961f94e7a5184",
