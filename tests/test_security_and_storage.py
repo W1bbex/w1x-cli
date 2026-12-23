@@ -119,7 +119,7 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
         lambda: (config.DEFAULT_SYSTEM_PROMPT, [{"role": "system", "content": "sys"}], False),
     )
     monkeypatch.setattr(app, "migrate_explicit_memory", lambda _: 0)
-    monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
+    monkeypatch.setattr(app, "save_current_chat_with_result", lambda sp, msgs, **_kw: saved_calls.append((sp, list(msgs))) or True)
     monkeypatch.setattr(commands.chat_store, "save_current_chat_with_result", lambda sp, msgs, **_kw: saved_calls.append((sp, list(msgs))))
     monkeypatch.setattr(app, "print_header", lambda _: None)
     monkeypatch.setattr(app, "shutdown", lambda: None)
@@ -142,7 +142,6 @@ def test_interactive_chat_skips_overwrite_when_chat_load_fails(tmp_path, monkeyp
         "/new",
         "второй вопрос",
     ])
-    monkeypatch.setattr(app, "save_current_chat", lambda sp, msgs: saved_calls.append((sp, list(msgs))) or True)
 
     def _next_input() -> str:
         try:
@@ -199,7 +198,7 @@ def test_antigravity_redacts_bearer_stderr(monkeypatch):
         captured_cmds.append(cmd)
         return FakeProc()
 
-    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "C:/fake/agy.exe")
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _, **_kw: "C:/fake/agy.exe")
     monkeypatch.setattr(antigravity.subprocess, "Popen", fake_popen)
 
     res = antigravity.ask_antigravity("Header Authorization: Bearer supersecret_jwt_token_value")
@@ -214,7 +213,7 @@ def test_antigravity_rejects_cmd_bat_wrappers_on_windows(monkeypatch):
     monkeypatch.setattr(
         antigravity.shutil,
         "which",
-        lambda cmd: "C:/fake/agy.cmd" if cmd == "agy" else None,
+        lambda cmd, **_kw: "C:/fake/agy.cmd" if cmd == "agy" else None,
     )
     called = False
 
@@ -476,7 +475,7 @@ def test_chat_store_preserves_unsupported_version_and_forks_after_quarantine(tmp
     assert len(msgs) == 1
     assert json.loads(chat_file.read_text(encoding="utf-8"))["version"] == 2
 
-    # P2-28: after quarantining a corrupted file, concurrent save from another window must trigger fork
+    # After quarantining a corrupted file, concurrent save from another window must trigger fork
     chat_file.write_text("{corrupt json", encoding="utf-8")
     _, _, ok_quarantined = chat_store.load_current_chat_with_status()
     assert ok_quarantined is True

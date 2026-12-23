@@ -54,25 +54,43 @@ def _is_private_identifier(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
+def _check_private_import_node(rel: str, node: ast.AST, violations: list[str]) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            top = alias.name.split(".", 1)[0]
+            if top not in INTERNAL_PACKAGES:
+                continue
+            for seg in alias.name.split("."):
+                if seg and _is_private_identifier(seg) and (rel, seg) not in PRIVATE_MODULE_IMPORT_ALLOWLIST:
+                    violations.append(f"{rel}:{node.lineno} imports private module {seg}")
+        return
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+            violations.append(f"{rel}:{node.lineno} uses dynamic __import__")
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+            violations.append(f"{rel}:{node.lineno} uses dynamic importlib.import_module")
+        return
+    if not isinstance(node, ast.ImportFrom):
+        return
+    mod = node.module or ""
+    top = mod.split(".", 1)[0]
+    if node.level == 0 and top not in INTERNAL_PACKAGES:
+        return
+    for seg in mod.split("."):
+        if seg and _is_private_identifier(seg) and (rel, seg) not in PRIVATE_MODULE_IMPORT_ALLOWLIST:
+            violations.append(f"{rel}:{node.lineno} imports from private module {seg}")
+    for alias in node.names:
+        if _is_private_identifier(alias.name):
+            violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+
+
 def test_no_cross_module_private_imports() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
         rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom):
-                continue
-            mod = node.module or ""
-            top = mod.split(".", 1)[0]
-            if node.level == 0 and top not in INTERNAL_PACKAGES:
-                continue
-            for seg in mod.split("."):
-                if seg and _is_private_identifier(seg) and (rel, seg) not in PRIVATE_MODULE_IMPORT_ALLOWLIST:
-                    violations.append(f"{rel}:{node.lineno} imports from private module {seg}")
-            for alias in node.names:
-                name = alias.name
-                if _is_private_identifier(name):
-                    violations.append(f"{rel}:{node.lineno} imports {name}")
+            _check_private_import_node(rel, node, violations)
     assert not violations, f"Cross-module private imports found: {violations}"
 
 
@@ -96,18 +114,35 @@ def test_env_reads_confined_to_config() -> None:
         if rel in ENV_READ_ALLOWLIST:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        os_aliases: set[str] = {"os"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in {"os", "posix", "nt"}:
+                        os_aliases.add(alias.asname or alias.name)
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
-                and node.value.id == "os"
-                and node.attr in {"environ", "getenv"}
+                and node.value.id in os_aliases
+                and node.attr in {"environ", "getenv", "getenvb"}
             ):
-                violations.append(f"{rel}:{node.lineno} uses os.{node.attr}")
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+                violations.append(f"{rel}:{node.lineno} uses {node.value.id}.{node.attr}")
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in os_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in {"environ", "getenv", "getenvb"}
+            ):
+                violations.append(f"{rel}:{node.lineno} uses getattr({node.args[0].id}, {node.args[1].value!r})")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in {"os", "posix", "nt"}:
                 for alias in node.names:
-                    if alias.name in {"environ", "getenv"}:
-                        violations.append(f"{rel}:{node.lineno} imports {alias.name} from os")
+                    if alias.name in {"environ", "getenv", "getenvb"}:
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name} from {node.module}")
     assert not violations, f"os.environ/getenv outside config: {violations}"
 
 
