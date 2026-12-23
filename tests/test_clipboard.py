@@ -135,6 +135,7 @@ def test_win32_copy_to_clipboard_unicode_and_emojis(monkeypatch):
     fake_kernel32 = SimpleNamespace(
         GlobalAlloc=FakeFn(global_alloc),
         GlobalLock=FakeFn(global_lock),
+        GlobalSize=FakeFn(lambda handle_id: len(allocs[handle_id]) if handle_id in allocs else 0),
         GlobalUnlock=FakeFn(lambda _h: 1),
         GlobalFree=FakeFn(global_free),
     )
@@ -317,6 +318,7 @@ def test_win32_read_clipboard_edge_guards(monkeypatch):
         )
         kernel32 = SimpleNamespace(
             GlobalLock=FakeFn(lambda _h: lock_ptr),
+            GlobalSize=FakeFn(lambda _h: 0),
             GlobalUnlock=FakeFn(lambda _h: 1),
         )
         return SimpleNamespace(user32=user32, kernel32=kernel32)
@@ -331,3 +333,18 @@ def test_win32_read_clipboard_edge_guards(monkeypatch):
     assert clipboard._read_clipboard_win32() == ""
     monkeypatch.setattr(ctypes, "windll", object(), raising=False)
     assert clipboard._read_clipboard_win32() is None
+
+    unterminated = ctypes.create_string_buffer("ABCDE".encode("utf-16-le"), 10)
+    unterm_user32 = SimpleNamespace(
+        IsClipboardFormatAvailable=FakeFn(lambda _f: 1),
+        OpenClipboard=FakeFn(lambda _h: 1),
+        GetClipboardData=FakeFn(lambda _f: 42),
+        CloseClipboard=FakeFn(lambda: 1),
+    )
+    unterm_kernel32 = SimpleNamespace(
+        GlobalLock=FakeFn(lambda _h: ctypes.addressof(unterminated)),
+        GlobalSize=FakeFn(lambda _h: 6),
+        GlobalUnlock=FakeFn(lambda _h: 1),
+    )
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=unterm_user32, kernel32=unterm_kernel32), raising=False)
+    assert clipboard._read_clipboard_win32() == "ABC"

@@ -2,7 +2,6 @@
 
 
 import os
-import subprocess
 import sys
 import threading
 import types
@@ -19,28 +18,6 @@ from w1x.core import hardware, session
 from w1x.storage import memory
 from w1x.ui import catalog_ui, key_input, models_ui, prompts, terminal, testpy
 from w1x.ui.prompts import SlashCommandAutoSuggest, submit_message
-
-
-def _popen_via_run(run_fn):
-    real_popen = subprocess.Popen
-
-    class _FakePopen:
-        def __init__(self, arguments, **kwargs):
-            cur = subprocess.Popen
-            subprocess.Popen = real_popen
-            try:
-                completed = run_fn(arguments, **kwargs)
-            finally:
-                subprocess.Popen = cur
-            self.returncode = completed.returncode
-
-        def poll(self):
-            return self.returncode
-
-        def wait(self, timeout=None):
-            return self.returncode
-
-    return _FakePopen
 
 
 def test_ctrl_s_uses_session_state_undo_and_updates_last_response(monkeypatch):
@@ -113,7 +90,7 @@ def test_models_ui_handles_unicode_digits_pgdn_and_non_interactive_empty(monkeyp
 
     changed = models_ui.interactive_config_menu()
     assert changed is False
-    assert any("целое неотрицательное" in p for p in printed)
+    assert any("от 0 до 10080" in p for p in printed)
 
     many = [f"m{i}:4b" for i in range(15)]
     monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (many, None))

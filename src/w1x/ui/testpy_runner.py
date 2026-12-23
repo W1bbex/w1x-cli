@@ -150,10 +150,10 @@ def _function_requires_args(fn: Callable[..., Any]) -> bool:
 
 
 def invoke_default_entrypoint(parsed_tree: Any, global_scope: dict[str, Any]) -> None:
-    """Invoke the first zero-argument default entrypoint if not already called."""
+    """Invoke the first zero-argument default entrypoint if none are already called."""
+    if any(has_explicit_top_call(parsed_tree, ep) for ep in _DEFAULT_ENTRY_POINTS):
+        return
     for ep in _DEFAULT_ENTRY_POINTS:
-        if has_explicit_top_call(parsed_tree, ep):
-            return
         fn = global_scope.get(ep)
         if callable(fn) and not inspect.iscoroutinefunction(fn) and not _function_requires_args(fn):
             fn()

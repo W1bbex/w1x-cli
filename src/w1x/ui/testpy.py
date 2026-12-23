@@ -195,10 +195,10 @@ def run_interactive_python_test(
     log_file = temp_dir / "session_log.txt"
     exit_code_file = temp_dir / "exit_code.txt"
 
-    runner_code = Path(__file__).with_name("testpy_runner.py").read_text(encoding="utf-8")
     use_new_console = (sys.platform == "win32") if spawn_new_console is None else spawn_new_console
     creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if use_new_console else 0
     try:
+        runner_code = Path(__file__).with_name("testpy_runner.py").read_text(encoding="utf-8")
         script_file.write_text(code, encoding="utf-8")
         runner_file.write_text(runner_code, encoding="utf-8")
         _print_runner_intro()

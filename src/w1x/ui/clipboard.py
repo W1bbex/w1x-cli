@@ -37,6 +37,8 @@ def _read_clipboard_win32() -> str | None:
         user32.GetClipboardData.restype = wintypes.HANDLE
         kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalSize.restype = ctypes.c_size_t
         kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalUnlock.restype = wintypes.BOOL
 
@@ -52,6 +54,11 @@ def _read_clipboard_win32() -> str | None:
             if not text_ptr:
                 return ""
             try:
+                byte_size = int(kernel32.GlobalSize(handle) or 0)
+                if byte_size > 0:
+                    max_chars = byte_size // ctypes.sizeof(ctypes.c_wchar)
+                    raw_text = ctypes.wstring_at(text_ptr, max_chars)
+                    return raw_text.split("\x00", 1)[0]
                 return ctypes.wstring_at(text_ptr)
             finally:
                 kernel32.GlobalUnlock(handle)
