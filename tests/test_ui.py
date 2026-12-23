@@ -53,7 +53,7 @@ def test_interactive_config_context_tokens_invalid_warning(monkeypatch):
 
     models_ui.interactive_config_menu()
     assert not any("context_tokens" in cfg and cfg["context_tokens"] == 256 for cfg in saved_cfgs)
-    assert any("не менее 512" in msg for msg in captured)
+    assert any("от 512 до 262144" in msg for msg in captured)
 
 
 def test_handle_pull_cmd_variant_a_when_models_exist(monkeypatch):
@@ -62,12 +62,12 @@ def test_handle_pull_cmd_variant_a_when_models_exist(monkeypatch):
     wait_called = False
     wizard_called = False
 
-    def fake_catalog():
+    def fake_catalog(**_kw):
         nonlocal catalog_called
         catalog_called = True
         return "downloaded:7b"
 
-    def fake_wait():
+    def fake_wait(**_kw):
         nonlocal wait_called
         wait_called = True
 
@@ -112,11 +112,11 @@ def test_run_cli_oneshot_pull_routes_to_catalog_when_models_exist(monkeypatch):
     catalog_called = []
     wait_called = []
 
-    def fake_catalog():
+    def fake_catalog(**_kw):
         catalog_called.append(True)
         return "m:4b"
 
-    def fake_wait():
+    def fake_wait(**_kw):
         wait_called.append(True)
 
     monkeypatch.setattr(catalog_ui, "interactive_model_catalog", fake_catalog)
@@ -244,15 +244,17 @@ def test_choose_model_filters_placeholder_current(monkeypatch):
     assert chosen in fake_models
     assert chosen != "не выбрана"
 
-    # If user cancels wizard at custom/new model item, should fall back to default/first installed
+    # If user cancels catalog at custom/new model item, choose_model returns None (does not silently pick default)
+    catalog_called: list[bool] = []
     actions = iter(["DOWN", "DOWN", "ENTER"])
     monkeypatch.setattr(models_ui, "first_time_setup_wizard", lambda: None)
-    monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda: None)
-    monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda: None)
+    monkeypatch.setattr(models_ui, "interactive_model_catalog", lambda **_kw: catalog_called.append(True) or None)
+    monkeypatch.setattr(models_ui, "wait_for_download_queue", lambda **_kw: True)
     monkeypatch.setattr(models_ui, "poll_key_crossplatform", lambda: next(actions, "EXIT"))
     monkeypatch.setattr(models_ui.models_mod, "get_installed_models_with_status", lambda **_kw: (fake_models, None))
     fallback = models_ui.choose_model(current="не выбрана")
-    assert fallback in fake_models
+    assert catalog_called == [True]
+    assert fallback is None
 
 
 def test_rich_markup_escaping_prevents_markup_error(monkeypatch, tmp_path):
@@ -587,6 +589,16 @@ def test_first_time_setup_wizard_error_without_fallback_and_cancel(monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(catalog_ui.time, "sleep", raise_interrupt)
+    assert catalog_ui.first_time_setup_wizard() is None
+    assert saved == []
+
+    # Cancelled/failed wait_for_download_queue in the non-error branch must NOT mark default_model
+    monkeypatch.setattr(
+        catalog_ui.GLOBAL_PULL_MANAGER,
+        "get_task_snapshot",
+        lambda _name: {"status": "completed", "percentage": 100.0, "speed": "", "status_msg": "done", "error_msg": ""},
+    )
+    monkeypatch.setattr(catalog_ui, "wait_for_download_queue", lambda: False)
     assert catalog_ui.first_time_setup_wizard() is None
     assert saved == []
 

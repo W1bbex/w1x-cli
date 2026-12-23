@@ -5,6 +5,7 @@ import os
 import shutil
 import time
 from collections.abc import Sequence
+from typing import Any
 
 from prompt_toolkit.formatted_text import HTML
 from rich.live import Live
@@ -210,6 +211,8 @@ def _enqueue_status_message(res: str, model_name: str) -> str:
         return f"✓ {model_name} уже скачана"
     if res == "enqueued":
         return f"▶ {model_name} добавлена в очередь загрузки"
+    if res == "check_failed":
+        return "✗ Не удалось проверить установленные модели в Ollama"
     return ""
 
 
@@ -257,7 +260,7 @@ def _handle_catalog_enter(
         if not raw:
             return None, ""
         res = GLOBAL_PULL_MANAGER.enqueue(raw)
-        return (raw if res != "empty" else None), _enqueue_status_message(res, raw)
+        return (raw if res not in ("empty", "check_failed") else None), _enqueue_status_message(res, raw)
 
     model_name = chosen["name"]
     if classify_model_fit(chosen["vram_min"], chosen["size_gb"], hw) == "red":
@@ -265,7 +268,7 @@ def _handle_catalog_enter(
             return None, f"Загрузка {model_name} отменена"
 
     res = GLOBAL_PULL_MANAGER.enqueue(model_name)
-    return model_name, _enqueue_status_message(res, model_name)
+    return (model_name if res != "check_failed" else None), _enqueue_status_message(res, model_name)
 
 
 def _compute_catalog_page_size() -> int:
@@ -281,7 +284,10 @@ def _adjust_scroll_offset(cursor: int, scroll_offset: int, page_size: int) -> in
     return scroll_offset
 
 
-def _run_catalog_loop(live: Live, items: Sequence[CatalogItem], hw: HardwareInfo) -> str | None:
+def _run_catalog_loop(live: Live, items: Sequence[CatalogItem], hw: HardwareInfo, *, manager: Any | None = None) -> str | None:
+    if not items:
+        return None
+    active_mgr = GLOBAL_PULL_MANAGER if manager is None else manager
     cursor = 0
     scroll_offset = 0
     total = len(items)
@@ -289,7 +295,7 @@ def _run_catalog_loop(live: Live, items: Sequence[CatalogItem], hw: HardwareInfo
     last_selected_model: str | None = None
     page_size = _compute_catalog_page_size()
     last_render = time.monotonic()
-    init_active, init_pending = GLOBAL_PULL_MANAGER.active_and_pending_count()
+    init_active, init_pending = active_mgr.active_and_pending_count()
     was_queue_active = init_active > 0 or init_pending > 0
 
     with raw_terminal_mode():
@@ -314,7 +320,7 @@ def _run_catalog_loop(live: Live, items: Sequence[CatalogItem], hw: HardwareInfo
 
             scroll_offset = _adjust_scroll_offset(cursor, scroll_offset, page_size)
             now = time.monotonic()
-            active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
+            active_cnt, pending_cnt = active_mgr.active_and_pending_count()
             has_active = active_cnt > 0 or pending_cnt > 0
             if needs_render or (was_queue_active and not has_active) or (has_active and (now - last_render) >= 0.25):
                 live.update(_render_catalog(items, cursor, scroll_offset, page_size, hw, notification), refresh=True)
@@ -325,31 +331,28 @@ def _run_catalog_loop(live: Live, items: Sequence[CatalogItem], hw: HardwareInfo
     return last_selected_model
 
 
-def interactive_model_catalog() -> str | None:
+def interactive_model_catalog(*, pull_manager: Any | None = None) -> str | None:
     """Display the interactive model catalog with scrolling and download queue."""
+    active_mgr = GLOBAL_PULL_MANAGER if pull_manager is None else pull_manager
     hw = detect_hardware()
-    if hasattr(GLOBAL_PULL_MANAGER, "begin_tracking_session"):
-        GLOBAL_PULL_MANAGER.begin_tracking_session()
-    GLOBAL_PULL_MANAGER.refresh_installed()
+    if hasattr(active_mgr, "begin_tracking_session"):
+        active_mgr.begin_tracking_session()
+    active_mgr.refresh_installed()
     items = MODEL_CATALOG
     page_size = _compute_catalog_page_size()
     console.print()
     try:
-        with Live(
-            _render_catalog(items, 0, 0, page_size, hw, ""),
-            console=console,
-            auto_refresh=False,
-            transient=True,
-        ) as live:
-            return _run_catalog_loop(live, items, hw)
+        with Live(_render_catalog(items, 0, 0, page_size, hw, ""), console=console, auto_refresh=False, transient=True) as live:
+            return _run_catalog_loop(live, items, hw, manager=active_mgr)
     except KeyboardInterrupt:
         return None
 
 
-def _report_failed_downloads(watched_models: set[str]) -> bool:
+def _report_failed_downloads(watched_models: set[str], *, manager: Any | None = None) -> bool:
+    active_mgr = GLOBAL_PULL_MANAGER if manager is None else manager
     failed_models: list[tuple[str, str]] = []
     for model_name in sorted(watched_models):
-        snap = GLOBAL_PULL_MANAGER.get_task_snapshot(model_name)
+        snap = active_mgr.get_task_snapshot(model_name)
         if snap is not None and snap["status"] == "error":
             failed_models.append((model_name, snap["error_msg"] or "Сбой загрузки"))
     for model_name, err_msg in failed_models:
@@ -359,34 +362,31 @@ def _report_failed_downloads(watched_models: set[str]) -> bool:
     return not failed_models
 
 
-def wait_for_download_queue() -> bool:
+def wait_for_download_queue(*, pull_manager: Any | None = None) -> bool:
     """Wait until all active and queued model downloads complete."""
-    session_models = (
-        GLOBAL_PULL_MANAGER.get_session_enqueued()
-        if hasattr(GLOBAL_PULL_MANAGER, "get_session_enqueued")
-        else []
-    )
+    active_mgr = GLOBAL_PULL_MANAGER if pull_manager is None else pull_manager
+    session_models = active_mgr.get_session_enqueued() if hasattr(active_mgr, "get_session_enqueued") else []
     watched_models: set[str] = set(session_models)
-    active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
+    active_cnt, pending_cnt = active_mgr.active_and_pending_count()
     if active_cnt == 0 and pending_cnt == 0:
-        return _report_failed_downloads(watched_models)
+        return _report_failed_downloads(watched_models, manager=active_mgr)
 
     console.print(
         "\n[cyan]Ожидание завершения загрузок из каталога... (Ctrl+C — отменить ожидание фоновых задач)[/cyan]"
     )
     watched_models.update(
-        name for name, _ in GLOBAL_PULL_MANAGER.get_active_snapshots()
+        name for name, _ in active_mgr.get_active_snapshots()
     )
-    watched_models.update(GLOBAL_PULL_MANAGER.get_queued_models())
+    watched_models.update(active_mgr.get_queued_models())
 
     interrupted = False
     try:
         with Live(console=console, auto_refresh=False, transient=True) as live:
             while True:
-                active_cnt, pending_cnt = GLOBAL_PULL_MANAGER.active_and_pending_count()
+                active_cnt, pending_cnt = active_mgr.active_and_pending_count()
                 if active_cnt == 0 and pending_cnt == 0:
                     break
-                active_snapshots = GLOBAL_PULL_MANAGER.get_active_snapshots()
+                active_snapshots = active_mgr.get_active_snapshots()
                 for name, _ in active_snapshots:
                     watched_models.add(name)
                 active_str_parts = [
@@ -402,11 +402,11 @@ def wait_for_download_queue() -> bool:
         interrupted = True
         console.print("\n[yellow]Ожидание завершения загрузок прервано. Загрузки продолжаются в фоне.[/yellow]")
     finally:
-        GLOBAL_PULL_MANAGER.refresh_installed(force=True)
+        active_mgr.refresh_installed(force=True)
 
     if interrupted:
         return False
-    return _report_failed_downloads(watched_models)
+    return _report_failed_downloads(watched_models, manager=active_mgr)
 
 
 def first_time_setup_wizard() -> str | None:
@@ -460,7 +460,13 @@ def first_time_setup_wizard() -> str | None:
             if (name if ":" in name else f"{name}:latest") != norm_selected
         ]
         if completed_other:
+            failed_name = selected
             selected = sorted(completed_other)[0]
+            console.print(
+                f"[yellow]⚠ Не удалось скачать {escape_markup(failed_name)} "
+                f"({escape_markup(snap['error_msg'] or 'Сбой соединения')}). "
+                f"В качестве стартовой выбрана установленная модель {escape_markup(selected)}.[/yellow]"
+            )
         else:
             console.print(
                 Panel(
@@ -474,13 +480,14 @@ def first_time_setup_wizard() -> str | None:
             )
             return None
     else:
-        wait_for_download_queue()
+        if wait_for_download_queue() is False:
+            console.print(
+                f"[yellow]Загрузка {escape_markup(selected)} не завершена; "
+                "модель по умолчанию не изменена.[/yellow]"
+            )
+            return None
 
-    if not update_user_config(
-        {"default_model": selected},
-        load_fn=load_user_config_with_status,
-        save_fn=save_user_config,
-    ):
+    if not update_user_config({"default_model": selected}, load_fn=load_user_config_with_status, save_fn=save_user_config):
         console.print("[yellow]Предупреждение: модель скачана, но не удалось сохранить её как модель по умолчанию.[/yellow]")
     console.print(f"[bold green]✓ Стартовая модель {escape_markup(selected)} готова к работе![/bold green]")
     return selected

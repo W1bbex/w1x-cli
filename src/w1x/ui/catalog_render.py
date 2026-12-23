@@ -74,6 +74,8 @@ def render_catalog_header(
 
 def apply_catalog_nav(action: str, cursor: int, total: int, page_size: int) -> int | None:
     """Return updated cursor index for a navigation key action, or None if ignored."""
+    if total <= 0:
+        return None
     if action == "UP":
         return (cursor - 1) % total
     if action == "DOWN":

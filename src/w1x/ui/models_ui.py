@@ -237,11 +237,9 @@ def choose_model(current: str | None = None) -> str | None:
         if downloaded:
             save_last_model(downloaded)
             return downloaded
-        resolved_default = resolve_installed_model(default_model, models)
-        return resolved_default if resolved_default is not None else models[0]
+        return None
 
     chosen = models[picked_idx]
-    save_last_model(chosen)
     console.print(
         render_models_panel(
             models, picked_idx, active_in_vram, page_size=page_size, interactive=False
@@ -275,6 +273,7 @@ def _prompt_menu_int(
     *,
     key: str,
     min_value: int,
+    max_value: int,
     invalid_msg: str,
     success_fmt: str,
 ) -> None:
@@ -282,7 +281,7 @@ def _prompt_menu_int(
         val = secondary_session.prompt(HTML(prompt_label)).strip()
     except (KeyboardInterrupt, EOFError):
         return
-    if val.isascii() and val.isdigit() and int(val) >= min_value:
+    if val.isascii() and val.isdigit() and min_value <= int(val) <= max_value:
         num = int(val)
         if _persist_menu_setting({key: num}):
             console.print(success_fmt.format(num=num, chars=int(num * 3.5)))
@@ -324,7 +323,8 @@ def _handle_config_choice(choice: str, current_m: str, keep_mins: int, ctx_token
             f"<b><ansigreen>Минут удержания в VRAM [{keep_mins}] › </ansigreen></b>",
             key="keep_alive_minutes",
             min_value=0,
-            invalid_msg="[yellow]Введите целое неотрицательное число минут.[/yellow]",
+            max_value=10080,
+            invalid_msg="[yellow]Введите целое число минут от 0 до 10080.[/yellow]",
             success_fmt="[green]✓ Удержание в VRAM установлено: {num} мин.[/green]",
         )
         return False
@@ -335,7 +335,8 @@ def _handle_config_choice(choice: str, current_m: str, keep_mins: int, ctx_token
             f"<b><ansigreen>Размер контекста (токенов) [{ctx_tokens}] › </ansigreen></b>",
             key="context_tokens",
             min_value=512,
-            invalid_msg="[yellow]Размер контекста должен быть числом не менее 512 токенов.[/yellow]",
+            max_value=262144,
+            invalid_msg="[yellow]Размер контекста должен быть числом от 512 до 262144 токенов.[/yellow]",
             success_fmt="[green]✓ Размер контекста установлен: {num} токенов (~{chars} симв.)[/green]",
         )
         return False
