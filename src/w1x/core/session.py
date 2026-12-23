@@ -107,14 +107,6 @@ class SessionState:
             )
         return removed
 
-    def rollback_last_turn(self) -> None:
-        if self.messages and self.messages[-1].get("role") == "user":
-            self.messages.pop()
-        self.last_response = next(
-            (item["content"] for item in reversed(self.messages) if item.get("role") == "assistant"),
-            "",
-        )
-
 
 def persist_session_chat_with_status(
     system_prompt: str,
@@ -127,7 +119,14 @@ def persist_session_chat_with_status(
     if save_fn is not None:
         raw_result = save_fn(system_prompt, list(messages))
         if isinstance(raw_result, SaveChatResult):
-            return raw_result
+            conflict_path = raw_result.conflict_path
+            if conflict_path is None and consume_notice_fn is not None:
+                conflict_path = consume_notice_fn()
+            return SaveChatResult(
+                saved=raw_result.saved,
+                active_path=raw_result.active_path,
+                conflict_path=conflict_path,
+            )
         saved = bool(raw_result)
         conflict_path = consume_notice_fn() if consume_notice_fn is not None else None
         return SaveChatResult(
@@ -135,7 +134,16 @@ def persist_session_chat_with_status(
             active_path=conflict_path or chat_store.get_active_chat_path(),
             conflict_path=conflict_path,
         )
-    return chat_store.save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+    result = chat_store.save_current_chat_with_result(system_prompt, list(messages), consume_notice=True)
+    if result.conflict_path is None and consume_notice_fn is not None:
+        pending_conflict = consume_notice_fn()
+        if pending_conflict is not None:
+            return SaveChatResult(
+                saved=result.saved,
+                active_path=result.active_path,
+                conflict_path=pending_conflict,
+            )
+    return result
 
 
 def persist_session_chat(

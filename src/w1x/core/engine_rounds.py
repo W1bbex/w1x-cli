@@ -47,6 +47,7 @@ class TurnState:
     last_user_text: str
     working_messages: list[dict[str, Any]]
     presenter: _RoundPresenter
+    num_ctx: int | None = None
     emitted_notices: set[str] = field(default_factory=set)
     aggregate_stats: StatsRecord | None = None
     tools_used: bool = False
@@ -79,6 +80,8 @@ def weak_tool_answer(text: str) -> bool:
     normalized = " ".join(text.lower().split())
     if not normalized or re.fullmatch(r"(?:пожалуйста[,\s]+)?escalate[!.]?", normalized):
         return True
+    if re.search(r"^не\s+могу\s+подтвердить\b.{20,}", normalized):
+        return False
     return bool(
         re.search(
             r"^(?:(?:к\s+сожалению|извините)[,\s]+)?(?:я\s+)?"
@@ -128,11 +131,23 @@ def escalate_weak_answer(
         presenter.notice("Передаётся усечённый запрос в Antigravity (превышен лимит длины).")
     if not escalated.ok:
         presenter.notice(escalated.to_tool_text())
-        return "", finalize_stats(aggregate_stats, request_started_ns), False
+        failed_stats = finalize_stats(aggregate_stats, request_started_ns)
+        if failed_stats is None:
+            failed_stats = {"failed": True, "error_reason": "escalate_failed"}
+        else:
+            failed_stats["failed"] = True
+            failed_stats["error_reason"] = "escalate_failed"
+        return "", failed_stats, False
 
     presenter.assistant_label("Antigravity ›")
     presenter.assistant_message(escalated.text)
     return escalated.text, finalize_stats(aggregate_stats, request_started_ns), False
+
+
+def _call_tool_name(call: Any) -> str:
+    fn = getattr(call, "function", None)
+    raw_name = getattr(fn, "name", None) if fn is not None else None
+    return str(raw_name) if isinstance(raw_name, str) and raw_name else "unknown"
 
 
 def execute_tool_batch(
@@ -145,40 +160,24 @@ def execute_tool_batch(
     presenter: _RoundPresenter,
 ) -> list[tuple[str, str]]:
     """Execute a batch of tool calls and record tool results in working history."""
-    allowed_names = (
-        {getattr(fn, "__name__", "") for fn in allowed_tools}
-        if allowed_tools is not None
-        else None
-    )
     round_tool_results: list[tuple[str, str]] = []
     for call in tool_calls:
-        if not allow_antigravity and call.function.name == "ask_antigravity":
-            result = (
-                "Инструмент ask_antigravity отключён для этого запроса: "
-                "пользователь отказался передавать задачу Antigravity. "
-                "Ответь самостоятельно на основе доступных данных."
-            )
-        elif allowed_names is not None and call.function.name not in allowed_names:
-            result = (
-                f"Инструмент {call.function.name} не разрешён на этом шаге диалога. "
-                "Ответь на основе уже полученных данных."
-            )
-        else:
-            result = execute_tool_call(
-                call,
-                allow_antigravity=allow_antigravity,
-                allowed_tools=allowed_tools,
-                on_tool_label=presenter.tool_label,
-                spinner_fn=presenter.run_with_spinner,
-                confirm_python_fn=presenter.confirm_python,
-                on_search_results=presenter.show_search_results,
-            )
-        round_tool_results.append((call.function.name, result))
-        compact_tool_results.append(f"{call.function.name}: {result[:2200]}")
+        tool_name = _call_tool_name(call)
+        result = execute_tool_call(
+            call,
+            allow_antigravity=allow_antigravity,
+            allowed_tools=allowed_tools,
+            on_tool_label=presenter.tool_label,
+            spinner_fn=presenter.run_with_spinner,
+            confirm_python_fn=presenter.confirm_python,
+            on_search_results=presenter.show_search_results,
+        )
+        round_tool_results.append((tool_name, result))
+        compact_tool_results.append(f"{tool_name}: {result[:2200]}")
         working_messages.append(
             {
                 "role": "tool",
-                "tool_name": call.function.name,
+                "tool_name": tool_name,
                 "content": result,
             }
         )
@@ -229,6 +228,23 @@ def build_round_instruction(
     )
 
 
+def _is_passthrough_error_text(result: str) -> bool:
+    return result.startswith(("Ошибка", "Инструмент ", "ESCALATE_ERROR:"))
+
+
+def _finalize_failed_stats(
+    aggregate_stats: StatsRecord | None,
+    request_started_ns: int,
+    reason: str,
+) -> StatsRecord:
+    stats = finalize_stats(aggregate_stats, request_started_ns)
+    if stats is None:
+        return {"failed": True, "error_reason": reason}
+    stats["failed"] = True
+    stats["error_reason"] = reason
+    return stats
+
+
 def try_direct_passthrough(
     tool_rounds_used: int,
     round_tool_results: list[tuple[str, str]],
@@ -245,11 +261,14 @@ def try_direct_passthrough(
         tool_rounds_used == 1
         and round_tool_results
         and all(name in DIRECT_PASSTHROUGH_TOOLS for name, _ in round_tool_results)
-        and not any(
-            name == "calculate_expression" and result.startswith(("Ошибка", "Инструмент "))
-            for name, result in round_tool_results
-        )
     ):
+        return None
+
+    has_calc_error = any(
+        name == "calculate_expression" and _is_passthrough_error_text(result)
+        for name, result in round_tool_results
+    )
+    if has_calc_error:
         return None
 
     escalate_errors = [
@@ -260,22 +279,24 @@ def try_direct_passthrough(
     successful_results = [
         (name, result)
         for name, result in round_tool_results
-        if not (name == "ask_antigravity" and result.startswith("ESCALATE_ERROR:"))
-        and not result.startswith(("Ошибка", "Инструмент "))
+        if not _is_passthrough_error_text(result)
     ]
     if escalate_errors:
         for err_msg in escalate_errors:
             presenter.notice(err_msg)
         if not successful_results:
-            return "", finalize_stats(aggregate_stats, request_started_ns), False
+            return "", _finalize_failed_stats(aggregate_stats, request_started_ns, "escalate_failed"), False
         answer = "\n\n".join(result for _, result in successful_results)
         presenter.passthrough_reply(answer, label="Ответ ›")
         return answer, finalize_stats(aggregate_stats, request_started_ns), False
 
-    answer = "\n\n".join(result for _, result in round_tool_results)
+    if not successful_results:
+        return None
+
+    answer = "\n\n".join(result for _, result in successful_results)
     label = (
         "Antigravity ›"
-        if any(name == "ask_antigravity" for name, _ in round_tool_results)
+        if any(name == "ask_antigravity" for name, _ in successful_results)
         else "Ответ ›"
     )
     presenter.passthrough_reply(answer, label=label)
@@ -285,22 +306,18 @@ def try_direct_passthrough(
 def handle_stream_completion(
     state: TurnState,
     step: StreamResult,
+    *,
+    max_response_tokens: int | None = None,
 ) -> tuple[str, StatsRecord | None, bool] | None:
     """Validate stream completion and handle interruption or length truncation."""
     if step.interrupted:
         return step.answer, finalize_stats(state.aggregate_stats, state.request_started_ns), True
 
-    stream_has_done_attr = step.last_chunk is not None and hasattr(step.last_chunk, "done")
-    stream_done = getattr(step.last_chunk, "done", None) if step.last_chunk is not None else None
-    done_reason = (
-        str(getattr(step.last_chunk, "done_reason", "") or "").lower()
-        if step.last_chunk is not None
-        else ""
-    )
-    if stream_has_done_attr and stream_done is not True:
+    if step.last_chunk is None or getattr(step.last_chunk, "done", None) is not True:
         raise RuntimeError(
             "Поток ответа Ollama оборвался до завершения (отсутствует done=True)."
         )
+    done_reason = str(getattr(step.last_chunk, "done_reason", "") or "").lower()
     if done_reason != "length":
         return None
     if step.tool_calls:
@@ -308,11 +325,18 @@ def handle_stream_completion(
             "Генерация вызова инструмента была обрезана по лимиту длины (done_reason=length)."
         )
 
-    state.emit_notice("Ответ модели обрезан по лимиту длины (MAX_RESPONSE_TOKENS).")
+    limit_label = (
+        f"({max_response_tokens} токенов)"
+        if max_response_tokens is not None
+        else "(MAX_RESPONSE_TOKENS)"
+    )
+    state.emit_notice(f"Ответ модели обрезан по лимиту длины {limit_label}.")
     trunc_suffix = "\n\n> ⚠️ Ответ модели обрезан по лимиту длины генерации."
     answer = step.answer
     if answer and not answer.endswith(trunc_suffix):
         answer += trunc_suffix
+    elif not answer:
+        answer = "> ⚠️ Ответ модели обрезан по лимиту длины генерации (пустой текст)."
     if state.aggregate_stats is None:
         state.aggregate_stats = {"done_reason": "length", "truncated": True}
     else:
@@ -404,7 +428,7 @@ def run_tool_round(
             finalize_stats(state.aggregate_stats, state.request_started_ns),
             True,
         )
-    if round_tool_results:
+    if any(not _is_passthrough_error_text(res) for _, res in round_tool_results):
         state.tools_used = True
 
     passthrough_result = try_direct_passthrough(

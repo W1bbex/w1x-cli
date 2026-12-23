@@ -46,10 +46,11 @@ def is_retryable_tool_error(error_msg: str, *, has_tools: bool, has_output: bool
         return False
     err_lower = error_msg.lower()
     return (
-        "XML syntax error" in error_msg
+        "xml syntax error" in err_lower
         or "does not support tools" in err_lower
+        or "does not support tool_calls" in err_lower
         or "invalid tool" in err_lower
-        or "tool_calls" in err_lower
+        or "unknown field \"tool_calls\"" in err_lower
     )
 
 
@@ -69,9 +70,12 @@ def _consume_stream(
     with stream_context as notify_chunk:
         for chunk in stream:
             acc.last_chunk = chunk
-            chunk_thinking = getattr(chunk.message, "thinking", None) or ""
-            chunk_answer = getattr(chunk.message, "content", None) or ""
-            chunk_tools = getattr(chunk.message, "tool_calls", None) or []
+            msg = getattr(chunk, "message", None)
+            if msg is None:
+                continue
+            chunk_thinking = getattr(msg, "thinking", None) or ""
+            chunk_answer = getattr(msg, "content", None) or ""
+            chunk_tools = getattr(msg, "tool_calls", None) or []
             if chunk_tools:
                 acc.tool_calls.extend(chunk_tools)
             if chunk_thinking:
@@ -103,16 +107,23 @@ def stream_model_turn(
     available_tools_fn: Callable[[], list[Callable[..., Any]]],
     stream_context_factory: Callable[[], AbstractContextManager[Callable[[str, str], None]]],
     on_chunk: Callable[[str, str], None] | None = None,
+    num_ctx: int | None = None,
+    active_tools: list[Callable[..., Any]] | None = None,
+    tools_resolved: bool = False,
 ) -> StreamResult:
     """Execute one streaming Ollama request and handle retryable tool rejections."""
-    num_ctx = config_mod.get_context_tokens()
-    active_tools = resolve_stream_tools(
-        force_final_answer=force_final_answer,
-        followup_tool_functions=followup_tool_functions,
-        available_tools_fn=available_tools_fn,
-        num_ctx=num_ctx,
+    resolved_ctx = config_mod.get_context_tokens() if num_ctx is None else num_ctx
+    resolved_tools = (
+        active_tools
+        if tools_resolved
+        else resolve_stream_tools(
+            force_final_answer=force_final_answer,
+            followup_tool_functions=followup_tool_functions,
+            available_tools_fn=available_tools_fn,
+            num_ctx=resolved_ctx,
+        )
     )
-    budget = ContextBudget.for_context(active_tools, num_ctx=num_ctx)
+    budget = ContextBudget.for_context(resolved_tools, num_ctx=resolved_ctx)
     chat_arguments: dict[str, Any] = {
         "model": model,
         "messages": working_messages,
@@ -123,12 +134,12 @@ def stream_model_turn(
             "temperature": 0.55 if force_final_answer else 0.72,
             "top_p": 0.9,
             "repeat_penalty": 1.1,
-            "num_ctx": num_ctx,
+            "num_ctx": resolved_ctx,
             "num_predict": budget.response_reserve,
         },
     }
-    if active_tools:
-        chat_arguments["tools"] = active_tools
+    if resolved_tools:
+        chat_arguments["tools"] = resolved_tools
 
     stream_context: AbstractContextManager[Callable[[str, str], None]] = (
         nullcontext(on_chunk) if on_chunk is not None else stream_context_factory()
@@ -145,7 +156,7 @@ def stream_model_turn(
         if is_retryable_tool_error(
             str(error),
             has_tools=bool(chat_arguments.get("tools")),
-            has_output=bool(acc.answer or acc.thinking),
+            has_output=bool(acc.answer or acc.thinking or acc.tool_calls),
         ):
             return StreamResult(
                 answer="",

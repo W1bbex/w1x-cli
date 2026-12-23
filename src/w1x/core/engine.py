@@ -1,19 +1,17 @@
 """Model response generation engine, streaming, and tool orchestration."""
 from __future__ import annotations
 
-import contextvars
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
-
-from ollama import chat
 
 from .. import config as config_mod
 from ..config import MAX_TOOL_ROUNDS
 from ..tools.antigravity import ask_antigravity
 from ..tools.registry import TOOL_FUNCTIONS
 from ..types import ChatMessage, StatsRecord
+from .context_budget import ContextBudget, fit_messages_to_budget, fit_tools_to_context
 from .engine_rounds import (
     TurnState,
     finalize_tool_limit_reached,
@@ -23,20 +21,11 @@ from .engine_rounds import (
     run_tool_round,
     weak_tool_answer,
 )
-from .prompt_prep import (
-    TRUNCATION_MARKER,
-    ContextBudget,
-    ShortcutReply,
-    fit_messages_to_budget,
-    fit_tools_to_context,
-    prepare_turn_or_shortcut,
-)
+from .ollama_client import chat
+from .prompt_prep import prepare_turn_or_shortcut_with_notices
+from .shortcuts import ShortcutReply
 from .stats import collect_stats, merge_stats
 from .turn_stream import StreamResult, stream_model_turn
-
-_ALLOW_ANTIGRAVITY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "w1x_allow_antigravity", default=False
-)
 
 __all__ = [
     "EnginePresenter",
@@ -96,6 +85,10 @@ def _stream_model_turn(
     on_chunk: Callable[[str, str], None] | None = None,
     *,
     presenter: EnginePresenter,
+    allow_antigravity: bool = False,
+    num_ctx: int | None = None,
+    active_tools: list[Callable[..., Any]] | None = None,
+    tools_resolved: bool = False,
 ) -> StreamResult:
     """Run one streaming request to Ollama and return result plus retry flag."""
     return stream_model_turn(
@@ -105,9 +98,12 @@ def _stream_model_turn(
         think_mode=think_mode,
         force_final_answer=force_final_answer,
         followup_tool_functions=followup_tool_functions,
-        available_tools_fn=lambda: _available_tools_for_turn(_ALLOW_ANTIGRAVITY_CTX.get()),
+        available_tools_fn=lambda: _available_tools_for_turn(allow_antigravity),
         stream_context_factory=presenter.response_stream,
         on_chunk=on_chunk,
+        num_ctx=num_ctx,
+        active_tools=active_tools,
+        tools_resolved=tools_resolved,
     )
 
 
@@ -119,6 +115,7 @@ def _prepare_turn_state(
     allow_antigravity: bool,
     presenter: EnginePresenter,
     request_started_ns: int,
+    num_ctx: int,
 ) -> tuple[ShortcutReply | None, TurnState | None]:
     raw_last_user_text = next(
         (item["content"] for item in reversed(messages) if item.get("role") == "user"),
@@ -126,14 +123,15 @@ def _prepare_turn_state(
     )
     initial_tools, tools_dropped = fit_tools_to_context(
         _available_tools_for_turn(allow_antigravity),
-        config_mod.get_context_tokens(),
+        num_ctx,
     )
-    shortcut_reply, working_messages = prepare_turn_or_shortcut(
+    shortcut_reply, working_messages, prep_notices = prepare_turn_or_shortcut_with_notices(
         model,
         messages,
         raw_last_user_text,
         request_started_ns,
         tools_override=initial_tools,
+        num_ctx=num_ctx,
     )
     if shortcut_reply is not None:
         presenter.shortcut_reply(
@@ -152,23 +150,17 @@ def _prepare_turn_state(
         last_user_text=raw_last_user_text,
         working_messages=working_messages,
         presenter=presenter,
+        num_ctx=num_ctx,
     )
     if tools_dropped:
         state.emit_notice(
             "Контекст модели невелик — часть или все схемы инструментов отключены."
         )
+    for notice in prep_notices:
+        state.emit_notice(notice)
 
     working_user_text = latest_user_text(working_messages)
-    if working_user_text and (
-        TRUNCATION_MARKER in working_user_text
-        or (len(working_user_text) < len(raw_last_user_text) and working_user_text.endswith("..."))
-    ):
-        state.emit_notice(
-            "Сообщение превысило доступный бюджет контекста и было сокращено "
-            "(начало и конец сохранены)."
-        )
-        state.last_user_text = working_user_text
-    elif working_user_text and working_user_text != raw_last_user_text:
+    if working_user_text and working_user_text != raw_last_user_text:
         state.last_user_text = working_user_text
     return None, state
 
@@ -176,16 +168,21 @@ def _prepare_turn_state(
 def _prepare_step_context(
     state: TurnState,
 ) -> tuple[int, list[Callable[..., Any]] | None]:
-    step_num_ctx = config_mod.get_context_tokens()
+    step_num_ctx = state.num_ctx if state.num_ctx is not None else config_mod.get_context_tokens()
     active_tools: list[Callable[..., Any]] | None = None
+    step_tools_dropped = False
     if not (state.force_final_answer and not state.followup_tool_functions):
         candidate_active = (
             state.followup_tool_functions
             if state.force_final_answer
             else _available_tools_for_turn(state.allow_antigravity)
         )
-        fitted_active, _ = fit_tools_to_context(candidate_active, step_num_ctx)
+        fitted_active, step_tools_dropped = fit_tools_to_context(candidate_active, step_num_ctx)
         active_tools = fitted_active or None
+    if step_tools_dropped:
+        state.emit_notice(
+            "Контекст модели невелик — часть или все схемы инструментов отключены."
+        )
 
     state.working_messages, step_notices = fit_messages_to_budget(
         state.working_messages,
@@ -194,6 +191,13 @@ def _prepare_step_context(
     )
     for notice in step_notices:
         state.emit_notice(notice)
+    step_budget = ContextBudget.for_context(active_tools, num_ctx=step_num_ctx)
+    if not step_budget.fits(state.working_messages):
+        config_mod.logger.debug(
+            "Working messages still exceed input budget (%d > %d tokens)",
+            step_budget.messages_tokens(state.working_messages),
+            step_budget.input_budget,
+        )
     if not state.tools_used:
         synced_user_text = latest_user_text(state.working_messages)
         if synced_user_text:
@@ -208,17 +212,20 @@ def _handle_retry_without_tools(state: TurnState) -> None:
     state.force_final_answer = True
     state.followup_tool_functions = None
     if not state.tools_used:
-        _, rebuilt = prepare_turn_or_shortcut(
+        _, rebuilt, rebuild_notices = prepare_turn_or_shortcut_with_notices(
             state.model,
             state.messages,
             state.raw_last_user_text,
             state.request_started_ns,
             tools_override=[],
             include_tool_instructions=False,
+            num_ctx=state.num_ctx,
         )
         if rebuilt is not None:
             state.working_messages = rebuilt
             state.last_user_text = state.raw_last_user_text
+            for notice in rebuild_notices:
+                state.emit_notice(notice)
 
 
 def _record_step_stats(
@@ -252,6 +259,7 @@ def generate_answer(
 ) -> tuple[str, StatsRecord | None, bool]:
     """Generate a model answer executing up to MAX_TOOL_ROUNDS tool rounds."""
     request_started_ns = time.perf_counter_ns()
+    turn_num_ctx = config_mod.get_context_tokens()
     shortcut_reply, state = _prepare_turn_state(
         model,
         messages,
@@ -259,6 +267,7 @@ def generate_answer(
         allow_antigravity=allow_antigravity,
         presenter=presenter,
         request_started_ns=request_started_ns,
+        num_ctx=turn_num_ctx,
     )
     if shortcut_reply is not None:
         return shortcut_reply.answer, shortcut_reply.stats, shortcut_reply.interrupted
@@ -266,47 +275,52 @@ def generate_answer(
 
     presenter.assistant_header()
     max_loop_attempts = MAX_TOOL_ROUNDS + 3
-    agy_token = _ALLOW_ANTIGRAVITY_CTX.set(allow_antigravity)
-    try:
-        for _attempt in range(max_loop_attempts):
-            step_num_ctx, active_tools = _prepare_step_context(state)
-            step = _stream_model_turn(
-                model,
-                state.working_messages,
-                think_mode,
-                state.force_final_answer,
-                state.followup_tool_functions,
-                presenter=presenter,
-            )
-            if step.retry_no_tools:
-                _handle_retry_without_tools(state)
-                continue
+    for _attempt in range(max_loop_attempts):
+        step_num_ctx, active_tools = _prepare_step_context(state)
+        step = _stream_model_turn(
+            model,
+            state.working_messages,
+            think_mode,
+            state.force_final_answer,
+            state.followup_tool_functions,
+            presenter=presenter,
+            allow_antigravity=allow_antigravity,
+            num_ctx=step_num_ctx,
+            active_tools=active_tools,
+            tools_resolved=True,
+        )
+        if step.retry_no_tools:
+            _handle_retry_without_tools(state)
+            continue
 
-            _record_step_stats(state, step.last_chunk, active_tools, step_num_ctx)
-            completion = handle_stream_completion(state, step)
-            if completion is not None:
-                return completion
+        _record_step_stats(state, step.last_chunk, active_tools, step_num_ctx)
+        step_budget = ContextBudget.for_context(active_tools, num_ctx=step_num_ctx)
+        completion = handle_stream_completion(
+            state,
+            step,
+            max_response_tokens=step_budget.response_reserve,
+        )
+        if completion is not None:
+            return completion
 
-            if not step.tool_calls:
-                outcome = handle_text_outcome(state, step)
-                if outcome is not None:
-                    return outcome
-                continue
+        if not step.tool_calls:
+            outcome = handle_text_outcome(state, step)
+            if outcome is not None:
+                return outcome
+            continue
 
-            if state.tool_rounds_used >= MAX_TOOL_ROUNDS:
-                break
-            state.working_messages.append(
-                {
-                    "role": "assistant",
-                    "thinking": step.thinking,
-                    "content": step.answer,
-                    "tool_calls": step.tool_calls,
-                }
-            )
-            round_outcome = run_tool_round(state, step.tool_calls, active_tools)
-            if round_outcome is not None:
-                return round_outcome
-    finally:
-        _ALLOW_ANTIGRAVITY_CTX.reset(agy_token)
+        if state.tool_rounds_used >= MAX_TOOL_ROUNDS:
+            break
+        state.working_messages.append(
+            {
+                "role": "assistant",
+                "thinking": step.thinking,
+                "content": step.answer,
+                "tool_calls": step.tool_calls,
+            }
+        )
+        round_outcome = run_tool_round(state, step.tool_calls, active_tools)
+        if round_outcome is not None:
+            return round_outcome
 
     return finalize_tool_limit_reached(state)

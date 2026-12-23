@@ -78,12 +78,12 @@ def test_internal_type_error_propagates_without_retry(monkeypatch):
     presenter = RecordingPresenter()
     prep_calls = 0
 
-    def broken_prepare(model, messages, text, started_ns, *, tools_override=None, include_tool_instructions=True):
+    def broken_prepare(model, messages, text, started_ns, *, tools_override=None, include_tool_instructions=True, num_ctx=None):
         nonlocal prep_calls
         prep_calls += 1
         raise TypeError("internal prep boom")
 
-    monkeypatch.setattr(engine, "prepare_turn_or_shortcut", broken_prepare)
+    monkeypatch.setattr(engine, "prepare_turn_or_shortcut_with_notices", broken_prepare)
     with pytest.raises(TypeError, match="internal prep boom"):
         engine.generate_answer("demo", [{"role": "user", "content": "hi"}], False, presenter=presenter)
     assert prep_calls == 1
@@ -91,8 +91,8 @@ def test_internal_type_error_propagates_without_retry(monkeypatch):
     fit_calls = 0
     monkeypatch.setattr(
         engine,
-        "prepare_turn_or_shortcut",
-        lambda *_a, **_kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]),
+        "prepare_turn_or_shortcut_with_notices",
+        lambda *_a, **_kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], []),
     )
 
     def broken_fit(messages, *, tools=None, num_ctx=None):
@@ -118,14 +118,15 @@ def test_retry_without_tools_propagates_internal_type_error_during_rebuild(monke
         *,
         tools_override=None,
         include_tool_instructions=True,
+        num_ctx=None,
     ):
         nonlocal prep_calls
         prep_calls += 1
         if not include_tool_instructions:
             raise TypeError("internal rebuild boom")
-        return None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+        return None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], []
 
-    monkeypatch.setattr(engine, "prepare_turn_or_shortcut", prep_failing_on_rebuild)
+    monkeypatch.setattr(engine, "prepare_turn_or_shortcut_with_notices", prep_failing_on_rebuild)
     monkeypatch.setattr(engine, "fit_messages_to_budget", lambda msgs, **_kw: (list(msgs), []))
     monkeypatch.setattr(
         engine,
@@ -163,8 +164,8 @@ def test_engine_presenter_fully_isolates_terminal_ui(monkeypatch):
     p_stream = RecordingPresenter()
     monkeypatch.setattr(
         engine,
-        "prepare_turn_or_shortcut",
-        lambda *_a, **_kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]),
+        "prepare_turn_or_shortcut_with_notices",
+        lambda *_a, **_kw: (None, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], []),
     )
     monkeypatch.setattr(engine, "fit_messages_to_budget", lambda msgs, **_kw: (list(msgs), []))
     monkeypatch.setattr(
@@ -260,3 +261,120 @@ def test_decomposed_step_handlers_cover_length_and_recovery():
     assert final_res is not None
     assert final_res[0] == "Не удалось получить достаточный ответ локально."
     assert ("notice", "Не удалось получить достаточный ответ локально.") in presenter.events
+
+
+def test_empty_stream_without_chunks_raises_and_passthrough_filters_all_tool_errors():
+    presenter = RecordingPresenter()
+    state = engine_rounds.TurnState(
+        model="demo",
+        messages=[{"role": "user", "content": "hi"}],
+        think_mode=False,
+        allow_antigravity=True,
+        request_started_ns=1,
+        raw_last_user_text="hi",
+        last_user_text="hi",
+        working_messages=[{"role": "user", "content": "hi"}],
+        presenter=presenter,
+    )
+    empty_eof = turn_stream.StreamResult(
+        answer="",
+        thinking="",
+        tool_calls=[],
+        last_chunk=None,
+        interrupted=False,
+        retry_no_tools=False,
+    )
+    with pytest.raises(RuntimeError, match="done=True"):
+        engine_rounds.handle_stream_completion(state, empty_eof)
+
+    # Empty answer with done_reason="length" still returns truncation text and truncated=True
+    empty_len = turn_stream.StreamResult(
+        answer="",
+        thinking="long thinking",
+        tool_calls=[],
+        last_chunk=SimpleNamespace(done=True, done_reason="length"),
+        interrupted=False,
+        retry_no_tools=False,
+    )
+    comp = engine_rounds.handle_stream_completion(state, empty_len, max_response_tokens=321)
+    assert comp is not None
+    assert "обрезан по лимиту длины" in comp[0]
+    assert comp[1] is not None and comp[1].get("truncated") is True
+    assert any("321" in ev[1] for ev in presenter.events if ev[0] == "notice")
+
+    # ask_antigravity generic tool error must NOT passthrough as Antigravity answer
+    assert (
+        engine_rounds.try_direct_passthrough(
+            1,
+            [("ask_antigravity", "Ошибка инструмента ask_antigravity: RuntimeError: boom")],
+            None,
+            1,
+            allow_antigravity=True,
+            presenter=presenter,
+        )
+        is None
+    )
+
+    # Malformed call.function=None must return an error string instead of AttributeError
+    from w1x.tools import registry
+
+    err_msg = registry.execute_tool_call(SimpleNamespace(function=None))
+    assert "некорректный вызов инструмента" in err_msg
+
+
+def test_turn_stream_guards_missing_message_and_tool_error_matching(monkeypatch):
+    # Case-insensitive XML syntax error retryable; bare unrelated tool_calls is not
+    assert turn_stream.is_retryable_tool_error("xml syntax error near <x>", has_tools=True, has_output=False) is True
+    assert turn_stream.is_retryable_tool_error("database column tool_calls missing", has_tools=True, has_output=False) is False
+
+    # Chunk without .message must be skipped without AttributeError
+    chunks = [
+        SimpleNamespace(status="loading"),
+        SimpleNamespace(message=SimpleNamespace(thinking="", content="ok", tool_calls=None), done=True, done_reason="stop"),
+    ]
+    res = turn_stream.stream_model_turn(
+        chat_fn=lambda **_kw: iter(chunks),
+        model="demo",
+        working_messages=[{"role": "user", "content": "hi"}],
+        think_mode=False,
+        force_final_answer=True,
+        followup_tool_functions=None,
+        available_tools_fn=list,
+        stream_context_factory=lambda: contextmanager(lambda: (yield lambda _t, _a: None))(),
+    )
+    assert res.answer == "ok"
+
+
+def test_ollama_client_passes_explicit_timeouts(monkeypatch):
+    from w1x.core import ollama_client
+
+    seen: list[object] = []
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            seen.append(timeout)
+
+        def chat(self, **_kw):
+            return "chat-ok"
+
+        def generate(self, **_kw):
+            return "gen-ok"
+
+        def ps(self):
+            return "ps-ok"
+
+        def list(self):
+            return "list-ok"
+
+        def pull(self, *_a, **_kw):
+            return "pull-ok"
+
+    import ollama
+
+    monkeypatch.setattr(ollama, "Client", FakeClient)
+    assert ollama_client.chat() == "chat-ok"
+    assert ollama_client.generate() == "gen-ok"
+    assert ollama_client.ps() == "ps-ok"
+    assert ollama_client.list_models() == "list-ok"
+    assert ollama_client.pull("demo") == "pull-ok"
+    assert len(seen) == 5 and all(t is not None for t in seen)
