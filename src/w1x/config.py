@@ -29,7 +29,7 @@ logger = logging.getLogger("w1x")
 if not logger.handlers:
     logger.addHandler(logging.NullHandler())
 
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.1"
 EXIT_COMMANDS = {"q", "/q", "quit", "/quit", "exit", "/exit"}
 SPINNER = ["|", "/", "-", "\\"]
 SPINNER_DELAY = 0.16
